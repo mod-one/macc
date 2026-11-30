@@ -210,9 +210,7 @@ pub fn sync(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Result<()> 
                 continue;
             }
             if let Err(error) =
-                crate::session_store::checkpoints::recovery::ensure_decision_context_ready(
-                    root, &task.id,
-                )
+                crate::session_store::checkpoints::recovery::resume_task_context(root, task)
             {
                 task.task_runtime.extra.remove("native_context_refresh");
                 super::waiting::record_refresh_failure(task, &error);

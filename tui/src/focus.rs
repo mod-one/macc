@@ -1,6 +1,7 @@
 use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Layer {
+    CheckpointReview,
     Launch,
     Apply,
     TaskDetail,
@@ -44,7 +45,9 @@ impl Layer {
     pub(super) fn current(s: &AppState) -> Self {
         use Layer::*;
         let page = s.current_screen();
-        if s.launch_dialog.is_some() {
+        if s.checkpoint_review.is_some() {
+            CheckpointReview
+        } else if s.launch_dialog.is_some() {
             Launch
         } else if page == Screen::Apply && s.apply_confirmation_open() {
             Apply
@@ -136,6 +139,11 @@ pub(super) fn widget_input(state: &mut AppState, key: KeyCode) {
                 }
             }
         }
+        Layer::CheckpointReview => match key {
+            KeyCode::Char('c') => state.confirm_checkpoint_resume(),
+            KeyCode::Esc | KeyCode::Enter => state.checkpoint_review = None,
+            _ => {}
+        },
         Layer::Finished => match key {
             KeyCode::Enter | KeyCode::Esc => state.dismiss_coordinator_finished(),
             _ => {}

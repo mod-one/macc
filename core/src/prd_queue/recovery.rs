@@ -166,29 +166,53 @@ pub(crate) fn align_locked(
 
 use crate::{fs_lock::AdvisoryLock, ProjectPaths};
 use std::time::Duration;
-const WAKE: &str = ".macc/state/resume-after-decision.json";
+mod wake;
+pub use wake::wake_after_decision;
+use wake::Wake;
+pub(crate) use wake::{arm_blocked_run, cancel_wait, wake_after_answer};
 
-#[derive(Serialize, Deserialize, PartialEq)]
-struct Wake {
-    entry: Entry,
-    reference: String,
-    decisions: BTreeSet<String>,
-}
-
-fn running(paths: &ProjectPaths) -> Result<bool> {
-    if crate::engine::check_coordinator_running_via_storage(paths) {
-        return Ok(true);
+fn running_pid(paths: &ProjectPaths) -> Result<Option<u32>> {
+    if let Some(pid) = crate::engine::active_coordinator_pid(paths) {
+        return Ok(Some(pid));
     }
     Ok(
         crate::coordinator::managed_command_registry::get_managed_command(paths, "run")?
-            .is_some_and(|r| crate::coordinator::helpers::is_pid_running(r.pid.into())),
+            .filter(|r| crate::coordinator::helpers::is_pid_running(r.pid.into()))
+            .map(|r| r.pid as u32),
     )
+}
+
+fn running(paths: &ProjectPaths) -> Result<bool> {
+    Ok(running_pid(paths)?.is_some())
+}
+
+pub(crate) fn live_resume_status(
+    paths: &ProjectPaths,
+    cfg: Option<&CoordinatorConfig>,
+) -> Result<Option<String>> {
+    let Some(pid) = running_pid(paths)? else {
+        return Ok(None);
+    };
+    let mut message =
+        String::from("Coordinator already running. Resume signal applied to the existing run.");
+    if let Some(cfg) = cfg {
+        super::resume_checkpoint::preview_live(paths, &transition::registry(&paths.root, cfg)?)?;
+        if crate::service::supervisor_launch::resume_enabled(paths, cfg)? {
+            match crate::service::supervisor_launch::attach(&paths.root, pid) {
+                Ok(()) => message.push_str(" Supervisor attached."),
+                Err(error) => message.push_str(&format!(" Supervisor attachment failed: {error}")),
+            }
+        }
+    }
+    Ok(Some(message))
 }
 
 pub fn stopped(paths: &ProjectPaths, selected: Option<&str>) -> Result<Option<String>> {
     let outcome = resume_queue(paths, selected, None)?;
     // An answer may have committed just before the wait ticket was persisted.
-    if outcome.is_some() {
+    if outcome.is_some()
+        && Wake::load(&paths.root)?.is_some_and(|ticket| !ticket.operator_requested)
+    {
         if let Some(observed) = wake_after_decision(&paths.root)? {
             return Ok(Some(observed));
         }
@@ -213,28 +237,72 @@ fn resume_queue(
     else {
         return Ok(None);
     };
-    let launch = AdvisoryLock::acquire(
+    let launch = match AdvisoryLock::acquire(
         &paths.root.join(".macc/state/supervisor-intervention.lock"),
-        Duration::ZERO,
+        Duration::from_secs(2),
         "resume stopped queue",
-    )?;
+    ) {
+        Ok(lock) => lock,
+        Err(crate::MaccError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::TimedOut =>
+        {
+            if running(paths)? {
+                return Ok(None);
+            }
+            if wake.is_some() {
+                return Ok(None);
+            } // durable wake will be retried
+            if selected.is_none()
+                && crate::supervisor::instance::Instance::running(&paths.root)?.is_some()
+            {
+                let _queue = AdvisoryLock::acquire(
+                    &paths.root.join(".macc/state/prd-queue.lock"),
+                    Duration::from_secs(2),
+                    "queue resume request",
+                )?;
+                if running(paths)? {
+                    return Ok(None);
+                }
+                super::resume_checkpoint::preview_live(
+                    paths,
+                    &transition::registry(&paths.root, cfg)?,
+                )?;
+                let progress = load(&paths.root)?;
+                if let Some(entry) = progress.entries.get(progress.next) {
+                    Wake {
+                        entry: entry.clone(),
+                        reference: CoordinatorConfigResolved::resolve(Some(cfg)).reference_branch,
+                        decisions: Default::default(),
+                        operator_requested: true,
+                    }
+                    .save(paths)?;
+                    return Ok(Some("Resume queued. The supervisor will process it after the current intervention.".into()));
+                }
+            }
+            return Err(invalid(
+                "Another recovery is in progress. Retry macc coordinator resume when it finishes.",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     if running(paths)? {
-        return Ok(Some("Coordinator already running.".into()));
+        return Ok(None);
     }
     let queue = AdvisoryLock::acquire(
         &paths.root.join(".macc/state/prd-queue.lock"),
-        Duration::ZERO,
+        Duration::from_secs(2),
         "recover stopped queue",
     )?;
     if let Some(expected) = wake {
         let progress = load(&paths.root)?;
-        let path = paths.root.join(WAKE);
-        if !path.try_exists().map_err(|e| invalid(e.to_string()))?
-            || serde_json::from_slice::<Wake>(&read(&path)?).map_err(|e| invalid(e.to_string()))?
-                != *expected
+        if Wake::load(&paths.root)?.as_ref() != Some(expected)
+            || CoordinatorConfigResolved::resolve(Some(cfg)).reference_branch != expected.reference
             || progress.entries.get(progress.next) != Some(&expected.entry)
         {
             return Ok(None);
+        }
+        if expected.operator_requested {
+            cancel_wait(&paths.root)?;
         }
     }
     let previous = load(&paths.root)?.next;
@@ -269,7 +337,6 @@ fn resume_queue(
         .supervisor
         .unwrap_or_default()
         .auto_restart;
-    let wake_path = paths.root.join(WAKE);
     let messages = recoverable
         .iter()
         .map(String::as_str)
@@ -284,16 +351,13 @@ fn resume_queue(
             entry: entry.clone(),
             reference,
             decisions: waits.iter().map(|(id, _)| id.clone()).collect(),
+            operator_requested: false,
         };
-        crate::atomic_write(
-            paths,
-            &wake_path,
-            &serde_json::to_vec(&ticket).map_err(|e| invalid(e.to_string()))?,
-        )?;
+        ticket.save(paths)?;
     }
     if !waits.is_empty()
         && recoverable.is_empty()
-        && wake.is_none()
+        && wake.is_none_or(|w| w.operator_requested)
         && registry.tasks.iter().all(|t| {
             t.satisfies_dependants()
                 || matches!(
@@ -317,9 +381,8 @@ fn resume_queue(
         Some(cfg),
         &launch,
     )?;
-    if waits.is_empty() && automatic {
-        cancel_wait(&paths.root)?;
-    }
+    // The new run consumes its wake before dispatch. Clearing it here could
+    // erase a fresh wait recorded by a child that already stopped again.
     drop(launch);
     let supervision = if supervised {
         match crate::service::supervisor_launch::attach(&paths.root, pid as u32) {
@@ -336,58 +399,4 @@ fn resume_queue(
             .trim_end()
             .into(),
     ))
-}
-
-pub(crate) fn cancel_wait(root: &Path) -> Result<()> {
-    let file = root.join(WAKE);
-    match std::fs::remove_file(&file) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(invalid(format!("{}: {e}", file.display()))),
-    }
-}
-
-/// A committed answer wakes only an explicitly resumed series. The supervisor
-/// also retries this check after a crash between the answer and process launch.
-pub fn wake_after_decision(root: &Path) -> Result<Option<String>> {
-    let path = root.join(WAKE);
-    if !path.try_exists().map_err(|e| invalid(e.to_string()))? {
-        return Ok(None);
-    }
-    let ticket: Wake = serde_json::from_slice(&read(&path)?).map_err(|e| invalid(e.to_string()))?;
-    let cfg = crate::load_canonical_config(&ProjectPaths::from_root(root).config_path)?;
-    if !cfg.automation.supervisor.unwrap_or_default().auto_restart {
-        return Ok(None);
-    }
-    let progress = load(root)?;
-    if !progress
-        .entries
-        .get(progress.next)
-        .is_some_and(|e| e == &ticket.entry)
-    {
-        return Ok(None);
-    }
-    if running(&ProjectPaths::from_root(root))? {
-        return Ok(None);
-    }
-    let Some(store) = decisions::Store::inspect_registered(root)? else {
-        return Ok(None);
-    };
-    let mut actionable = false;
-    for id in &ticket.decisions {
-        let d = store.decision(id)?;
-        let plan = store.plan(&d.plan_id)?;
-        if plan.source != ticket.entry.path || plan.reference_branch != ticket.reference {
-            return Ok(None);
-        }
-        actionable |= matches!(
-            d.status.as_str(),
-            "resolved" | "superseded" | "awaiting_effects" | "investigating_requested"
-        );
-    }
-    if !actionable {
-        return Ok(None);
-    }
-    let paths = ProjectPaths::from_root(root);
-    resume_queue(&paths, None, Some(&ticket))
 }

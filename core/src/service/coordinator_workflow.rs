@@ -834,8 +834,12 @@ pub fn coordinator_execute_command<E: crate::engine::Engine + ?Sized>(
                 return Ok(result);
             }
             let was_paused = state_runtime::read_coordinator_pause_file(&paths.root)?.is_some();
+            result.resume_message =
+                crate::prd_queue::recovery::live_resume_status(paths, request.coordinator_cfg)?;
             engine.coordinator_resume(&paths.root)?;
-            result.resumed = Some(was_paused);
+            if result.resume_message.is_none() {
+                result.resumed = Some(was_paused);
+            }
         }
         CoordinatorCommand::AggregatePerformerLogs => {
             result.aggregated_performer_logs =

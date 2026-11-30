@@ -123,6 +123,11 @@ fn contextual(state: &AppState) -> Vec<Command> {
         ]),
         Layer::Approval => rows(state.approval_window.as_ref().unwrap().command_bindings()),
         Layer::Finished => rows(vec![(k::ENTER, "Dismiss"), (k::ESC, "Close")]),
+        Layer::CheckpointReview => rows(vec![
+            (k::ch('c'), "Keep changes and resume"),
+            (k::ENTER, "Later"),
+            (k::ESC, "Later"),
+        ]),
         Layer::Paused => pause_commands(state),
         Layer::Queue => rows(state.prd_queue_editor.as_ref().unwrap().command_bindings()),
         Layer::Recovery | Layer::Stop => rows(vec![

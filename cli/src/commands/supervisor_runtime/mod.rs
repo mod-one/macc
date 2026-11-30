@@ -124,7 +124,7 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
             matches!(r.status.as_str(), "running" | "draining")
                 && macc_core::coordinator::helpers::is_pid_running(r.pid)
         });
-        if !running && config.auto_restart {
+        if !running {
             match macc_core::prd_queue::recovery::wake_after_decision(&paths.root) {
                 Ok(Some(message)) => {
                     tracing::info!(%message, "Decision wake");
@@ -191,11 +191,21 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
                 }
                 let pending = ledger.incidents.entry(incident.id.clone()).or_default();
                 if !completed && policy::ready(pending, context, now, config.max_restart_attempts) {
-                    let _lock = macc_core::fs_lock::AdvisoryLock::acquire(
+                    let Some(_lock) = macc_core::fs_lock::AdvisoryLock::try_acquire(
                         &paths.root.join(".macc/state/supervisor-intervention.lock"),
-                        Duration::ZERO,
                         "supervisor intervention",
-                    )?;
+                    )?
+                    else {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    };
+                    if macc_core::coordinator::managed_command_registry::get_managed_command(
+                        &paths, "run",
+                    )?
+                    .is_some_and(|r| macc_core::coordinator::helpers::is_pid_running(r.pid.into()))
+                    {
+                        continue;
+                    }
                     if retry_request.exists() {
                         pending.trigger["reason"] = serde_json::json!("explicit_retry");
                     }

@@ -61,6 +61,13 @@ pub fn decision_wait_id(task: &Task) -> Option<&str> {
         .and_then(serde_json::Value::as_str)
         .filter(|id| !id.is_empty() && *id != "context_refresh")
 }
+/// During context reconciliation the retained check describes a later step.
+pub fn current_resume_check(task: &Task) -> Option<&super::resume_check::CheckRef> {
+    task.task_runtime
+        .resume_check
+        .as_deref()
+        .filter(|_| !context_refresh_blocked(task))
+}
 pub fn context_refresh_blocked(task: &Task) -> bool {
     decision_wait_id(task).is_none()
         && task.task_runtime.last_error_code.as_deref() == Some("E903")

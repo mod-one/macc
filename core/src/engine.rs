@@ -1773,13 +1773,15 @@ impl CoordinatorEvent {
 /// `SqliteStorage`. Used by the `Engine::readiness_ladder` default method so
 /// the `Engine` facade is the only entry-point for clients.
 pub(crate) fn check_coordinator_running_via_storage(paths: &ProjectPaths) -> bool {
+    active_coordinator_pid(paths).is_some()
+}
+
+pub(crate) fn active_coordinator_pid(paths: &ProjectPaths) -> Option<u32> {
     use crate::coordinator_storage::{CoordinatorStoragePaths, SqliteStorage};
     let storage_paths = CoordinatorStoragePaths::from_project_paths(paths);
     let storage = SqliteStorage::read_only(storage_paths);
-    match storage.get_active_coordinator_run() {
-        Ok(Some(run)) => crate::doctor::is_pid_alive_pub(run.pid as u32),
-        _ => false,
-    }
+    let pid = u32::try_from(storage.get_active_coordinator_run().ok()??.pid).ok()?;
+    (pid > 0 && crate::doctor::is_pid_alive_pub(pid)).then_some(pid)
 }
 
 /// The standard production engine.

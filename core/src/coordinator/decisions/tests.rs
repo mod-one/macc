@@ -1856,3 +1856,50 @@ fn resume_shows_merged_code_and_open_decision_after_queue_reset() {
         "pending_human"
     );
 }
+
+#[test]
+fn prd_queue_wait_arms_without_manual_resume_and_handles_each_answer_once() {
+    use crate::prd_queue::{recovery::arm_blocked_run, validate};
+    let (tmp, mut store, plan, mut registry, policy) = fixture();
+    let paths = crate::ProjectPaths::from_root(tmp.path());
+    let decision = store
+        .submit(&plan, question("wake"), "agent:A", "agent", &policy)
+        .unwrap();
+    let cfg = crate::config::CoordinatorConfig {
+        reference_branch: Some("main".into()),
+        storage_mode: Some("json".into()),
+        prd_files: vec!["prd.json".into()],
+        ..Default::default()
+    };
+    let task = registry.find_task_mut("A").unwrap();
+    task.state = "blocked".into();
+    task.task_runtime
+        .extra
+        .insert("decision_wait".into(), json!(decision.id));
+    crate::coordinator::state::coordinator_state_registry_save(
+        tmp.path(),
+        &BTreeMap::from([("storage-mode".into(), "json".into())]),
+        &serde_json::to_value(registry).unwrap(),
+    )
+    .unwrap();
+    let entry = validate(tmp.path(), &cfg.prd_files).unwrap().remove(0);
+    let mut handled = Default::default();
+    assert!(!arm_blocked_run(&paths, &cfg, &entry, &mut handled).unwrap());
+    assert!(tmp
+        .path()
+        .join(".macc/state/resume-after-decision.json")
+        .exists());
+    store
+        .answer(
+            &decision.id,
+            decision.version,
+            "Use the versioned contract",
+            None,
+            "Operator",
+            false,
+            &policy,
+        )
+        .unwrap();
+    assert!(arm_blocked_run(&paths, &cfg, &entry, &mut handled).unwrap());
+    assert!(!arm_blocked_run(&paths, &cfg, &entry, &mut handled).unwrap());
+}

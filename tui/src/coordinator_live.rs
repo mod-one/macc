@@ -174,7 +174,7 @@ pub(super) fn draw(f: &mut Frame, state: &AppState, body_area: Rect) {
         ]));
         if let Some(check) = full_task
             .as_ref()
-            .and_then(|t| t.task_runtime.resume_check.as_deref())
+            .and_then(macc_core::coordinator::phase_diagnostics::current_resume_check)
         {
             detail_lines.push(crate::resume_check::line(
                 check, theme.good, theme.warn, theme.bad,
@@ -352,12 +352,11 @@ pub(super) fn draw(f: &mut Frame, state: &AppState, body_area: Rect) {
                     }
                 }
                 if let Some(check) = summary.task_id.as_deref().and_then(|id| {
-                    state
-                        .coordinator_registry_for_render()?
-                        .find_task(id)?
-                        .task_runtime
-                        .resume_check
-                        .clone()
+                    let registry = state.coordinator_registry_for_render()?;
+                    macc_core::coordinator::phase_diagnostics::current_resume_check(
+                        registry.find_task(id)?,
+                    )
+                    .cloned()
                 }) {
                     logs_lines.push(crate::resume_check::line(
                         &check, theme.good, theme.warn, theme.bad,

@@ -55,7 +55,7 @@ pub fn attach(project_root: &Path, coordinator_pid: u32) -> Result<()> {
         action: "resolve current executable for coordinator supervisor bootstrap".into(),
         source: e,
     })?;
-    let status = ProcessCommand::new(current_exe)
+    let output = ProcessCommand::new(current_exe)
         .current_dir(project_root)
         .env("MACC_INTERNAL_INVOCATION", "1")
         .arg("--cwd")
@@ -68,24 +68,23 @@ pub fn attach(project_root: &Path, coordinator_pid: u32) -> Result<()> {
         .arg(coordinator_pid.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+        .stderr(Stdio::piped())
+        .output()
         .map_err(|e| MaccError::Io {
             path: project_root.to_string_lossy().into(),
             action: "spawn supervisor from coordinator run --supervisor".into(),
             source: e,
         })?;
 
-    if !status.success() {
-        return Err(MaccError::Validation(format!(
-            "failed to start supervisor for coordinator run (exit code: {:?})",
-            status.code()
-        )));
+    // Another client may have registered the supervisor during bootstrap.
+    if let Some(instance) = Instance::running(project_root)? {
+        return record_attachment(project_root, coordinator_pid, &instance);
     }
-
-    let instance = Instance::running(project_root)?
-        .ok_or_else(|| MaccError::Validation("Supervisor did not register its instance".into()))?;
-    record_attachment(project_root, coordinator_pid, &instance)
+    Err(MaccError::Validation(format!(
+        "Supervisor did not register ({}). {}",
+        output.status,
+        crate::save::redact_secrets_in_text(&String::from_utf8_lossy(&output.stderr)).trim()
+    )))
 }
 
 fn record_attachment(root: &Path, coordinator_pid: u32, instance: &Instance) -> Result<()> {

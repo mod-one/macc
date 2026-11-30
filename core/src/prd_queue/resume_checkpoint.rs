@@ -4,6 +4,28 @@ use crate::coordinator::{decisions, model::TaskRegistry};
 use crate::{MaccError, ProjectPaths, Result};
 use std::collections::BTreeMap;
 
+fn retained_wait(task: &crate::coordinator::model::Task) -> bool {
+    let diagnostics = crate::coordinator::phase_diagnostics::context_refresh_blocked(task);
+    task.state == "blocked"
+        && !task.is_human_approval_gate()
+        && task.task_runtime.last_error_code.as_deref() == Some("E903")
+        && (diagnostics
+            || (task.has_worktree_attached()
+                && crate::coordinator::phase_diagnostics::decision_wait_id(task).is_some()))
+}
+
+pub(super) fn preview_live(paths: &ProjectPaths, registry: &TaskRegistry) -> Result<()> {
+    for task in registry.tasks.iter().filter(|t| retained_wait(t)) {
+        if decisions::pending_for_task(&paths.root, &task.id)?.is_none() {
+            crate::session_store::checkpoints::recovery::preview_decision_context(
+                &paths.root,
+                &task.id,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn inspect(
     paths: &ProjectPaths,
     registry: &TaskRegistry,
@@ -11,16 +33,8 @@ pub(super) fn inspect(
     position: &str,
 ) -> Result<Vec<String>> {
     let mut decisions_seen = Vec::new();
-    for task in registry.tasks.iter().filter(|t| {
-        t.state == "blocked"
-            && t.has_worktree_attached()
-            && !t.is_human_approval_gate()
-            && t.task_runtime.last_error_code.as_deref() == Some("E903")
-    }) {
+    for task in registry.tasks.iter().filter(|t| retained_wait(t)) {
         let wait = crate::coordinator::phase_diagnostics::decision_wait_id(task);
-        if wait.is_none() && !crate::coordinator::phase_diagnostics::context_refresh_blocked(task) {
-            continue;
-        }
         if decisions::pending_for_task(&paths.root, &task.id)?.is_some() {
             continue;
         }
@@ -118,9 +132,16 @@ mod tests {
         storage.save_snapshot(&snapshot).unwrap();
         let preview = reconcile(temp.path(), &id, None).unwrap();
         reconcile(temp.path(), &id, preview["current_sha256"].as_str()).unwrap();
+        // A stopped dev worker may already have released its registry assignment.
+        snapshot.registry.find_task_mut("A").unwrap().worktree = None;
+        storage.save_snapshot(&snapshot).unwrap();
         let file = temp.path().join(".macc/worktree/worker-01/new.txt");
         std::fs::write(&file, "retained").unwrap();
         let args = BTreeMap::from([("storage-mode".into(), "sqlite".into())]);
+        assert!(matches!(
+            preview_live(&paths, &snapshot.registry),
+            Err(MaccError::CheckpointWorktreeReview { .. })
+        ));
         let error = inspect(&paths, &snapshot.registry, &args, "PRD 1/1").unwrap_err();
         let MaccError::CheckpointWorktreeReview { id, sha, message } = error else {
             panic!("{error}")
@@ -133,6 +154,13 @@ mod tests {
         assert!(!inspect(&paths, &registry, &args, "PRD 1/1")
             .unwrap()
             .is_empty());
+        let mut resumed = registry.find_task("A").unwrap().clone();
+        recovery::resume_task_context(temp.path(), &mut resumed).unwrap();
+        assert_eq!(
+            resumed.worktree_path().map(std::path::Path::new),
+            file.parent()
+        );
+        assert_eq!(resumed.branch(), Some("worker-01"));
         assert_eq!(std::fs::read_to_string(file).unwrap(), "retained");
     }
 }

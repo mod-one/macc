@@ -268,3 +268,43 @@ fn public_resume_restores_the_decision_owner_without_dispatching_past_the_gate()
     );
     assert!(!root.join(".macc/state/resume-after-decision.json").exists());
 }
+
+#[test]
+fn resume_reuses_the_registered_running_coordinator() {
+    use macc_core::coordinator::managed_command_registry::{
+        get_managed_command, upsert_managed_command,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    std::fs::create_dir_all(root.join(".macc/state")).unwrap();
+    std::fs::write(
+        root.join(".macc/macc.yaml"),
+        "tools:\n  enabled: []\nautomation:\n  coordinator:\n    reference_branch: main\n    storage_mode: json\n",
+    )
+    .unwrap();
+    let paths = macc_core::ProjectPaths::from_root(root);
+    let pid = std::process::id() as i32;
+    upsert_managed_command(&paths, "run", pid).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_macc"))
+        .arg("--cwd")
+        .arg(root)
+        .args(["coordinator", "resume"])
+        .env("MACC_INTERNAL_INVOCATION", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("already running"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        get_managed_command(&paths, "run").unwrap().unwrap().pid,
+        pid
+    );
+}

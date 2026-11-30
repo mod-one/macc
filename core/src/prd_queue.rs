@@ -557,6 +557,7 @@ async fn run_queue(
     let storage = crate::coordinator_storage::SqliteStorage::new(
         crate::coordinator_storage::CoordinatorStoragePaths::from_project_paths(&paths),
     );
+    let mut handled_answers = std::collections::BTreeSet::new();
     while progress.next < progress.entries.len() {
         let entry = progress.entries[progress.next].clone();
         if inspect(&root.join(&entry.path))?.0.fingerprint != entry.fingerprint {
@@ -567,6 +568,7 @@ async fn run_queue(
             return Err(invalid(reason));
         }
         prepare_registry_transition(&paths, &storage, &mut progress, &entry)?;
+        recovery::cancel_wait(root)?;
         progress.status = "running".into();
         progress.reason = None;
         save(root, &progress)?;
@@ -681,6 +683,18 @@ async fn run_queue(
                 &error.to_string(),
                 "blocking",
             )?;
+            if progress.status == "blocked"
+                && canonical
+                    .automation
+                    .supervisor
+                    .as_ref()
+                    .cloned()
+                    .unwrap_or_default()
+                    .auto_restart
+                && recovery::arm_blocked_run(&paths, config, &entry, &mut handled_answers)?
+            {
+                continue;
+            }
             return Err(error);
         }
         let completed = storage.load_snapshot()?;

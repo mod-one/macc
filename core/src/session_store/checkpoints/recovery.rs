@@ -70,6 +70,7 @@ fn reconcile_mode(root: &Path, id: &str, expected: Option<&str>, automatic: bool
     super::lifecycle::idle(&db, &previous.worktree)?;
     let context::Context {
         mut current,
+        detached_worker,
         payload,
         binding,
         materialization_required,
@@ -132,7 +133,7 @@ fn reconcile_mode(root: &Path, id: &str, expected: Option<&str>, automatic: bool
             "{CODE}: automatic recovery cannot accept changed task requirements"
         )));
     }
-    let diagnostic = json!({"code":CODE,"task_id":previous.task_id,"checkpoint_id":id,"previous_worktree":previous.worktree,"execution_worktree":current.worktree,"previous_source_hashes":previous.source_hashes,"current_source_hashes":current.source_hashes,"requires_contract_review":requires_review,"needs_context_update":needs_context_update,"changed_task_fields":changed_fields(&previous.mandatory_task,&current.mandatory_task)});
+    let diagnostic = json!({"detached_worker":detached_worker,"code":CODE,"task_id":previous.task_id,"checkpoint_id":id,"previous_worktree":previous.worktree,"execution_worktree":current.worktree,"previous_source_hashes":previous.source_hashes,"current_source_hashes":current.source_hashes,"requires_contract_review":requires_review,"needs_context_update":needs_context_update,"changed_task_fields":changed_fields(&previous.mandatory_task,&current.mandatory_task)});
     if expected.is_none() {
         return Ok(
             json!({"previous":previous,"current":current,"current_sha256":sha,"applied":false,"diagnostic":diagnostic}),
@@ -392,15 +393,37 @@ fn task_checkpoint_ids(
 /// Refresh decision bindings only when the task and exact retained Git state match.
 /// Current unresolved decisions remain prerequisites, regardless of consultation mode.
 pub fn ensure_decision_context_ready(root: &Path, task: &str) -> Result<()> {
-    decision_context_ready(root, task, true)
+    decision_context_ready(root, task, true).map(|_| ())
 }
 
 /// Validate the same exact-state guards without reconciling checkpoints.
 pub fn preview_decision_context(root: &Path, task: &str) -> Result<()> {
-    decision_context_ready(root, task, false)
+    decision_context_ready(root, task, false).map(|_| ())
 }
 
-fn decision_context_ready(root: &Path, task: &str, apply: bool) -> Result<()> {
+/// Called by the registry owner while projecting the resolved decision. Restore
+/// only an assignment independently verified by checkpoint reconciliation.
+pub(crate) fn resume_task_context(
+    root: &Path,
+    task: &mut crate::coordinator::model::Task,
+) -> Result<()> {
+    if let Some((path, branch)) = decision_context_ready(root, &task.id, true)? {
+        if task.worktree_path().is_none()
+            && crate::coordinator::phase_diagnostics::context_refresh_blocked(task)
+        {
+            let worker = task.ensure_worktree();
+            worker.worktree_path = Some(path);
+            worker.branch = Some(branch);
+        }
+    }
+    Ok(())
+}
+
+fn decision_context_ready(
+    root: &Path,
+    task: &str,
+    apply: bool,
+) -> Result<Option<(String, String)>> {
     if crate::coordinator::decisions::pending_for_task(root, task)?.is_some() {
         return Err(error(
             "A native decision is still unresolved; context refresh cannot answer it",
@@ -409,18 +432,19 @@ fn decision_context_ready(root: &Path, task: &str, apply: bool) -> Result<()> {
     if !root.join(".macc/memory.db").exists()
         || !authority(root)?.is_some_and(|a| a.mode == "sqlite")
     {
-        return Ok(());
+        return Ok(None);
     }
     let ids = {
         let _guard = lock(root)?;
         let (db, a) = db::active(root)?;
         if !ready(&db)? {
-            return Ok(());
+            return Ok(None);
         }
         active::ids(root, &db, &a.project_id, task, true)?
     };
     let mut plans = Vec::new();
     let mut historical_reviews = Vec::new();
+    let mut assignment = None;
     for id in ids {
         let preview = reconcile(root, &id, None)?;
         let before = &preview["previous"];
@@ -480,10 +504,26 @@ fn decision_context_ready(root: &Path, task: &str, apply: bool) -> Result<()> {
                 ),
             });
         }
+        if preview["diagnostic"]["detached_worker"] == true {
+            let path = after["worktree"]
+                .as_str()
+                .ok_or_else(|| error("Missing checkpoint worktree"))?;
+            let branch = after["branch"]
+                .as_str()
+                .ok_or_else(|| error("Missing checkpoint branch"))?;
+            let candidate = (path.to_owned(), branch.to_owned());
+            if assignment
+                .as_ref()
+                .is_some_and(|previous| previous != &candidate)
+            {
+                return Err(error("Multiple retained workers match this task. Inspect the checkpoints before resuming."));
+            }
+            assignment = Some(candidate);
+        }
         plans.push((id, preview));
     }
     if !apply {
-        return Ok(());
+        return Ok(None);
     }
     // Keep historical review payloads intact. A new review must recapture the
     // corrected code and get a new provider context; its old receipt grants nothing.
@@ -512,5 +552,5 @@ fn decision_context_ready(root: &Path, task: &str, apply: bool) -> Result<()> {
             reconcile_mode(root, &id, preview["current_sha256"].as_str(), true)?;
         }
     }
-    Ok(())
+    Ok(assignment)
 }

@@ -121,6 +121,11 @@ pub struct ThrottledToolInfo {
     pub backoff_seconds: u64,
     pub consecutive_count: u32,
 }
+pub(crate) struct CheckpointReview {
+    id: String,
+    sha: String,
+    pub message: String,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CoordinatorPauseNextAction {
@@ -243,6 +248,7 @@ pub struct AppState {
     pub coordinator_last_refresh: Option<Instant>,
     pub coordinator_running_command: Option<String>,
     pub coordinator_last_result: Option<String>,
+    pub(crate) checkpoint_review: Option<CheckpointReview>,
     pub coordinator_pause_error: Option<String>,
     pub coordinator_pause_summary: Option<CoordinatorRunSummary>,
     pub coordinator_pause_command: Option<String>,
@@ -434,6 +440,7 @@ impl AppState {
             coordinator_last_refresh: None,
             coordinator_running_command: None,
             coordinator_last_result: None,
+            checkpoint_review: None,
             coordinator_pause_error: None,
             coordinator_pause_summary: None,
             coordinator_finished_message: None,
@@ -1772,6 +1779,9 @@ impl AppState {
                     );
                 }
             }
+            Err(macc_core::MaccError::CheckpointWorktreeReview { id, sha, message }) => {
+                self.checkpoint_review = Some(CheckpointReview { id, sha, message });
+            }
             Err(err) => {
                 self.set_status(
                     UiStatusLevel::Error,
@@ -1783,6 +1793,33 @@ impl AppState {
                     Some(Duration::from_secs(6)),
                 );
             }
+        }
+    }
+
+    pub(crate) fn confirm_checkpoint_resume(&mut self) {
+        let Some(review) = self.checkpoint_review.take() else {
+            return;
+        };
+        let command = CoordinatorCommand::ResumePausedRun;
+        let result = self.gate_coordinator_action(&command).and_then(|_| {
+            let paths = self
+                .project_paths
+                .as_ref()
+                .ok_or_else(|| macc_core::MaccError::Validation("No project loaded.".into()))?;
+            macc_core::session_store::checkpoints::reconcile(
+                &paths.root,
+                &review.id,
+                Some(&review.sha),
+            )?;
+            Ok(())
+        });
+        match result {
+            Ok(()) => self.start_coordinator_command(command),
+            Err(error) => self.set_status(
+                UiStatusLevel::Error,
+                format!("{error}. Run Resume to refresh the preview."),
+                None,
+            ),
         }
     }
 
@@ -6607,6 +6644,23 @@ mod tests {
         let macc_dir = dir.join(".macc");
         fs::create_dir_all(&macc_dir).expect("create .macc");
         fs::write(macc_dir.join("macc.yaml"), "tools:\n  enabled: []\n").expect("write config");
+    }
+
+    #[test]
+    fn checkpoint_resume_preview_shows_the_file_and_enter_defers() {
+        use crate::workspace_tests::{fixture, render, text};
+        let (_dir, mut state) = fixture();
+        state.checkpoint_review = Some(CheckpointReview {
+            id: "retained".into(),
+            sha: "preview".into(),
+            message: "worker-01: docs/sheet-viewer-verification.md".into(),
+        });
+        let screen = text(&render(&state, 120, 35));
+        assert!(screen.contains("sheet-viewer-verification.md"));
+        assert!(screen.contains("Keep and resume"));
+        crate::handle_key(&mut state, crossterm::event::KeyCode::Enter);
+        assert!(state.checkpoint_review.is_none());
+        assert!(state.coordinator_running_command.is_none());
     }
 
     #[test]

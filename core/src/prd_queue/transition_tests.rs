@@ -490,3 +490,38 @@ fn manual_merge_requires_integration_and_preserves_pending_gates() {
     assert!(saved.find_task("OLD").unwrap().is_merged());
     assert_eq!(saved.find_task("OTHER").unwrap().state, "pending_approval");
 }
+
+#[test]
+fn resume_while_supervisor_holds_intervention_lock_queues_operator_request() {
+    let (tmp, cfg) = fixture();
+    let root = tmp.path();
+    let paths = crate::ProjectPaths::from_root(root);
+    let mut config = crate::config::CanonicalConfig::default();
+    config.automation.coordinator = Some(cfg);
+    config
+        .automation
+        .supervisor
+        .get_or_insert_with(Default::default)
+        .auto_restart = false;
+    crate::save_canonical_config(&paths, &config).unwrap();
+    let mut progress = load(root).unwrap();
+    progress.next = 0;
+    progress.status = "blocked".into();
+    save(root, &progress).unwrap();
+    let _owner = crate::supervisor::instance::Owner::acquire(root).unwrap();
+    let _intervention = crate::fs_lock::AdvisoryLock::acquire(
+        &root.join(".macc/state/supervisor-intervention.lock"),
+        std::time::Duration::ZERO,
+        "test intervention",
+    )
+    .unwrap();
+    let result = recovery::stopped(&paths, None).unwrap().unwrap();
+    assert!(result.contains("Resume queued"), "{result}");
+    let ticket: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root.join(".macc/state/resume-after-decision.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ticket["operator_requested"], true);
+    assert_eq!(ticket["entry"]["path"], "old.json");
+    assert_eq!(load(root).unwrap().status, "blocked");
+}

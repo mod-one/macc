@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) struct Context {
     pub current: Checkpoint,
+    pub detached_worker: bool,
     pub payload: Option<Value>,
     pub binding: Value,
     pub materialization_required: bool,
@@ -19,6 +20,7 @@ pub(super) fn resolve_mode(
 ) -> Result<Context> {
     let mut target = Path::new(&previous.worktree).to_path_buf();
     let mut payload = None;
+    let mut detached_worker = false;
     let mut owner = Value::Null;
     let mut prd_binding = Value::Null;
     if previous.role != "merge_fix"
@@ -55,7 +57,12 @@ pub(super) fn resolve_mode(
             if matches!(task.state.as_str(), "merged" | "done") {
                 return Err(error("Checkpoint recovery cannot reopen a delivered task"));
             }
-            if let Some(path) = task.worktree_path() {
+            let detached = task.worktree_path().is_none()
+                && crate::coordinator::phase_diagnostics::context_refresh_blocked(task);
+            let assignment = task
+                .worktree_path()
+                .or(detached.then_some(previous.worktree.as_str()));
+            if let Some(path) = assignment {
                 target = Path::new(path)
                     .canonicalize()
                     .map_err(|e| error(e.to_string()))?;
@@ -68,7 +75,24 @@ pub(super) fn resolve_mode(
                         "Checkpoint recovery target is outside the managed worker pool",
                     ));
                 }
-                if task.branch()
+                if detached
+                    && registry.tasks.iter().any(|other| {
+                        other.id != task.id
+                            && other.worktree_path().is_some_and(|p| {
+                                root.join(p).canonicalize().is_ok_and(|p| p == target)
+                            })
+                    })
+                {
+                    return Err(error("Checkpoint worker is now assigned to another task. Original work preserved."));
+                }
+                if detached {
+                    detached_worker = true;
+                    git_state::task_sources(&target, &previous.task_id)?;
+                }
+                let expected_branch = task
+                    .branch()
+                    .or(detached.then_some(previous.branch.as_str()));
+                if expected_branch
                     != Some(
                         git_state::text(&target, &["symbolic-ref", "--short", "HEAD"])?.as_str(),
                     )
@@ -156,6 +180,7 @@ pub(super) fn resolve_mode(
         crate::coordinator::decisions::checkpoint_binding(root, &previous.task_id)?;
     Ok(Context {
         current,
+        detached_worker,
         payload,
         materialization_required,
         binding: json!({"owner":owner,"authoritative_prd":prd_binding,"worker_prd_sha256":local_prd,"previous_worker_revision":prior_git.revision,"previous_worker_digest":prior_git.digest}),

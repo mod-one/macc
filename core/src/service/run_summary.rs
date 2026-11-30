@@ -187,9 +187,7 @@ pub fn load_latest_run_summary(
     let headline = headline_for(latest, blocked_task, dependent_task_ids.len());
     let next_action = blocked_task
         .and_then(|task| {
-            task.task_runtime
-                .resume_check
-                .as_deref()
+            crate::coordinator::phase_diagnostics::current_resume_check(task)
                 .and_then(|check| check.next_action(&task.id))
                 .or_else(|| waits.next_action(task))
         })
