@@ -800,3 +800,98 @@ fn resume_check_observes_intervention_and_restores_only_retained_fix() {
     assert!(resolution.fields.is_empty());
     store.verify().unwrap();
 }
+
+#[test]
+fn manual_integration_defers_only_the_confirmed_qualification_across_queue_entries() {
+    use crate::{coordinator::state::coordinator_state_registry_save, prd_queue};
+    let (tmp, mut store, _, _, mut policy) = fixture();
+    let root = tmp.path();
+    let path = root.join(".macc/macc.yaml");
+    let mut config = crate::load_canonical_config(&path).unwrap();
+    let files = vec![String::from("source.json"), String::from("later.json")];
+    let cfg = config.automation.coordinator.as_mut().unwrap();
+    cfg.prd_files = files.clone();
+    cfg.prd_file = None;
+    policy.human_question_min_risk = Consultation::NeverAsk;
+    cfg.decisions = Some(policy.clone());
+    std::fs::write(&path, config.to_yaml().unwrap()).unwrap();
+    let mut source = json!({"tasks":[{"id":"A","title":"Implement","acceptance_criteria":["Measure on workstation"]}]});
+    let mut later =
+        json!({"tasks":[{"id":"Q","title":"Qualify","acceptance_criteria":["Run checks"]}]});
+    let write = |path: &str, v: &serde_json::Value| {
+        std::fs::write(root.join(path), serde_json::to_vec(v).unwrap()).unwrap()
+    };
+    write("source.json", &source);
+    write("later.json", &later);
+    git(root, &["add", "source.json", "later.json"]);
+    git(root, &["commit", "-m", "Initial contracts"]);
+    let mut registry = TaskRegistry::from_value(&source).unwrap();
+    registry.tasks[0].state = "blocked".into();
+    coordinator_state_registry_save(root, &Default::default(), &registry.to_value().unwrap())
+        .unwrap();
+    let plan = store
+        .ensure_plan(root, Path::new("source.json"), "main", &registry)
+        .unwrap();
+    let entries = prd_queue::validate(root, &files).unwrap();
+    prd_queue::save(
+        root,
+        &prd_queue::Progress {
+            entries,
+            next: 0,
+            status: "blocked".into(),
+            reason: None,
+        },
+    )
+    .unwrap();
+    let decision = store
+        .submit(
+            &plan,
+            physical_request("workstation"),
+            "worker",
+            "agent",
+            &policy,
+        )
+        .unwrap();
+    git(
+        root,
+        &[
+            "commit",
+            "--allow-empty",
+            "-m",
+            "feat: A - implemented",
+            "-m",
+            "[macc:task A]\n[macc:phase dev]",
+        ],
+    );
+    source["tasks"][0]["acceptance_criteria"] = json!(["Defer workstation measurements to Q"]);
+    later["tasks"][0]["acceptance_criteria"] = json!(["Run checks", "Measure on workstation"]);
+    write("source.json", &source);
+    write("later.json", &later);
+    let token = digest(&store.qualification_preview(&plan).unwrap().unwrap());
+    later["tasks"][0]["title"] = json!("Another edit");
+    write("later.json", &later);
+    assert!(store
+        .confirm_qualification_transfer(&plan.id, &token, "operator", None)
+        .is_err());
+    assert_eq!(
+        store.decision(&decision.id).unwrap().status,
+        "blocked_external"
+    );
+    later["tasks"][0]["title"] = json!("Qualify");
+    write("later.json", &later);
+    let (s, t) = store
+        .confirm_qualification_transfer(&plan.id, &token, "operator", None)
+        .unwrap();
+    store.project(root).unwrap();
+    assert_eq!(store.plan(&s).unwrap().graph, source);
+    assert_eq!(store.plan(&t).unwrap().graph, later);
+    assert_eq!(store.decision(&decision.id).unwrap().status, "superseded");
+    assert!(store.decision(&decision.id).unwrap().resolution.is_none());
+    let queue = prd_queue::load(root).unwrap();
+    assert_eq!(queue.next, 0);
+    assert_eq!(queue.entries, prd_queue::validate(root, &files).unwrap());
+    assert!(store
+        .confirm_qualification_transfer(&s, &token, "operator", None)
+        .is_err());
+    store.verify().unwrap();
+}

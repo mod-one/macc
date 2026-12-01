@@ -215,6 +215,13 @@ fn extract_task_ids_from_commits(commits: &[GitCommitInfo]) -> BTreeMap<String, 
 
 /// Run the reconciliation logic (pure, no side effects).
 ///
+// Releasing a worker does not release its outstanding review or decision obligations.
+fn requires_phase_validation(task: &crate::coordinator::model::Task) -> bool {
+    task.task_runtime.extra.contains_key("decision_context")
+        || task.task_runtime.extra.contains_key("decision_wait")
+        || task.task_runtime.retained_review.is_some()
+}
+
 /// Compares task IDs found in commits against the registry and produces
 /// a report of tasks to transition.
 pub fn reconcile(registry: &TaskRegistry, commits: &[GitCommitInfo]) -> ReconcileReport {
@@ -238,14 +245,11 @@ pub fn reconcile(registry: &TaskRegistry, commits: &[GitCommitInfo]) -> Reconcil
     }
 
     for (task_id, (sha, subject)) in &commit_tasks {
-        if registry.find_task(task_id).is_some_and(|task| {
-            task.is_human_approval_gate()
-                || (task.has_worktree_attached()
-                    && (task.task_runtime.extra.contains_key("decision_context")
-                        || task.task_runtime.extra.contains_key("decision_wait")
-                        || task.task_runtime.retained_review.is_some()))
-        }) {
-            // A commit in Git cannot certify an assigned task's decision or review receipt.
+        if registry
+            .find_task(task_id)
+            .is_some_and(|task| task.is_human_approval_gate() || requires_phase_validation(task))
+        {
+            // A commit in Git cannot certify a task's decision or review receipt.
             continue;
         }
 
@@ -462,7 +466,8 @@ pub fn sync_unmerged_branches(
                 && (task.branch() == Some(branch.as_str())
                     || task.task_runtime.last_branch.as_deref() == Some(branch.as_str())
                     || (discovered_task_ids.contains(&task.id)
-                        && (task.task_runtime.retries_count() > 0
+                        && (requires_phase_validation(task)
+                            || task.task_runtime.retries_count() > 0
                             || task.task_runtime.attempt.unwrap_or_default() > 0)))
         });
         if let Some(task) = retained {

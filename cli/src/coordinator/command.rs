@@ -419,10 +419,10 @@ Performers cannot commit without it. Fix this first:\n\
         .as_ref()
         .map(|adapter| adapter as &dyn macc_core::coordinator::control_plane::CoordinatorLog);
 
-    let execute = || {
+    let execute = |action| {
         engine.coordinator_execute_command(
             paths,
-            command.clone(),
+            action,
             CoordinatorCommandRequest {
                 canonical: Some(canonical),
                 coordinator_cfg,
@@ -431,7 +431,7 @@ Performers cannot commit without it. Fix this first:\n\
             },
         )
     };
-    let first = execute().map_err(|err| {
+    let first = execute(command.clone()).map_err(|err| {
         // The queue fingerprint can detect the very same edit before decision control.
         if command == CoordinatorCommand::SyncRegistry
             && input.env_cfg.prd.is_none()
@@ -445,13 +445,14 @@ Performers cannot commit without it. Fix this first:\n\
         err
     });
     let mut attempt = first;
+    let mut recovery_action = command.clone();
     let response = loop {
         match attempt {
             Err(
                 ref err @ MaccError::CheckpointWorktreeReview {
                     ref id, ref sha, ..
                 },
-            ) if interactive_recovery && command == CoordinatorCommand::ResumePausedRun => {
+            ) if interactive_recovery && recovery_action == CoordinatorCommand::ResumePausedRun => {
                 eprintln!("{err}");
                 eprintln!("[d] Inspect Git changes   [c] Keep changes and resume   [Enter] Later");
                 let mut answer = String::new();
@@ -485,14 +486,24 @@ Performers cannot commit without it. Fix this first:\n\
                         return Ok(());
                     }
                 }
-                attempt = execute();
+                attempt = execute(recovery_action.clone());
             }
             Err(MaccError::PrdPlanDrift { plan_id, message })
-                if interactive_recovery && command == CoordinatorCommand::SyncRegistry =>
+                if interactive_recovery
+                    && matches!(
+                        recovery_action,
+                        CoordinatorCommand::SyncRegistry | CoordinatorCommand::ResumePausedRun
+                    ) =>
             {
                 eprintln!("{message}");
-                crate::commands::decisions::confirm_sync_edits(&paths.root, &plan_id)?;
-                break execute()?;
+                let resume = crate::commands::decisions::confirm_sync_edits(&paths.root, &plan_id)?;
+                let synced = execute(CoordinatorCommand::SyncRegistry)?;
+                if resume || recovery_action == CoordinatorCommand::ResumePausedRun {
+                    recovery_action = CoordinatorCommand::ResumePausedRun;
+                    attempt = execute(recovery_action.clone());
+                } else {
+                    break synced;
+                }
             }
             result => break result?,
         }

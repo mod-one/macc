@@ -25,6 +25,23 @@ pub(crate) fn align_locked(
     }
     let entries = validate(root, &cfg.prd_files)?;
     if current.entries != entries {
+        if cfg.decisions.as_ref().is_some_and(|p| p.enabled)
+            && current
+                .entries
+                .get(current.next)
+                .zip(entries.get(current.next))
+                .is_some_and(|(old, new)| {
+                    old.path == new.path
+                        && old.fingerprint != new.fingerprint
+                        && open.iter().all(|task| old.task_ids.contains(&task.id))
+                })
+        {
+            if let Err(drift @ crate::MaccError::PrdPlanDrift { .. }) =
+                decisions::read_active_plan(root)
+            {
+                return Err(drift);
+            }
+        }
         return Err(changed_error(&current.entries, &entries));
     }
     if let Some(entry) = current

@@ -21,6 +21,7 @@ pub(crate) use context_identity::validate as validate_context_identity;
 mod effects;
 mod file_review;
 mod graph;
+mod qualification;
 pub use file_review::FileReview;
 pub(crate) use graph::contract as task_contract;
 mod intake;

@@ -9,6 +9,35 @@ pub(super) fn reconcile_file(
     let store = dm::Store::inspect_registered(root)?
         .ok_or_else(|| dm::error("No registered decision plan in this project"))?;
     let plan = store.plan(id)?;
+    if let Some(challenge) = store.qualification_preview(&plan)? {
+        let token = dm::digest(&challenge);
+        let signed = dm::policy(root)?.trust_mode == "secure_approval";
+        if let Some(confirmed) = confirm {
+            drop(store);
+            let mut store = dm::Store::open(root)?;
+            let proof = proof.map(|p| read(p, 65536)).transpose()?;
+            store.confirm_qualification_transfer(
+                id,
+                confirmed,
+                &operator(root)?,
+                proof.as_ref(),
+            )?;
+            return Ok(
+                json!({"source":plan.source,"status":"qualification deferred, still unverified","next":"macc coordinator resume"}),
+            );
+        }
+        let suffix = if signed {
+            " --attestation-file signed-attestation.json"
+        } else {
+            ""
+        };
+        let mut report = json!({"qualification_deferral":challenge["subject"],"confirmation":token,
+            "next":format!("macc decisions graph reconcile-file --plan {id} --confirm {token}{suffix}")});
+        if signed {
+            report["challenge"] = challenge;
+        }
+        return Ok(report);
+    }
     let Some(review) = store.review_prd_file(&plan)? else {
         return Ok(
             json!({"source":plan.source, "status":"already in sync", "next":if plan.projected_version == plan.graph_version {"macc coordinator sync"} else {"macc decisions recover"}}),
@@ -56,16 +85,33 @@ pub(super) fn reconcile_file(
     Ok(report)
 }
 
-pub(crate) fn confirm_sync_edits(root: &Path, id: &str) -> Result<()> {
+pub(crate) fn confirm_sync_edits(root: &Path, id: &str) -> Result<bool> {
     use std::io::{self, Write};
     let preview = reconcile_file(root, id, None, None)?;
     let Some(token) = preview["confirmation"].as_str() else {
-        return Ok(());
+        return Ok(false);
     };
     if preview.get("challenge").is_some() {
         return Err(dm::error(format!("A signed approval is required. Review the challenge with macc decisions graph reconcile-file --plan {id}")));
     }
-    eprintln!("\nProposed values");
+    let transfer = preview.get("qualification_deferral");
+    if let Some(t) = transfer {
+        eprintln!(
+            "Code integrated on {} at {}. Qualification still open.",
+            t["branch"], t["integrated_commit"]
+        );
+        eprintln!("Intervention {}: {}", t["decision"], t["question"]);
+        eprintln!("{} in {}", t["task"], t["source"]);
+        print_field("Approved criteria", &t["approved_criteria"]);
+        print_field("Proposed criteria", &t["proposed_criteria"]);
+        eprintln!(
+            "Defer qualification to {} in {}",
+            t["target_task"], t["target"]
+        );
+        print_field("Added criteria", &t["added_criteria"]);
+    } else {
+        eprintln!("\nProposed values");
+    }
     for op in preview["operations"].as_array().into_iter().flatten() {
         if let (Some(id), Some(fields)) = (op["task_id"].as_str(), op["changes"].as_object()) {
             eprintln!("  {id}");
@@ -81,7 +127,11 @@ pub(crate) fn confirm_sync_edits(root: &Path, id: &str) -> Result<()> {
             print_field(field, value);
         }
     }
-    eprint!("\nApprove these edits and continue sync? [y/N] ");
+    if transfer.is_some() {
+        eprint!("\nApprove this deferral and resume the coordinator? [y/N] ");
+    } else {
+        eprint!("\nApprove these edits and continue sync? [y/N] ");
+    }
     io::stderr().flush().map_err(|e| dm::error(e.to_string()))?;
     let mut answer = String::new();
     io::stdin()
@@ -97,7 +147,7 @@ pub(crate) fn confirm_sync_edits(root: &Path, id: &str) -> Result<()> {
     }
     let result = reconcile_file(root, id, Some(token), None)?;
     eprintln!("Plan updated. Continuing sync for {}.", result["source"]);
-    Ok(())
+    Ok(transfer.is_some())
 }
 
 fn print_field(field: &str, value: &Value) {

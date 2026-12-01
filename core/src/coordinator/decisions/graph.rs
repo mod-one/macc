@@ -308,9 +308,7 @@ impl Store {
                 )
                 .is_some()
             {
-                return Err(error(
-                    "Delivered history is immutable; add a corrective task instead",
-                ));
+                return Err(error(format!("Delivered history is immutable: {id} is recorded as merged or has a task commit on {}. Restore its approved definition and add a corrective task, or preview an explicit qualification transfer to a later queued task.", plan.reference_branch)));
             }
             if registry.find_task(id).is_some_and(|t| {
                 t.task_runtime

@@ -45,6 +45,17 @@ fn sync_identifies_drift_then_accepts_only_the_reviewed_file() {
     };
     let sync = ["coordinator", "sync"];
     ok(&sync);
+    // A routine sync must preserve runtime data in the authoritative SQLite
+    // registry even when the optional JSON mirror is absent.
+    use macc_core::coordinator::state::{
+        coordinator_state_registry_load, coordinator_state_registry_save,
+    };
+    let mut registry = coordinator_state_registry_load(root, &Default::default()).unwrap();
+    registry["tasks"][0]["task_runtime"]["retries"] = json!(2);
+    coordinator_state_registry_save(root, &Default::default(), &registry).unwrap();
+    ok(&sync);
+    let persisted = coordinator_state_registry_load(root, &Default::default()).unwrap();
+    assert_eq!(persisted["tasks"][0]["task_runtime"]["retries"], 2);
     let plan = Store::inspect_registered(root)
         .unwrap()
         .unwrap()
@@ -53,7 +64,9 @@ fn sync_identifies_drift_then_accepts_only_the_reviewed_file() {
         .pop()
         .unwrap();
     fs::write(&file, graph("first edit").to_string()).unwrap();
-    ok(&["coordinator", "prds", "reset", "--confirm"]);
+    let reset = run(&["coordinator", "prds", "reset", "--confirm"]);
+    assert!(!reset.status.success());
+    assert!(String::from_utf8_lossy(&reset.stderr).contains("Queue progress preserved"));
     let rejected = run(&sync);
     assert!(!rejected.status.success());
     let message = String::from_utf8_lossy(&rejected.stderr);

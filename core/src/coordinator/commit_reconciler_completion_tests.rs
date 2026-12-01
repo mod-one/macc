@@ -142,3 +142,19 @@ fn a_new_checkpoint_after_a_delivery_does_not_get_merged_implicitly() {
     assert_eq!(git(root, &["rev-parse", "main"]), base);
     assert_eq!(tasks.tasks[0].state, "todo");
 }
+
+#[test]
+fn an_integrated_dev_commit_cannot_complete_a_released_task_under_review() {
+    let mut tasks = registry();
+    tasks.tasks[0]
+        .task_runtime
+        .extra
+        .insert("decision_context".into(), json!({"phase":"dev"}));
+    let msg = "feat: TASK-001 - implemented\n\n[macc:task TASK-001]\n[macc:phase dev]";
+    let commit = GitCommitInfo {
+        sha: "test".into(),
+        subject: "implemented".into(),
+        full_message: msg.into(),
+    };
+    assert!(reconcile(&tasks, &[commit]).reconciled.is_empty());
+}
