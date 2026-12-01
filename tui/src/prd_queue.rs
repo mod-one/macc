@@ -37,7 +37,7 @@ impl Editor {
             Ok(progress) if !progress.entries.is_empty() => format!(
                 "Saved progress: {} | {}/{} completed. {}",
                 progress.status,
-                progress.next,
+                progress.completed_count(),
                 progress.entries.len(),
                 progress.reason.unwrap_or_default()
             ),

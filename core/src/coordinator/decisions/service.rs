@@ -207,12 +207,25 @@ fn snapshot_for_plan(
     plan: &Plan,
     projection_error: Option<String>,
 ) -> Result<Value> {
+    let progress = crate::prd_queue::load(root)?;
+    let mut visible = store.applicable_decisions(plan)?;
+    for retained in store.plans()?.into_iter().filter(|other| {
+        other.id != plan.id
+            && other.reference_branch == plan.reference_branch
+            && crate::prd_queue::displays_plan(root, &progress, other)
+    }) {
+        for decision in store.applicable_decisions(&retained)? {
+            if !visible.iter().any(|existing| existing.id == decision.id) {
+                visible.push(decision);
+            }
+        }
+    }
     Ok(json!({
         "enabled": true,
         "policy": p,
         "projection_error": projection_error,
         "plan": plan,
-        "decisions": store.applicable_decisions(plan)?,
+        "decisions": visible,
         "events": store.scoped_history(plan)?,
         "operations": store.operations(&plan.id)?,
         "delivery": store.delivery_status(plan, p)?,
@@ -991,6 +1004,13 @@ impl Store {
             return Err(error("Conditional approval requires a binding answer; apply its graph effects only after checked conditions pass"));
         }
         super::response::validate_intervention(&pending.request, input)?;
+        if input.apply_patch {
+            let plan = self.plan(&pending.plan_id)?;
+            let progress = crate::prd_queue::load(&self.root)?;
+            if crate::prd_queue::displays_plan(&self.root, &progress, &plan) {
+                return Err(error("This PRD is retained. Record the response and review graph changes separately when its registry is active."));
+            }
+        }
         let selected_patch = input
             .patch
             .as_ref()

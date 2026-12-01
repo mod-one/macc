@@ -588,7 +588,12 @@ pub(crate) fn effective_dependency_ids<'a>(
 ) -> HashSet<String> {
     let mut satisfied = satisfied_dependency_ids(registry);
     let local: HashSet<_> = registry.tasks.iter().map(|t| &t.id).collect();
-    satisfied.extend(external.filter(|id| !local.contains(id)).cloned());
+    let waiting: HashSet<_> = registry.queue_blocked_dependencies().collect();
+    satisfied.extend(
+        external
+            .filter(|id| !local.contains(id) && !waiting.contains(id.as_str()))
+            .cloned(),
+    );
     satisfied
 }
 
@@ -609,11 +614,20 @@ pub(crate) fn satisfied_dependency_ids(registry: &TaskRegistry) -> HashSet<Strin
 /// `todo` and can be selected normally.
 pub fn reconcile_task_blocks(registry: &mut TaskRegistry, now: &str) -> Vec<String> {
     let mut changed = BTreeSet::new();
+    let external: Vec<_> = registry
+        .queue_blocked_dependencies()
+        .map(|id| Task {
+            id: id.into(),
+            state: "blocked".into(),
+            ..Task::default()
+        })
+        .collect();
     loop {
         let snapshot = registry.clone();
         let tasks_by_id: HashMap<&str, &Task> = snapshot
             .tasks
             .iter()
+            .chain(&external)
             .filter(|task| !task.id.is_empty())
             .map(|task| (task.id.as_str(), task))
             .collect();

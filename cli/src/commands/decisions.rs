@@ -499,7 +499,11 @@ fn execute(root: &Path, action: &Action) -> Result<Value> {
         store.import_archive(&bundle, allowed_signers, *enroll_project)?;
         return Ok(json!({"imported":true,"project_id":store.project_id}));
     }
-    let (mut store, plan) = if matches!(
+    let (mut store, plan) = if let Action::Answer { id, .. } = action {
+        macc_core::prd_queue::answer_plan(root, id)?
+    } else if let Action::Show { id } | Action::Revise { id, .. } = action {
+        macc_core::prd_queue::decision_plan(root, id)?
+    } else if matches!(
         action,
         Action::Show { .. }
             | Action::TaskContext { .. }

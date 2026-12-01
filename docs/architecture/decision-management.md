@@ -717,3 +717,18 @@ The stopped supervisor recognizes legacy `DM_STALE` incidents as native recovery
 candidates. It can reconcile and resume without source repair, including after a
 non-repairable/non-human AI diagnosis when native evidence proves a pending safe
 context update. Model-provided shell commands are never executed as recovery.
+
+### Continuing a PRD queue after an unavailable intervention
+
+When an operator records that a required intervention is unavailable, the task
+keeps its retained work and remains open. The coordinator can run eligible work
+in later PRDs. A task may start when its declared dependencies are satisfied.
+A task in a retained PRD supplies dependency credit only after delivery has
+been recorded. To make an entire PRD wait for the preceding PRD, set the
+top-level JSON field `"requires_previous_prd_completion": true`.
+
+The active PRD and queue events show where execution continued. Run
+`macc coordinator prds status` to see the retained PRDs. An updated decision can
+wake the queue when automatic restart is enabled. Otherwise use
+`macc coordinator resume`. Approval of a PRD revision is required to defer or
+change a mandatory criterion.

@@ -632,7 +632,8 @@ impl Center {
                         );
                     }
                     Action::Challenge { id, version, input } => {
-                        let d = store.decision_in_scope(&plan, &id)?;
+                        let (owner, plan) = macc_core::prd_queue::decision_plan(&root, &id)?;
+                        let d = owner.decision_in_scope(&plan, &id)?;
                         if d.version != version {
                             return Err(dm::error(
                                 "Request changed; refresh before preparing a challenge",

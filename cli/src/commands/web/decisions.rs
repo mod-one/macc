@@ -146,7 +146,15 @@ pub(super) async fn mutate(
                 .map_err(ApiError::from);
         }
         let p = dm::policy(root)?;
-        let (mut store, plan) = if matches!(
+        let (mut store, plan) = if let Mutation::Answer { id, .. } = &action {
+            macc_core::prd_queue::answer_plan(root, id)?
+        } else if let Mutation::Operator {
+            intent: dm::OperatorIntent::Answer { id, .. } | dm::OperatorIntent::Revise { id, .. },
+            ..
+        } = &action
+        {
+            macc_core::prd_queue::decision_plan(root, id)?
+        } else if matches!(
             action,
             Mutation::ArtifactAdd { .. }
                 | Mutation::ArtifactGet { .. }

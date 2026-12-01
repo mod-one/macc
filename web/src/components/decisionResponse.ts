@@ -16,7 +16,7 @@ export const responseTypes: Record<InterventionResponse,string> = {
   completed:'Action completed — report the result',
   confirm_fact:'Confirm a fact (operator statement)',
   defer_observation:'Explicitly defer observation; keep it unverified',
-  unable:'Unable to help — keep dependent work stopped',
+  unable:'Required intervention is unavailable',
 };
 export function responseMode(current:Decision,draft:DecisionDraft):InterventionResponse {
   return current.request.options.find(o=>o.id===draft.option)?.intervention_response

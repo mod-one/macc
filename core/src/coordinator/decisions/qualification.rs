@@ -201,7 +201,7 @@ impl Store {
         let [(current, (source, _)), (later, (target, original))] = changes.as_slice() else {
             return Ok(None);
         };
-        if *current != queue.next || later <= current {
+        if *current != queue.next || later <= current || queue.delivered_at(*later) {
             return Ok(None);
         }
         let source_graph = validated_graph(&self.root, source)?;

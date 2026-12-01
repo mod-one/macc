@@ -184,7 +184,13 @@ impl Store {
             sql(tx.commit())?;
             return Ok(plan);
         }
-        validate(&graph, &registry.external_merged_task_ids)?;
+        let known = registry
+            .external_merged_task_ids
+            .iter()
+            .cloned()
+            .chain(registry.queue_blocked_dependencies().map(str::to_owned))
+            .collect();
+        validate(&graph, &known)?;
         let plan = Plan {
             id: uuid::Uuid::new_v4().to_string(),
             project_id: self.project_id.clone(),
@@ -414,7 +420,13 @@ impl Store {
                 }
             }
         }
-        validate(&graph, &registry.external_merged_task_ids)?;
+        let known = registry
+            .external_merged_task_ids
+            .iter()
+            .cloned()
+            .chain(registry.queue_blocked_dependencies().map(str::to_owned))
+            .collect();
+        validate(&graph, &known)?;
         Ok(graph)
     }
     /// Turn a legacy editor replacement into a CAS-protected graph proposal.

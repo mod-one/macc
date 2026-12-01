@@ -18,7 +18,7 @@ fn ask_reset(
     println!("This resets the PRD queue progress:");
     println!(
         "  - the cursor returns to the first PRD (currently {}/{} completed, status: {})",
-        progress.next,
+        progress.completed_count(),
         progress.entries.len(),
         if progress.status.is_empty() {
             "not started"
@@ -99,11 +99,14 @@ pub fn handle(paths: &ProjectPaths, args: &[String]) -> Result<()> {
                 } else {
                     &progress.status
                 },
-                progress.next,
+                progress.completed_count(),
                 progress.entries.len()
             );
             if let Some(entry) = progress.entries.get(progress.next) {
                 println!("Current: {}", entry.path);
+            }
+            for (entry, ids) in progress.retained_prds() {
+                println!("Waiting: {} ({})", entry.path, ids.join(", "));
             }
             if let Some(reason) = progress.reason {
                 println!("Cause: {reason}");
@@ -310,6 +313,7 @@ mod tests {
                 next: 1,
                 status: "completed".into(),
                 reason: None,
+                ..Default::default()
             },
         )
         .unwrap();

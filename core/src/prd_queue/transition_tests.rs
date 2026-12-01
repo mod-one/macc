@@ -26,6 +26,7 @@ fn fixture() -> (tempfile::TempDir, CoordinatorConfig) {
             next: 1,
             status: "completed".into(),
             reason: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -400,6 +401,7 @@ fn resume_restores_only_the_archived_series_owning_the_registry() {
         next: 0,
         status: "ready".into(),
         reason: None,
+        ..Default::default()
     };
     save(root, &progress).unwrap();
     let registry = json!({"tasks":[{"id":"NEW","state":"blocked"}]});

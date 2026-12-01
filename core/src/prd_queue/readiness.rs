@@ -108,6 +108,7 @@ mod tests {
                 next: 1,
                 status: "ready".into(),
                 reason: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -140,6 +141,7 @@ mod tests {
                 next: 2,
                 status: "completed".into(),
                 reason: None,
+                ..Default::default()
             },
         )
         .unwrap();

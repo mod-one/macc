@@ -840,6 +840,7 @@ fn manual_integration_defers_only_the_confirmed_qualification_across_queue_entri
             next: 0,
             status: "blocked".into(),
             reason: None,
+            ..Default::default()
         },
     )
     .unwrap();

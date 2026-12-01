@@ -197,6 +197,9 @@ impl PendingDecision {
         if self.status == "blocked_external" {
             return format!("DM_PENDING: blocked: external intervention required; decision {}: {}. Action: {}. Unavailable: {}. Retained work is preserved", self.id, self.question, self.action.as_deref().unwrap_or(&self.question), self.inaccessible_reason.as_deref().unwrap_or("Inspect the exact native request"));
         }
+        if self.status == "rejected" && self.action.is_some() {
+            return format!("DM_PENDING: Response recorded; requested intervention unavailable (decision {}). {}. Work retained.", self.id, self.question);
+        }
         format!(
             "DM_PENDING: Decision {} ({}) awaits operator resolution: {}",
             self.id, self.status, self.question

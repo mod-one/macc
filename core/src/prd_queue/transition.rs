@@ -59,6 +59,9 @@ pub fn preview(root: &Path, config: &CoordinatorConfig, entries: &[Entry]) -> Re
         super::identity::check(root, config, &previous, entries)?;
         return Ok(previous);
     }
+    if !previous.continuity.is_empty() {
+        return Err(blocked("the queue still contains retained PRDs"));
+    }
     if previous.next > previous.entries.len() {
         return Err(blocked("invalid recorded queue cursor"));
     }
@@ -106,6 +109,7 @@ pub fn preview(root: &Path, config: &CoordinatorConfig, entries: &[Entry]) -> Re
             "ready".into()
         },
         reason: if extension { previous.reason } else { None },
+        ..Default::default()
     })
 }
 
@@ -202,6 +206,11 @@ fn archive(
 /// Explicit reset uses the same archive; caller owns the existing queue lock.
 pub fn reset_locked(root: &Path, config: &CoordinatorConfig) -> Result<()> {
     let previous = load(root)?;
+    if !previous.continuity.is_empty() {
+        return Err(blocked(
+            "the queue still contains retained PRDs; use coordinator resume",
+        ));
+    }
     let current = registry(root, config)?;
     let open: Vec<_> = current
         .tasks
@@ -237,6 +246,7 @@ pub fn reset_locked(root: &Path, config: &CoordinatorConfig) -> Result<()> {
             next: 0,
             status: "ready".into(),
             reason: None,
+            ..Default::default()
         },
     )
 }
@@ -254,7 +264,8 @@ pub fn reconcile(root: &Path, config: &CoordinatorConfig) -> Result<()> {
 /// Called under the queue lock before a manual import. The native run has the
 /// equivalent per-entry guard in prepare_registry_transition.
 pub(crate) fn prepare_sync_locked(root: &Path, config: &CoordinatorConfig) -> Result<()> {
-    let progress = reconcile_locked(root, config)?;
+    let mut progress = reconcile_locked(root, config)?;
+    continuity::finish_switch(&ProjectPaths::from_root(root), config, &mut progress)?;
     let entries = validate(root, &config.prd_files)?;
     let Some(entry) = entries.get(progress.next) else {
         return Ok(());
@@ -270,7 +281,8 @@ pub(crate) fn begin_sync(
     config: Option<&CoordinatorConfig>,
     explicit: Option<&str>,
 ) -> Result<Option<crate::fs_lock::AdvisoryLock>> {
-    if explicit.is_some() {
+    if let Some(path) = explicit {
+        super::require_active_scope(root, path)?;
         return Ok(None);
     }
     let Some(config) = config.filter(|c| !c.prd_files.is_empty()) else {

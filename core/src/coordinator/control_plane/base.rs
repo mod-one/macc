@@ -528,6 +528,7 @@ pub fn sync_registry_from_prd_native(
 
     let tasks_changed = registry.tasks != merged;
     registry.tasks = merged;
+    crate::prd_queue::sync_dependencies(repo_root, prd_file, &mut registry)?;
     // Human approval gates first: an approval recorded since the last cycle
     // must satisfy dependants before block propagation runs, and a gate must
     // be parked in `waiting_approval` before the dispatcher can see it.

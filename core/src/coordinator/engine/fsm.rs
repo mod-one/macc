@@ -2337,6 +2337,9 @@ pub async fn run_native_control_plane(
         std::time::Duration::ZERO,
         "coordinator PRD queue",
     )?;
+    if let Some(explicit) = env_cfg.prd.as_deref() {
+        crate::prd_queue::require_active_scope(repo_root, explicit)?;
+    }
     if env_cfg.prd.is_some() || coordinator.is_none_or(|c| c.prd_files.is_empty()) {
         return run_single_prd_control_plane(
             repo_root,

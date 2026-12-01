@@ -1970,6 +1970,16 @@ pub fn coordinator_sync_prd(
         }
     }
     commit_reconciler::apply_reconcile_report(&mut snapshot.registry, &report, &now);
+    let waiting: std::collections::BTreeSet<_> = snapshot
+        .registry
+        .queue_blocked_dependencies()
+        .map(str::to_owned)
+        .collect();
+    snapshot
+        .registry
+        .external_merged_task_ids
+        .retain(|id| !waiting.contains(id));
+
     // A subject that has just been recognised as merged must open its human
     // approval gate in this same pass, and a subject that moved must
     // invalidate a prior approval before anything is dispatched on it.

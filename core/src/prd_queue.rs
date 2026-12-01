@@ -1,5 +1,9 @@
 //! Ordered PRD inputs shared by the coordinator and its terminal clients.
 mod budget;
+mod continuity;
+pub use continuity::Continuity;
+pub use continuity::{answer_plan, decision_plan};
+pub(crate) use continuity::{displays_plan, retained_tasks, sync_dependencies};
 mod identity;
 mod logging;
 mod manual_delivery;
@@ -160,6 +164,15 @@ fn inspect(path: &Path) -> Result<(Entry, Vec<Vec<String>>)> {
         serde_json::from_slice(&bytes).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
     let value: Value =
         serde_json::from_slice(&bytes).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+    if value
+        .get("requires_previous_prd_completion")
+        .is_some_and(|flag| !flag.is_boolean())
+    {
+        return Err(invalid(format!(
+            "{}: requires_previous_prd_completion must be a boolean",
+            path.display()
+        )));
+    }
     let validation = crate::prd_generation::validation::validate_prd_content(
         std::str::from_utf8(&bytes).map_err(|e| invalid(e.to_string()))?,
         path,
@@ -297,6 +310,50 @@ pub struct Progress {
     pub next: usize,
     pub status: String,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Continuity::is_empty")]
+    #[doc(hidden)]
+    pub continuity: Continuity,
+}
+
+impl Progress {
+    pub fn completed_count(&self) -> usize {
+        if self.status == "completed" {
+            return self.entries.len();
+        }
+        continuity::first_open(self) + self.continuity.delivered.len()
+    }
+
+    pub(crate) fn delivered_at(&self, index: usize) -> bool {
+        index < continuity::first_open(self) || self.continuity.delivered.contains(&index)
+    }
+
+    pub fn retained_prds(&self) -> impl Iterator<Item = (&Entry, Vec<String>)> {
+        self.continuity
+            .parked
+            .iter()
+            .filter(|(index, _)| **index != self.next)
+            .filter_map(|(index, registry)| {
+                self.entries
+                    .get(*index)
+                    .map(|entry| (entry, incomplete_tasks(entry, registry)))
+            })
+    }
+}
+
+/// A scoped run cannot replace a live registry while the queue owes a restore.
+pub(crate) fn require_active_scope(root: &Path, explicit: &str) -> Result<()> {
+    let progress = load(root)?;
+    if !progress.continuity.is_empty()
+        && progress.entries.get(progress.next).is_none_or(|entry| {
+            let target = root.join(explicit);
+            root.join(&entry.path) != target
+        })
+    {
+        return Err(invalid(
+            "The queue contains retained PRDs. Resume the queue to preserve their work.",
+        ));
+    }
+    Ok(())
 }
 
 /// Actionable "queue changed" error: names what differs and the commands to run.
@@ -341,6 +398,7 @@ pub fn active_path(
     explicit: Option<&str>,
 ) -> Result<PathBuf> {
     if let Some(path) = explicit {
+        require_active_scope(root, path)?;
         return Ok(root.join(path));
     }
     if let Some(config) = config.filter(|c| !c.prd_files.is_empty()) {
@@ -557,6 +615,7 @@ async fn run_queue(
     let storage = crate::coordinator_storage::SqliteStorage::new(
         crate::coordinator_storage::CoordinatorStoragePaths::from_project_paths(&paths),
     );
+    continuity::finish_switch(&paths, config, &mut progress)?;
     let mut handled_answers = std::collections::BTreeSet::new();
     while progress.next < progress.entries.len() {
         let entry = progress.entries[progress.next].clone();
@@ -656,6 +715,8 @@ async fn run_queue(
                 )))
             }
         });
+        progress = load(root)?;
+        let entry = progress.entries[progress.next].clone();
         if matches!(outcome, Ok(false)) {
             return Ok(());
         }
@@ -674,6 +735,57 @@ async fn run_queue(
             }
             progress.reason = Some(error.to_string());
             save(root, &progress)?;
+            if progress.status == "blocked" {
+                let registry = transition::registry(root, config)?;
+                if continuity::parkable(root, &progress, &registry)? {
+                    let target = continuity::decision_ready(
+                        root,
+                        &progress,
+                        &continuity::reference(config),
+                    )?
+                    .or(continuity::next_ready(
+                        root,
+                        &progress,
+                        &registry,
+                        progress.next + 1,
+                    )?);
+                    if let Some(target) = target {
+                        let detail = format!(
+                            "{} remains open ({}). Continuing with eligible work in PRD {}/{} ({}).",
+                            entry.path, incomplete_tasks(&entry, &registry).join(", "),
+                            target + 1, progress.entries.len(), progress.entries[target].path,
+                        );
+                        continuity::switch(&paths, config, &mut progress, registry, target, true)?;
+                        if let Some(log) = logger {
+                            log.note(detail.clone())?;
+                        }
+                        crate::coordinator::helpers::append_coordinator_event_with_severity(
+                            root,
+                            "prd_queue_continued",
+                            "-",
+                            "run",
+                            "ready",
+                            &detail,
+                            "info",
+                        )?;
+                        continue;
+                    }
+                    if let Some((&oldest, _)) = progress.continuity.parked.first_key_value() {
+                        if oldest < progress.next {
+                            continuity::switch(
+                                &paths,
+                                config,
+                                &mut progress,
+                                registry,
+                                oldest,
+                                true,
+                            )?;
+                            continuity::waiting(&paths, config, &mut progress)?;
+                            continue;
+                        }
+                    }
+                }
+            }
             crate::coordinator::helpers::append_coordinator_event_with_severity(
                 root,
                 "prd_queue_stopped",
@@ -706,14 +818,6 @@ async fn run_queue(
             )),
             &serde_json::to_vec_pretty(&completed.registry).map_err(|e| invalid(e.to_string()))?,
         )?;
-        progress.next += 1;
-        progress.status = if progress.next == progress.entries.len() {
-            "completed"
-        } else {
-            "ready"
-        }
-        .into();
-        save(root, &progress)?;
         crate::coordinator::helpers::append_coordinator_event_with_severity(
             root,
             "prd_queue_completed_entry",
@@ -723,6 +827,42 @@ async fn run_queue(
             &message,
             "info",
         )?;
+        if !progress.continuity.is_empty() {
+            let first = continuity::record_delivery(&mut progress);
+            if first == progress.entries.len() {
+                progress.next = first;
+                progress.continuity = Default::default();
+                progress.status = "completed".into();
+                save(root, &progress)?;
+                break;
+            }
+            let registry = transition::registry(root, config)?;
+            let target =
+                continuity::decision_ready(root, &progress, &continuity::reference(config))?
+                    .or(continuity::next_ready(root, &progress, &registry, first)?);
+            if let Some(target) = target {
+                continuity::switch(&paths, config, &mut progress, registry, target, false)?;
+                continue;
+            }
+            let waiting = progress
+                .continuity
+                .parked
+                .keys()
+                .next()
+                .copied()
+                .unwrap_or(first);
+            continuity::switch(&paths, config, &mut progress, registry, waiting, false)?;
+            continuity::waiting(&paths, config, &mut progress)?;
+            continue;
+        }
+        progress.next += 1;
+        progress.status = if progress.next == progress.entries.len() {
+            "completed"
+        } else {
+            "ready"
+        }
+        .into();
+        save(root, &progress)?;
     }
     Ok(())
 }
@@ -886,6 +1026,7 @@ mod tests {
             next: 1,
             status: "blocked".into(),
             reason: Some("gate pending".into()),
+            ..Default::default()
         };
         save(root.path(), &progress).unwrap();
         assert_eq!(
@@ -1113,6 +1254,7 @@ mod tests {
             next: 1,
             status: "running".into(),
             reason: None,
+            ..Default::default()
         };
         save(root.path(), &progress).unwrap();
         crate::coordinator::state::coordinator_state_registry_save(

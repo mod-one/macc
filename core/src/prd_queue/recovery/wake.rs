@@ -45,7 +45,14 @@ impl Wake {
             if matches!(
                 decision.status.as_str(),
                 "resolved" | "superseded" | "awaiting_effects" | "investigating_requested"
-            ) {
+            ) || (continuity::unavailable(&decision) && {
+                let paths = ProjectPaths::from_root(root);
+                let canonical = crate::load_canonical_config(&paths.config_path)?;
+                match canonical.automation.coordinator {
+                    Some(cfg) => continuity::can_continue(root, &cfg)?,
+                    None => false,
+                }
+            }) {
                 ready.insert(id.clone());
             }
         }
@@ -110,7 +117,11 @@ pub(crate) fn wake_after_answer(root: &Path, id: &str) -> Result<Option<String>>
     let Some(ticket) = Wake::load(root)? else {
         return Ok(None);
     };
-    if !ticket.decisions.contains(id) {
+    if !ticket.decisions.contains(id)
+        && !crate::prd_queue::retained_tasks(root)?
+            .iter()
+            .any(|task| crate::coordinator::phase_diagnostics::decision_wait_id(task) == Some(id))
+    {
         return Ok(None);
     }
     let paths = ProjectPaths::from_root(root);
@@ -142,7 +153,16 @@ pub fn wake_after_decision(root: &Path) -> Result<Option<String>> {
     if running(&ProjectPaths::from_root(root))? {
         return Ok(None);
     }
-    if !ticket.operator_requested && ticket.resolved_decisions(root)?.is_empty() {
+    if !ticket.operator_requested
+        && ticket.resolved_decisions(root)?.is_empty()
+        && !cfg
+            .automation
+            .coordinator
+            .as_ref()
+            .map(|cfg| continuity::can_continue(root, cfg))
+            .transpose()?
+            .unwrap_or(false)
+    {
         return Ok(None);
     }
     let paths = ProjectPaths::from_root(root);

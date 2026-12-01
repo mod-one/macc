@@ -922,6 +922,15 @@ impl TaskRegistry {
         out
     }
 
+    pub(crate) fn queue_blocked_dependencies(&self) -> impl Iterator<Item = &str> {
+        self.extra
+            .get("queue_blocked_dependencies")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+    }
+
     pub fn can_reuse_worktree_slot(&self, worktree_path: &str) -> bool {
         // A slot can be reused unless a task in an active/blocking state is assigned to it.
         // Blocking states: claimed, in_progress, pr_open, changes_requested, queued, blocked.

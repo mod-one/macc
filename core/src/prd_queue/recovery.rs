@@ -322,7 +322,9 @@ fn resume_queue(
             cancel_wait(&paths.root)?;
         }
     }
-    let previous = load(&paths.root)?.next;
+    let mut interrupted = load(&paths.root)?;
+    continuity::finish_switch(paths, cfg, &mut interrupted)?;
+    let previous = interrupted.next;
     align_locked(&paths.root, cfg, selected)?;
     let progress = load(&paths.root)?;
     let Some(entry) = progress.entries.get(progress.next) else {
@@ -374,6 +376,7 @@ fn resume_queue(
     }
     if !waits.is_empty()
         && recoverable.is_empty()
+        && !continuity::can_continue(&paths.root, cfg)?
         && wake.is_none_or(|w| w.operator_requested)
         && registry.tasks.iter().all(|t| {
             t.satisfies_dependants()
@@ -411,6 +414,15 @@ fn resume_queue(
     };
     let startup =
         crate::service::coordinator_readiness::observe_resume(paths, pid, Duration::from_secs(3))?;
+    let actual = super::current(&paths.root, Some(cfg));
+    let position = if actual.path != entry.path && !actual.completed {
+        format!(
+            "PRD {}/{} ({}) · {} remains open",
+            actual.position, actual.total, actual.path, entry.path
+        )
+    } else {
+        position
+    };
     Ok(Some(
         format!("{position} · {startup}\n{supervision}\n{messages}")
             .trim_end()

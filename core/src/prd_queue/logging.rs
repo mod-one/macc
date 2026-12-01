@@ -115,6 +115,7 @@ mod tests {
             next: 1,
             status: "running".into(),
             reason: None,
+            ..Default::default()
         };
         save(root.path(), &progress).unwrap();
         let reason = "Drain complete. Active work has finished.";

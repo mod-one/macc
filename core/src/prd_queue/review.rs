@@ -41,11 +41,12 @@ pub fn inspect(root: &Path, config: &CoordinatorConfig) -> Result<Review> {
             serde_json::to_vec(&(config, &old, &proposed)).map_err(|e| invalid(e.to_string()))?
         )
     );
+    let completed = old.completed_count();
     Ok(Review {
         revision,
         previous: old.entries,
         proposed,
-        completed: old.next,
+        completed,
         changes,
         automatic,
         explanation,

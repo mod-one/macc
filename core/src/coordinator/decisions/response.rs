@@ -25,7 +25,7 @@ impl InterventionResponse {
             Self::Completed => "Action completed — report the result",
             Self::ConfirmFact => "Confirm a fact (operator statement)",
             Self::DeferObservation => "Explicitly defer the observation; keep it unverified",
-            Self::Unable => "Unable to help — keep dependent work stopped",
+            Self::Unable => "Required intervention is unavailable",
         }
     }
 }

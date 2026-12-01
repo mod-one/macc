@@ -3,13 +3,10 @@
 use super::*;
 use crate::{config::CoordinatorConfig, coordinator::model::TaskRegistry};
 fn delivered(progress: &Progress, ids: &mut HashSet<String>) {
-    let completed = if progress.status == "completed" {
-        progress.entries.len()
-    } else {
-        progress.next
-    };
-    for entry in progress.entries.iter().take(completed) {
-        ids.extend(entry.task_ids.iter().cloned());
+    for (index, entry) in progress.entries.iter().enumerate() {
+        if progress.status == "completed" || progress.delivered_at(index) {
+            ids.extend(entry.task_ids.iter().cloned());
+        }
     }
 }
 pub(super) fn check(

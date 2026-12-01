@@ -1818,6 +1818,7 @@ fn resume_shows_merged_code_and_open_decision_after_queue_reset() {
         next: 1,
         status: "blocked".into(),
         reason: None,
+        ..Default::default()
     };
     let hist = root.join(".macc/state/prd-queue-history/reset");
     std::fs::create_dir_all(&hist).unwrap();

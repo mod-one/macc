@@ -130,6 +130,7 @@ fn registered_tasks(root: &Path) -> Result<TaskRegistry> {
             );
         }
     }
+    result.tasks.extend(crate::prd_queue::retained_tasks(root)?);
     Ok(result)
 }
 

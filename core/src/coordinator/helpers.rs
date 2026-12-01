@@ -325,6 +325,7 @@ pub(super) fn find_reusable_worktree_for_task(
 )> {
     let _roles = super::worktree_roles::lock(repo_root)?;
     let registry = TaskRegistry::from_value(registry)?;
+    let retained = crate::prd_queue::retained_tasks(repo_root)?;
     let entries = crate::list_worktrees(repo_root)?;
     let sessions_state = load_tool_sessions_state(repo_root);
     let now_epoch = chrono::Utc::now().timestamp();
@@ -361,7 +362,12 @@ pub(super) fn find_reusable_worktree_for_task(
     let mut preserved_prd = None;
     for (_, entry, _, _) in ranked_entries {
         let key = entry.path.to_string_lossy().to_string();
-        if !registry.can_reuse_worktree_slot(&key) {
+        if !registry.can_reuse_worktree_slot(&key)
+            || retained.iter().any(|task| {
+                task.worktree_path()
+                    .is_some_and(|p| repo_root.join(p) == entry.path)
+            })
+        {
             last_prepare_error = Some((
                 "worktree_assigned".into(),
                 format!("{key} is reserved by a task"),
