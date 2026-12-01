@@ -40,7 +40,6 @@ export function DecisionCenter() {
   const [busy, setBusy] = React.useState(false);
   const [message, setMessage] = React.useState('');
   const [error, setError] = React.useState('');
-  const [token, setToken] = React.useState('');
   const [attestation,setAttestation]=React.useState('');
   const [operationEvidence,setOperationEvidence]=React.useState('');
   const [challenge,setChallenge]=React.useState('');
@@ -124,7 +123,6 @@ export function DecisionCenter() {
         {(error || loadError) && <p role="alert" className="rounded-lg border border-[var(--error)] p-3 text-sm text-[var(--error)]">{error || loadError}</p>}
         {message && <p role="status">{message}</p>}
         {snapshot?.projection_error && <p role="alert">Dispatch is stopped: {snapshot.projection_error}. Inspect the graph and reconcile before resuming.</p>}
-        {!snapshot && <section><label>Remote access token<input type="password" value={token} onChange={e => setToken(e.target.value)} className="block w-full rounded border bg-transparent p-2" /></label><button onClick={() => { sessionStorage.setItem('macc.remoteAccessToken', token); void refresh(); }}>Connect</button></section>}
         {snapshot?.enabled && <>
 
           {current && fresh && (current.version !== fresh.version || current.status !== fresh.status) && <p role="status">This request changed or was answered elsewhere. Your draft is preserved. <button type="button" onClick={() => {setViewed(fresh); setSelected(fresh.id); setMessage('');}} className="underline">Review latest request</button></p>}

@@ -248,6 +248,12 @@ enum Commands {
         /// Bind address for the web server. Use `0.0.0.0` to expose it explicitly.
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
+        /// Serve over HTTPS on the local network.
+        #[arg(long, conflicts_with_all = ["host", "tailscale"])]
+        lan: bool,
+        /// Publish privately using a foreground Tailscale Serve route.
+        #[arg(long, conflicts_with_all = ["host", "daemon"])]
+        tailscale: bool,
         /// Bind port for the web server. Defaults to the configured web port or `3450`.
         #[arg(long)]
         port: Option<u16>,
@@ -1433,16 +1439,19 @@ fn run_with_engine_provider(
         }
         Some(Commands::Web {
             host,
+            lan,
+            tailscale,
             port,
             assets,
             daemon,
         }) => commands::web::WebCommand::new(
             app.clone(),
-            host.clone(),
+            if *lan { "0.0.0.0".into() } else { host.clone() },
             *port,
             assets.map(|value| value.into()),
             *daemon,
         )
+        .with_tailscale(*tailscale)
         .run(),
         Some(Commands::Tool { tool_command }) => {
             commands::tool::ToolCommand::new(app.clone(), tool_command).run()
@@ -5139,6 +5148,7 @@ fi
                 port,
                 assets,
                 daemon,
+                ..
             }) => {
                 assert_eq!(host, "0.0.0.0");
                 assert_eq!(port, Some(8080));
@@ -5162,6 +5172,7 @@ fi
                 port,
                 assets,
                 daemon,
+                ..
             }) => {
                 assert_eq!(host, "127.0.0.1");
                 assert_eq!(port, None);

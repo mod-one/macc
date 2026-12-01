@@ -247,6 +247,10 @@ async function requestJson<T>(
           `API request failed with HTTP ${response.status}.`,
           `status=${response.status}`,
         );
+    if (response.status === 401 && envelope.error.code === 'AUTH_REQUIRED'
+        && typeof window !== 'undefined' && window.location.protocol === 'https:') {
+      window.location.replace('/connection');
+    }
     throw new ApiClientError(response.status, envelope);
   }
 
@@ -306,11 +310,6 @@ export async function sendJson<TResponse, TBody = undefined>(
   const headers: HeadersInit = {
     Accept: 'application/json',
   };
-  try {
-    const token = window.sessionStorage.getItem('macc.remoteAccessToken');
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-  } catch { /* Browser storage can be disabled. */ }
-
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }

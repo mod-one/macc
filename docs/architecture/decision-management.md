@@ -122,7 +122,11 @@ Standalone operation authorization requires `kind: authorization` and a stable `
 
 Save bundles include a SQLite-consistent control snapshot when sessions are included, using manifest version 3. Config-only/no-session restores leave live decision authority intact. Restore checks root/project identity, checksum and history ancestry; it preserves newer live history and rejects divergent/foreign authority. Exported JSON is labelled `local_trust_evidence_only`; unsigned exports are not an approval import channel.
 
-For remote web binding, set a 32–128 character `MACC_WEB_ACCESS_TOKEN` containing letters, digits, `_` or `-`. API bearer authentication and same-origin checks apply in addition to existing ownership checks. A successful bearer request establishes an HttpOnly, SameSite=Strict cookie for same-origin event streams/WebSockets. The token is removed from performer, phase and supervisor tool environments. This authenticates access to the local server; it does not provide the isolated approver guarantees of `secure_approval`.
+Run `macc web` for loopback access. In an SSH session the terminal prints a PowerShell tunnel command. Use `macc web --lan --port 5555` or bind a specific LAN address with `--host`. Both serve HTTPS. By default MACC generates a temporary certificate with OpenSSL. Compare its SHA-256 fingerprint with the terminal before pairing, or set `MACC_WEB_TLS_CERT` and `MACC_WEB_TLS_KEY` to a trusted PEM certificate and key.
+
+Use `macc web --tailscale` for private HTTPS access. Tailscale must be connected and permitted to serve HTTPS. MACC binds loopback and runs a foreground Serve session. If 443 is occupied it selects a free HTTPS port starting at 8443. Ctrl+C ends the session. Existing Serve and Funnel routes are preserved.
+
+Open the printed URL and enter the terminal pairing code. Codes are single-use with a five-minute window and five attempts per window. Each device receives a Secure, HttpOnly session cookie valid for 24 hours or until server shutdown. **Device connection** lets the user revoke that session. For noninteractive servers set `MACC_WEB_ACCESS_TOKEN` to 32–128 letters, digits, hyphens or underscores, e.g. `export MACC_WEB_ACCESS_TOKEN="$(openssl rand -hex 32)"`. Scripts send the token as a Bearer credential. Browsers can exchange it at the connection page. Existing ownership and approval checks still apply.
 
 ## Governed questions, investigation and arbitration
 

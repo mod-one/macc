@@ -36,11 +36,13 @@ mod sessions;
 mod skill_runs;
 mod snapshot;
 mod sse;
+mod tailnet;
 mod task_endpoints;
 #[allow(clippy::result_large_err)]
 mod terminal;
 #[cfg(test)]
 mod tests;
+mod transport;
 mod types;
 mod usage;
 #[allow(clippy::result_large_err)]
@@ -74,6 +76,7 @@ pub struct WebCommand {
     assets_mode: Option<WebAssetsMode>,
     /// When true, re-exec as a background daemon (setsid + null stdio) and return.
     daemon: bool,
+    tailscale: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,7 +112,13 @@ impl WebCommand {
             port,
             assets_mode,
             daemon,
+            tailscale: false,
         }
+    }
+
+    pub fn with_tailscale(mut self, enabled: bool) -> Self {
+        self.tailscale = enabled;
+        self
     }
 
     fn server_config(&self) -> Result<WebServerConfig> {
@@ -142,6 +151,10 @@ impl WebCommand {
         let paths = self.app.project_paths()?;
         let config = self.server_config()?;
 
+        if !config.host.is_loopback() {
+            decision_security::Access::from_env(false)?;
+            transport::require_daemon_certificate()?;
+        }
         let mut cmd = std::process::Command::new(&current_exe);
         cmd.arg("--cwd")
             .arg(&paths.root)
@@ -206,43 +219,24 @@ impl Command for WebCommand {
             registered_process_guard: Some(Arc::new(guard)),
         };
         let app = build_web_router(state.clone());
-        let app = if !config.host.is_loopback() {
-            let token=std::env::var("MACC_WEB_ACCESS_TOKEN").map_err(|_|MaccError::Validation("Remote web access requires MACC_WEB_ACCESS_TOKEN (at least 32 characters); localhost remains available without it".into()))?;
-            if !(32..=128).contains(&token.len())
-                || !token
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            {
-                return Err(MaccError::Validation(
-                    "MACC_WEB_ACCESS_TOKEN must contain 32–128 letters, digits, hyphens or underscores".into(),
-                ));
-            }
-            decision_security::protect(app, token)
-        } else {
-            app
-        };
-
-        println!("Web server starting on http://{}...", config.bind_addr());
-
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .map_err(|e| MaccError::Validation(format!("build web runtime: {}", e)))?;
 
         runtime.block_on(async move {
-            let addr = config.bind_addr();
-            let listener =
-                tokio::net::TcpListener::bind(addr)
-                    .await
-                    .map_err(|e| MaccError::Io {
-                        path: addr.to_string(),
-                        action: "bind web server".into(),
-                        source: e,
-                    })?;
+            let (listener, addr) = transport::bind(config.bind_addr(), self.tailscale).await?;
             tokio::spawn(run_web_viewer_heartbeat_loop(state));
-            axum::serve(listener, app)
-                .await
-                .map_err(|e| MaccError::Validation(format!("web server failed: {}", e)))
+            if self.tailscale {
+                let access = decision_security::Access::interactive()?;
+                return tailnet::serve(listener, addr, app, access).await;
+            }
+            if !config.host.is_loopback() {
+                let access = decision_security::Access::interactive()?;
+                return transport::serve_https(listener, addr, app, access).await;
+            }
+            transport::print_local_url(addr);
+            axum::serve(listener, app).await.map_err(transport::error)
         })?;
 
         Ok(())

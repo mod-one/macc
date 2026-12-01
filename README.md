@@ -293,8 +293,12 @@ Navigation: `h` Home · `t` Tools · `o` Automation · `v` Coordinator Live · `
 ### Web UI
 
 ```bash
-macc web          # serves at localhost:3450
+macc web                   # localhost:3450; prints a tunnel command over SSH
+macc web --tailscale       # private HTTPS URL on your tailnet
+macc web --lan --port 5555 # direct LAN access over HTTPS
 ```
+
+Open the URL printed in the terminal. For remote access, enter the single-use pairing code to connect your browser. For LAN access with a temporary certificate, verify its fingerprint first. With Tailscale, existing Serve routes keep their ports and MACC selects a free one. [Certificates, sessions and unattended access](docs/architecture/decision-management.md)
 
 The dashboard shows the readiness ladder, queue summary, active workers, and throttled tools via `GET /api/v1/snapshot`.
 

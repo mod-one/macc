@@ -527,6 +527,8 @@ const Layout: React.FC = () => {
               )}
             </button>
 
+            {window.location.protocol === 'https:' && <a href="/connection">Device connection</a>}
+
             {/* Contextual help link */}
             <Link
               to={contextualHelpHref}
