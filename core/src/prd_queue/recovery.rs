@@ -183,7 +183,9 @@ pub(crate) fn align_locked(
 
 use crate::{fs_lock::AdvisoryLock, ProjectPaths};
 use std::time::Duration;
+mod projection;
 mod wake;
+pub(crate) use projection::reconcile_projected_wake;
 pub use wake::wake_after_decision;
 use wake::Wake;
 pub(crate) use wake::{arm_blocked_run, cancel_wait, wake_after_answer};
@@ -291,6 +293,7 @@ fn resume_queue(
                         reference: CoordinatorConfigResolved::resolve(Some(cfg)).reference_branch,
                         decisions: Default::default(),
                         operator_requested: true,
+                        projection: None,
                     }
                     .save(paths)?;
                     return Ok(Some("Resume queued. The supervisor will process it after the current intervention.".into()));
@@ -315,6 +318,7 @@ fn resume_queue(
         if Wake::load(&paths.root)?.as_ref() != Some(expected)
             || CoordinatorConfigResolved::resolve(Some(cfg)).reference_branch != expected.reference
             || progress.entries.get(progress.next) != Some(&expected.entry)
+            || !projection::projection_acknowledged(&paths.root, expected)?
         {
             return Ok(None);
         }
@@ -371,6 +375,7 @@ fn resume_queue(
             reference,
             decisions: waits.iter().map(|(id, _)| id.clone()).collect(),
             operator_requested: false,
+            projection: None,
         };
         ticket.save(paths)?;
     }

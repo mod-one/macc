@@ -11,6 +11,9 @@ pub(super) enum Control {
     Later,
     Details,
     More,
+    Attach,
+    Proposal,
+    Replace,
 }
 pub(super) const MORE: &[&str] = &[
     "Return to response",
@@ -28,6 +31,10 @@ pub(super) const MORE: &[&str] = &[
     "Prepare independent approver challenge",
     "Confirm a fact (operator statement)",
     "Explicitly defer observation; keep it unverified",
+    "Defer verification and continue implementation",
+    "Suggested responses / structured fields",
+    "Write a custom answer",
+    "Action completed - report the actual result",
 ];
 impl Center {
     pub(super) fn selected_patch(&self) -> Option<&dm::Patch> {
@@ -83,6 +90,27 @@ impl Center {
             controls.push(Control::Note);
         } else if let Some(d) = &self.current {
             if self.can_respond(d) {
+                if self.is_custom() && !self.advanced_fields {
+                    let mut controls = vec![Control::Note];
+                    controls.extend(
+                        self.form_fields()
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, field)| field.id == "__attestation")
+                            .map(|(i, _)| Control::Field(i)),
+                    );
+                    if self.supervisor_proposal().is_some() {
+                        controls.push(Control::Proposal);
+                    }
+                    controls.extend([
+                        Control::Send,
+                        Control::Attach,
+                        Control::Later,
+                        Control::Details,
+                        Control::More,
+                    ]);
+                    return controls;
+                }
                 let fields = self.form_fields();
                 let draft = self.drafts.get(&Self::key(d)).cloned().unwrap_or_default();
                 let completed_intervention =
@@ -101,13 +129,8 @@ impl Center {
                     controls.push(Control::Option);
                 }
                 if d.request.kind == "intervention"
-                    && !d.request.options.is_empty()
                     && (self.advanced_fields
-                        || draft
-                            .option
-                            .checked_sub(1)
-                            .and_then(|i| d.request.options.get(i))
-                            .is_none_or(|o| o.intervention_response.is_none()))
+                        || self.response_mode() == dm::InterventionResponse::Custom)
                 {
                     controls.push(Control::Mode);
                 }
@@ -124,6 +147,9 @@ impl Center {
                         || self.advanced_fields
                         || !draft.text.is_empty())
                 {
+                    controls.push(Control::Note);
+                }
+                if self.is_custom() && !controls.contains(&Control::Note) {
                     controls.push(Control::Note);
                 }
                 controls.extend(
@@ -146,12 +172,21 @@ impl Center {
                 }
             }
         }
-        if self.feedback
-            || controls
-                .iter()
-                .any(|c| matches!(c, Control::Note | Control::Field(_) | Control::Option))
-        {
+        if self.feedback || self.current.as_ref().is_some_and(|d| self.can_respond(d)) {
             controls.push(Control::Send);
+        }
+        if self.current.as_ref().is_some_and(|d| self.can_respond(d)) {
+            if self.supervisor_proposal().is_some() {
+                controls.push(Control::Proposal);
+            }
+            controls.push(Control::Attach);
+        }
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|d| self.can_replace_response(d) && !self.can_respond(d))
+        {
+            controls.push(Control::Replace);
         }
         controls.extend([Control::Later, Control::Details, Control::More]);
         controls
@@ -274,12 +309,22 @@ impl Center {
         self.notice_success = false;
         if self.reviewing_patch {
             match key {
-                KeyCode::Esc => self.reviewing_patch = false,
+                KeyCode::Esc => {
+                    self.reviewing_patch = false;
+                    self.reviewing_supervisor_proposal = false;
+                }
                 KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
                     self.patch_accept = !self.patch_accept
                 }
                 KeyCode::Enter => {
                     self.reviewing_patch = false;
+                    if self.reviewing_supervisor_proposal {
+                        self.reviewing_supervisor_proposal = false;
+                        if self.patch_accept {
+                            self.accept_supervisor_proposal();
+                        }
+                        return None;
+                    }
                     if self.patch_accept {
                         return self.form_command(DecisionCommand::TogglePatch);
                     }
@@ -305,6 +350,7 @@ impl Center {
                         1..=4 => {
                             if let Some(d) = &self.current {
                                 let draft = self.drafts.entry(Self::key(d)).or_default();
+                                draft.response_mode = Some(dm::AnswerMode::Structured);
                                 draft.outcome = match self.menu_index {
                                     2 => dm::AnswerOutcome::Reject,
                                     3 => dm::AnswerOutcome::Investigate,
@@ -335,10 +381,18 @@ impl Center {
                         }
                         9 => {
                             self.advanced_fields = !self.advanced_fields;
+                            if self.advanced_fields {
+                                if let Some(d) = &self.current {
+                                    self.drafts.entry(Self::key(d)).or_default().response_mode =
+                                        Some(dm::AnswerMode::Structured);
+                                }
+                            }
                             self.focus = 0;
                         }
                         10 => {
-                            if self.selected_patch().is_some() {
+                            if self.is_supervisor_proposal_request() {
+                                self.review_supervisor_proposal();
+                            } else if self.selected_patch().is_some() {
                                 self.reviewing_patch = true;
                                 self.patch_accept = false;
                                 self.scroll = 0;
@@ -358,6 +412,25 @@ impl Center {
                                 dm::InterventionResponse::DeferObservation
                             });
                             self.focus_control(Control::Send);
+                        }
+                        15 => self.defer_verification(),
+                        16 => {
+                            self.advanced_fields = true;
+                            if let Some(d) = &self.current {
+                                self.drafts.entry(Self::key(d)).or_default().response_mode =
+                                    Some(dm::AnswerMode::Structured);
+                            }
+                            self.focus = 0;
+                        }
+                        17 => {
+                            self.set_response_mode(dm::InterventionResponse::Custom);
+                            self.advanced_fields = false;
+                            self.focus_control(Control::Note);
+                        }
+                        18 => {
+                            self.set_response_mode(dm::InterventionResponse::Completed);
+                            self.advanced_fields = false;
+                            self.focus = 0;
                         }
                         _ => {}
                     }
@@ -399,6 +472,7 @@ impl Center {
             self.message.clear();
         }
         match controls[self.focus] {
+            Control::Replace if key == KeyCode::Enter => self.replace_response(),
             Control::Send if matches!(key, KeyCode::Enter | KeyCode::Char(' ')) => {
                 return self.attempt_send(false)
             }
@@ -411,6 +485,12 @@ impl Center {
                 self.quick_menu = true;
                 self.menu_index = 0;
             }
+            Control::Attach if key == KeyCode::Enter => {
+                self.actions.show_evidence();
+                self.manual = true;
+                self.scroll = 0;
+            }
+            Control::Proposal if key == KeyCode::Enter => self.review_supervisor_proposal(),
             Control::Mode => {
                 let modes = [
                     dm::InterventionResponse::Completed,
@@ -466,21 +546,43 @@ impl Center {
                             dm::AnswerOutcome::Answer
                         };
                         draft.option = choice;
+                        draft.response_mode = Some(if choice == 0 {
+                            dm::AnswerMode::Custom
+                        } else {
+                            dm::AnswerMode::Structured
+                        });
+                        if choice == 0 {
+                            draft.make_custom();
+                            self.advanced_fields = false;
+                        }
                         draft.apply_patch = false;
+                        draft.supervisor_proposal_binding = None;
                         self.next_control(Control::Option);
                         self.save_drafts();
                         return None;
                     }
                 }
                 if key == KeyCode::Enter {
-                    self.focus = (self.focus + 1) % controls.len();
+                    let custom = self.current.as_ref().is_some_and(|d| {
+                        self.drafts
+                            .get(&Self::key(d))
+                            .is_none_or(|draft| draft.option == 0)
+                    });
+                    if custom {
+                        self.set_response_mode(dm::InterventionResponse::Custom);
+                        self.advanced_fields = false;
+                        self.focus_control(Control::Note);
+                        self.save_drafts();
+                    } else {
+                        self.next_control(Control::Option);
+                    }
                     return None;
                 }
                 if matches!(key, KeyCode::Char(c) if c!=' ') {
                     if let Some(d) = &self.current {
                         let draft = self.drafts.entry(Self::key(d)).or_default();
-                        draft.option = 0;
-                        draft.apply_patch = false;
+                        draft.make_custom();
+                        self.advanced_fields = false;
                     }
                     self.focus_control(Control::Note);
                     return self.key_event(key);
@@ -505,7 +607,13 @@ impl Center {
                                 1
                             })
                             % count;
+                        draft.response_mode = Some(if draft.option == 0 {
+                            dm::AnswerMode::Custom
+                        } else {
+                            dm::AnswerMode::Structured
+                        });
                         draft.apply_patch = false;
+                        draft.supervisor_proposal_binding = None;
                         draft.fields.remove("performed");
                         draft.fields.remove("result");
                         draft.outcome = if draft
@@ -527,6 +635,9 @@ impl Center {
                 if let Some(field) = fields.get(i) {
                     let d = self.current.as_ref()?;
                     let draft = self.drafts.entry(Self::key(d)).or_default();
+                    if field.id != "__attestation" {
+                        draft.response_mode = Some(dm::AnswerMode::Structured);
+                    }
                     let value = draft.fields.entry(field.id.clone()).or_default();
                     if !field.choices.is_empty() {
                         if let KeyCode::Char(c @ '1'..='9') = key {

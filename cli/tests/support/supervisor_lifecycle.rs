@@ -235,6 +235,8 @@ fn supervisor_registers_new_script_without_repair_or_operator_approval() {
     let mut snapshot = db.load_snapshot().unwrap();
     let task = snapshot.registry.find_task_mut("ROOT").unwrap();
     task.blocked_on_external = Some(serde_json::from_value(block).unwrap());
+    // This scenario replaces the repair fixture with one CI-only prerequisite.
+    task.task_runtime.unmet_preconditions = vec!["Candidate passes staging CI".into()];
     task.task_runtime.set_last_error_details(
         "E904",
         "external_precondition",
@@ -276,9 +278,9 @@ fn supervisor_registers_new_script_without_repair_or_operator_approval() {
     assert_eq!(r["intervention"]["diagnosis"]["requires_human"], false);
     let registry = db.load_registry().unwrap();
     let task = registry.find_task("ROOT").unwrap();
-    let check = task.task_runtime.resume_check.as_ref().unwrap();
+    let check = &task.task_runtime.resume_checks[0];
     assert_eq!(
-        r["intervention"]["diagnosis"]["resume_check_ids"]["ROOT"],
+        r["intervention"]["diagnosis"]["resume_check_ids"]["ROOT"][0],
         check.id
     );
     assert_eq!(task.state, "blocked");
@@ -294,8 +296,8 @@ fn supervisor_registers_new_script_without_repair_or_operator_approval() {
     assert_eq!(task.state, "blocked");
     assert_eq!(
         task.task_runtime
-            .resume_check
-            .as_ref()
+            .resume_checks
+            .first()
             .unwrap()
             .last
             .as_ref()
@@ -316,6 +318,6 @@ fn supervisor_registers_new_script_without_repair_or_operator_approval() {
     startup();
     let released = db.load_registry().unwrap();
     let task = released.find_task("ROOT").unwrap();
-    assert_eq!(task.state, "todo", "{:?}", task.task_runtime.resume_check);
+    assert_eq!(task.state, "todo", "{:?}", task.task_runtime.resume_checks);
     assert!(task.external_block_is_cleared());
 }

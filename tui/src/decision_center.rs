@@ -2,9 +2,14 @@
 mod actions;
 mod drafts;
 use drafts::Drafts;
+mod custom_response;
+mod delivery;
 #[cfg(test)]
 mod form_tests;
 mod interaction;
+mod proposal_approval;
+#[cfg(test)]
+mod proposal_tests;
 mod response_form;
 mod view;
 use crossterm::event::KeyCode;
@@ -35,11 +40,13 @@ enum DecisionCommand {
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Draft {
+    response_mode: Option<dm::AnswerMode>,
     artifacts: Vec<dm::ArtifactRef>,
     effects: dm::AnswerEffects,
     fields: BTreeMap<String, String>,
     cursors: BTreeMap<String, usize>,
     apply_patch: bool,
+    supervisor_proposal_binding: Option<String>,
     outcome: dm::AnswerOutcome,
     text: String,
     option: usize,
@@ -72,6 +79,8 @@ pub struct Center {
     quick_menu: bool,
     menu_index: usize,
     reviewing_patch: bool,
+    reviewing_supervisor_proposal: bool,
+    replacing_response: Option<String>,
     patch_accept: bool,
 }
 pub enum Action {
@@ -96,6 +105,7 @@ pub enum Action {
     },
     SetEffects(dm::AnswerEffects),
     Answer {
+        response_mode: dm::AnswerMode,
         artifacts: Vec<dm::ArtifactRef>,
         id: String,
         version: u64,
@@ -189,6 +199,19 @@ impl Center {
                             sent_answer.as_ref().is_some_and(|(target, _)| id == target)
                         });
                         self.snapshot = Some(value);
+                        for decision in self.list() {
+                            if decision.resolution.is_none() {
+                                if let Some(text) = &decision.request.response_draft {
+                                    self.drafts.entry(Self::key(&decision)).or_insert_with(|| {
+                                        Draft {
+                                            text: text.clone(),
+                                            response_mode: Some(dm::AnswerMode::Custom),
+                                            ..Default::default()
+                                        }
+                                    });
+                                }
+                            }
+                        }
                         if let Some(id) = selected {
                             self.current = self.list().into_iter().find(|d| d.id == id);
                         }
@@ -279,6 +302,9 @@ impl Center {
         self.message="Review the approver identity and role. Tab to Send, then Enter, requests independent approval; it does not invent a vote.".into();
     }
     pub fn show(&mut self) {
+        self.replacing_response = None;
+        self.reviewing_patch = false;
+        self.reviewing_supervisor_proposal = false;
         self.current = self
             .list()
             .into_iter()
@@ -291,7 +317,39 @@ impl Center {
     }
     fn can_respond(&self, decision: &dm::Decision) -> bool {
         decision.accepts_human_response()
+            && (decision.resolution.is_none()
+                || self.replacing_response.as_deref() == Some(Self::key(decision).as_str()))
             && (self.manual || self.policy().human_question_min_risk != dm::Consultation::NeverAsk)
+    }
+    fn can_replace_response(&self, decision: &dm::Decision) -> bool {
+        self.manual && decision.resolution.is_some() && decision.accepts_human_response()
+    }
+    fn replace_response(&mut self) {
+        let Some(decision) = self
+            .current
+            .as_ref()
+            .filter(|d| self.can_replace_response(d))
+        else {
+            return;
+        };
+        let resolution = decision.resolution.as_ref().unwrap();
+        let key = Self::key(decision);
+        self.drafts.entry(key.clone()).or_insert_with(|| Draft {
+            response_mode: Some(dm::AnswerMode::Custom),
+            text: resolution.text.clone(),
+            artifacts: resolution.artifacts.clone(),
+            effects: serde_json::from_value(json!(if resolution.effects.is_empty() {
+                "auto"
+            } else {
+                &resolution.effects
+            }))
+            .unwrap_or_default(),
+            ..Default::default()
+        });
+        self.replacing_response = Some(key);
+        self.message = "Editing a new response version. Previous text remains in history. Nothing is sent until Send.".into();
+        self.focus_control(interaction::Control::Note);
+        self.save_drafts();
     }
     fn inbox_pending(status: &str) -> bool {
         matches!(status, "pending_human" | "blocked_external")
@@ -427,6 +485,21 @@ impl Center {
         if !self.feedback && !self.current.as_ref().is_some_and(|d| self.can_respond(d)) {
             return None;
         }
+        if !self.feedback && self.is_supervisor_proposal_request() {
+            if command == DecisionCommand::TogglePatch {
+                self.review_supervisor_proposal();
+                return None;
+            }
+            if matches!(
+                command,
+                DecisionCommand::Submit | DecisionCommand::Challenge
+            ) && !self.supervisor_approval_ready()
+            {
+                self.message = "Review and accept the complete current proposal before sending approval or preparing its signature. Your draft is kept.".into();
+                self.focus_control(interaction::Control::Proposal);
+                return None;
+            }
+        }
         let draft = self.drafts.entry(name).or_default();
         if self.feedback {
             if command == DecisionCommand::Submit {
@@ -437,6 +510,17 @@ impl Center {
         let Some(current) = &self.current else {
             return None;
         };
+        if matches!(
+            command,
+            DecisionCommand::Submit | DecisionCommand::Challenge
+        ) && draft.answer_mode() == dm::AnswerMode::Custom
+        {
+            let attestation = draft.fields.remove("__attestation");
+            draft.make_custom();
+            if let Some(value) = attestation {
+                draft.fields.insert("__attestation".into(), value);
+            }
+        }
         if command == DecisionCommand::Challenge {
             let mut fields = draft.fields.clone();
             fields.remove("__attestation");
@@ -452,6 +536,7 @@ impl Center {
                 id: current.id.clone(),
                 version: current.version,
                 input: dm::AnswerInput {
+                    response_mode: Some(draft.answer_mode()),
                     conditions,
                     artifacts: draft.artifacts.clone(),
                     effects: draft.effects,
@@ -477,6 +562,7 @@ impl Center {
                 .and_then(|i| current.request.options.get(i))
                 .map(|o| o.id.as_str());
             if current.request.patch_for(selected).is_some() && !draft.advisory {
+                draft.response_mode = Some(dm::AnswerMode::Structured);
                 draft.apply_patch = !draft.apply_patch;
                 draft.effects = dm::AnswerEffects::Auto;
             }
@@ -495,6 +581,7 @@ impl Center {
                     return None;
                 }
                 return Some(Action::Answer {
+                    response_mode: draft.answer_mode(),
                     artifacts: draft.artifacts.clone(),
                     id: current.id.clone(),
                     version: current.version,
@@ -589,6 +676,7 @@ impl Center {
                         return Ok(snapshot);
                     }
                     Action::Answer {
+                        response_mode,
                         artifacts,
                         id,
                         version,
@@ -613,6 +701,7 @@ impl Center {
                                 id,
                                 version,
                                 input: dm::AnswerInput {
+                                    response_mode: Some(response_mode),
                                     conditions,
                                     artifacts,
                                     effects,
@@ -744,6 +833,7 @@ mod tests {
         let mut c = center("high");
         c.current.as_mut().unwrap().request.kind = "intervention".into();
         c.current.as_mut().unwrap().request.options.clear();
+        c.set_response_mode(dm::InterventionResponse::Completed);
         let draft = c.drafts.entry("q@1".into()).or_default();
         draft.fields.insert("performed".into(), "yes".into());
         draft
@@ -822,6 +912,8 @@ mod structured_tests {
             c.key_event(KeyCode::Char(ch));
         }
         c.advanced_fields = true;
+        c.drafts.entry("fields@1".into()).or_default().response_mode =
+            Some(dm::AnswerMode::Structured);
         c.focus_control(interaction::Control::Field(0));
         for ch in "Evidence".chars() {
             c.key_event(KeyCode::Char(ch));
@@ -846,6 +938,8 @@ mod structured_tests {
         let mut c = center();
         c.key_event(KeyCode::Char('é'));
         c.advanced_fields = true;
+        c.drafts.entry("fields@1".into()).or_default().response_mode =
+            Some(dm::AnswerMode::Structured);
         c.focus_control(interaction::Control::Field(0));
         c.key_event(KeyCode::Char('à'));
         c.key_event(KeyCode::PageDown);
@@ -901,7 +995,7 @@ fn run_operator(
     let result = store.apply_operator(&intent, proof.as_ref(), actor)?;
     let mut snapshot = dm::snapshot(root)?;
     snapshot["operator_notice"] =
-        json!("Response recorded. Waiting for performer delivery or the required next action.");
+        json!("Response recorded. Delivery, acknowledgement and effects are tracked separately in the inbox.");
     if result.get("request").is_some() {
         snapshot["selected_decision_id"] = result["id"].clone();
     }
@@ -965,6 +1059,8 @@ mod lifecycle_tests {
         let mut c = super::tests::center("high");
         let d = c.current.as_mut().unwrap();
         d.request.options.push(serde_json::from_value(json!({"id":"b","label":"Alternative B","proposed_patch":{"plan_id":"p","base_graph_version":1,"idempotency_key":"b","reason":"Alternative","operations":[{"op":"add_task","task":{"id":"B"}}]}})).unwrap());
+        c.drafts.entry("q@1".into()).or_default().response_mode = Some(dm::AnswerMode::Structured);
+        c.focus_control(interaction::Control::Option);
         c.key_event(KeyCode::Right);
         c.key_event(KeyCode::Right);
         c.reviewing_patch = true;
@@ -1051,6 +1147,9 @@ fn response_text(request: &dm::Request, draft: &Draft) -> String {
     if !draft.text.trim().is_empty() {
         return draft.text.clone();
     }
+    if draft.answer_mode() == dm::AnswerMode::Custom {
+        return String::new();
+    }
     if request.kind == "intervention" {
         let mode = dm::intervention_response(
             request,
@@ -1061,9 +1160,16 @@ fn response_text(request: &dm::Request, draft: &Draft) -> String {
                 .map(|o| o.id.as_str()),
             &draft.fields,
         )
-        .unwrap_or(dm::InterventionResponse::Completed);
+        .unwrap_or(dm::InterventionResponse::Custom);
         return if mode == dm::InterventionResponse::Completed {
             draft.fields.get("result").cloned().unwrap_or_default()
+        } else if mode == dm::InterventionResponse::Custom {
+            draft
+                .option
+                .checked_sub(1)
+                .and_then(|i| request.options.get(i))
+                .map(|option| option.label.clone())
+                .unwrap_or_default()
         } else {
             mode.label().into()
         };

@@ -208,15 +208,33 @@ pub(super) async fn intervene(
     let mut diagnosis = if let Some(cached) = report.diagnosis.clone() {
         cached
     } else {
-        repair::diagnose(
+        let result = repair::diagnose(
             &agent,
             &paths.root,
             &worktree,
             dir,
             &report.incident,
             canonical.automation.coordinator.as_ref(),
+            &mut report.diagnosis,
         )
-        .await?
+        .await;
+        if let Err(error) = &result {
+            // A malformed proposal is not the absence of a diagnosis. Keep the
+            // exact response/parsed report, but never reuse it as repair authority.
+            if let Some(retained) = &mut report.diagnosis {
+                retained.requires_human = true;
+                retained.repairable = false;
+                retained.restart_only = false;
+                retained.resume_check_ids.clear();
+            }
+            write_json(
+                &dir.join("diagnosis-error.json"),
+                &json!({"error":error.to_string()}),
+            )?;
+            report.detail = error.to_string();
+            progress.step(report, "Diagnosis retained; recovery proposal rejected")?;
+        }
+        result?
     };
     super::policy::enrich(
         &mut diagnosis,

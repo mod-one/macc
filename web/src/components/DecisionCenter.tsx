@@ -4,6 +4,7 @@ import React from 'react';
 import {DecisionGovernance,ReuseDirection} from './DecisionGovernance';
 import {validApprovalConditions} from './approvalConditions';
 import type {DecisionDraft as Draft} from './decisionResponse';
+import {canReplaceNeutralResponse,supervisorProposal} from './decisionResponse';
 import {DecisionResponseForm} from './DecisionResponseForm';
 import type {ArtifactRef} from '../api/decisions';
 import {ApprovalTicketDetails} from './ApprovalTicketDetails';
@@ -33,6 +34,7 @@ export function DecisionCenter() {
   const [open, setOpen] = React.useState(false);
   const [selected, setSelected] = React.useState<string | null>(null);
   const [viewed, setViewed] = React.useState<Decision | null>(null);
+  const [replacementKey, setReplacementKey] = React.useState<string | null>(null);
   const autoPresented = React.useRef(false);
   const autoAfter = React.useRef(0);
   const [drafts, setDrafts] = React.useState<Record<string, Draft>>(readDrafts);
@@ -53,6 +55,7 @@ export function DecisionCenter() {
   const inspect = React.useCallback((decision?: Decision) => {
     setSelected(decision?.id ?? null);
     setViewed(decision ?? null);
+    setReplacementKey(null);
     autoPresented.current = false;
     setOpen(true);
   }, []);
@@ -73,14 +76,23 @@ export function DecisionCenter() {
   }, [snapshot, deferred, neverAsk, open, requested, pending, viewed?.id]);
   const fresh = snapshot?.decisions.find(d => d.id === selected);
   const current = open && viewed ? viewed : fresh ?? pending[0] ?? snapshot?.decisions.at(-1);
-  const canRespond = snapshot?.enabled && current && !current.resolution && (!neverAsk || !autoPresented.current)
-    && (current.status === 'pending_human' || current.status === 'blocked_external' && current.request.kind === 'intervention');
+  const canReplace = current && canReplaceNeutralResponse(current) && !autoPresented.current;
+  const canRespond = snapshot?.enabled && current && (!neverAsk || !autoPresented.current)
+    && ((!current.resolution && (current.status === 'pending_human' || current.status === 'blocked_external' && current.request.kind === 'intervention'))
+      || canReplace && replacementKey===keyOf(current));
   const draftKey = current ? keyOf(current) : '';
-  const draft = drafts[draftKey] ?? { text: '', option: '', advisory: false };
+  const draft = drafts[draftKey] ?? { text: current?.request.response_draft ?? '', option: '', advisory: false, responseMode: 'custom' as const };
   const updateDraft = (change: Partial<Draft>) => setDrafts(old => ({ ...old, [draftKey]: { ...draft, ...change } }));
+  const replaceResponse = () => {
+    if(!current?.resolution || !canReplace) return;
+    const key=keyOf(current), recorded=current.resolution;
+    setDrafts(old=>({...old,[key]:old[key]??{text:recorded.text,option:'',advisory:false,responseMode:'custom',applyPatch:false,fields:{},effects:recorded.effects||'auto',artifacts:recorded.artifacts??[]}}));
+    setReplacementKey(key);
+    setMessage('Editing a new response version. The previous text remains in history. Nothing is sent until Send answer.');
+  };
   const intentFor=(body:Record<string,unknown>):Record<string,unknown>|null=>{
     const planId=snapshot?.plan?.id;
-    switch(body.action){case 'operator':return body.intent as Record<string,unknown>;case 'answer':return {action:'answer',id:body.id,version:body.version,input:{text:body.text,option:body.option,advisory:body.advisory,apply_patch:body.apply_patch,fields:body.fields,outcome:body.outcome,effects:body.effects??'auto',conditions:body.conditions??[],artifacts:body.artifacts??[]}};case 'configure':return {action:'configure',policy:body.policy};case 'feedback':return {action:'feedback',plan_id:planId,task:body.task??'*',text:body.text,advisory:body.advisory??false};case 'operation_reconcile':return {action:'reconcile',plan_id:planId,operation:body.operation,version:body.version,state:body.state,evidence:body.evidence};case 'patch_apply':case 'patch_reconcile':return {action:'graph',patch:body.patch,source_digest:body.source_digest??null};default:return null;}
+    switch(body.action){case 'operator':return body.intent as Record<string,unknown>;case 'answer':return {action:'answer',id:body.id,version:body.version,input:{response_mode:body.response_mode,text:body.text,option:body.option,advisory:body.advisory,apply_patch:body.apply_patch,fields:body.fields,outcome:body.outcome,effects:body.effects??'auto',conditions:body.conditions??[],artifacts:body.artifacts??[]}};case 'configure':return {action:'configure',policy:body.policy};case 'feedback':return {action:'feedback',plan_id:planId,task:body.task??'*',text:body.text,advisory:body.advisory??false};case 'operation_reconcile':return {action:'reconcile',plan_id:planId,operation:body.operation,version:body.version,state:body.state,evidence:body.evidence};case 'patch_apply':case 'patch_reconcile':return {action:'graph',patch:body.patch,source_digest:body.source_digest??null};default:return null;}
   };
   const submit = async (body: Record<string, unknown>, success: string) => {
     setBusy(true); setError('');
@@ -97,7 +109,7 @@ export function DecisionCenter() {
       if(typeof object?.message==='string'&&typeof object?.status==='string')setMessage(`${object.message} (${object.status})`);
       const submittedId=body.action==='answer'?body.id:body.action==='approval_apply'?applied?.id:null;
       const recorded=applied?.request && applied?.resolution && data.decisions.find(d=>d.id===submittedId && d.version===applied.version && d.status!=='pending_human' && d.resolution && (body.action==='approval_apply'||d.resolution.answered_version===body.version));
-      if(recorded){ autoAfter.current=Date.now()+1000;autoPresented.current=false;setOpen(false);setMessage('Response sent.'); }
+      if(recorded){ autoAfter.current=Date.now()+1000;autoPresented.current=false;setOpen(false);setMessage('Response recorded. Delivery, acknowledgement and effects are tracked in the inbox.'); }
 
       if(applied?.request&&typeof applied.id==='string'){setSelected(applied.id);setViewed(data.decisions.find(d=>d.id===applied.id)??null);}else if(body.action==='answer'){setViewed(data.decisions.find(d=>d.id===body.id)??null);}
     }catch(e){setError(String(e));}finally{setBusy(false);}
@@ -109,7 +121,7 @@ export function DecisionCenter() {
   return <Dialog.Root open={open} onOpenChange={value => value ? setOpen(true) : close()}>
     <button type="button" onClick={() => inspect(pending[0] ?? external[0] ?? snapshot?.decisions.at(-1))} aria-label={`Decisions, ${pending.length} pending`} className="rounded border px-2 py-1 text-xs">Decisions {pending.length > 0 ? `(${pending.length})` : ''}</button>
     {external.length>0 && !open && <span role="status" className="ml-2 text-sm text-[var(--warning)]">Blocked: external intervention or supervisor recovery required ({external.length}). Open Decisions for the recorded cause.</span>}
-    {!open && message==='Response sent.' && <span role="status" className="ml-2 text-xs">Response sent.</span>}
+    {!open && message.startsWith('Response recorded.') && <span role="status" className="ml-2 text-xs">{message}</span>}
     <Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-50 bg-black/60" /><Dialog.Content onOpenAutoFocus={event => {
       const target = document.getElementById('decision-response')?.querySelector<HTMLElement>('input[type="radio"], [aria-required="true"], textarea');
       if (target) {event.preventDefault(); target.focus({preventScroll:true});}
@@ -135,11 +147,13 @@ export function DecisionCenter() {
             {current.policy_reason && <p className="text-sm">Routing: {current.policy_reason}</p>}
 <p className="whitespace-pre-wrap">{current.request.context}</p><ul>{current.request.options.map(option=><li key={option.id}><strong>{option.label}:</strong> {option.consequences.join('; ')}</li>)}</ul>{current.request.intervention && <><p>Action: {current.request.intervention.action}</p><p>Unavailable capability: {current.request.intervention.inaccessible_reason}</p><p>{current.request.intervention.verification}</p></>}<p><strong>Recommendation:</strong> {current.request.recommendation}</p></div></details>
 
-            {!!(selectedPatch??current.request.proposed_patch) && <section><h4>Proposed graph changes — explicit acceptance required</h4><ul className="list-disc pl-5">{describePatch(selectedPatch??current.request.proposed_patch).map((line,i)=><li key={i}>{line}</li>)}</ul><details><summary>Exact patch data</summary><pre className="max-h-60 overflow-auto whitespace-pre-wrap text-xs">{JSON.stringify(selectedPatch??current.request.proposed_patch,null,2)}</pre></details></section>}
-            {current.resolution ? <section><h4>Recorded outcome</h4><p className="whitespace-pre-wrap">{current.resolution.text}</p><pre className="whitespace-pre-wrap text-sm">{current.resolution.fields?.result}</pre>{current.resolution.conditions?.map(c=><p key={c.id}>Required condition: {c.description} {c.task_id?` · Verification task ${c.task_id}`:''} {c.source_path?` · Evidence ${c.source_path} ${c.source_digest}`:''}</p>)}<p className="text-xs">{current.resolution.origin} · {current.resolution.actor} · {current.resolution.recorded_at}</p></section> : canRespond && <DecisionResponseForm key={keyOf(current)} current={current} snapshot={snapshot} draft={draft} update={updateDraft} busy={busy}
+            {!supervisorProposal(current) && !!(selectedPatch??current.request.proposed_patch) && <section><h4>Proposed graph changes — explicit acceptance required</h4><ul className="list-disc pl-5">{describePatch(selectedPatch??current.request.proposed_patch).map((line,i)=><li key={i}>{line}</li>)}</ul><details><summary>Exact patch data</summary><pre className="max-h-60 overflow-auto whitespace-pre-wrap text-xs">{JSON.stringify(selectedPatch??current.request.proposed_patch,null,2)}</pre></details></section>}
+            {current.resolution && <section><h4>Recorded outcome</h4><p className="whitespace-pre-wrap">{current.resolution.text}</p><pre className="whitespace-pre-wrap text-sm">{current.resolution.fields?.result}</pre>{current.resolution.conditions?.map(c=><p key={c.id}>Required condition: {c.description} {c.task_id?` · Verification task ${c.task_id}`:''} {c.source_path?` · Evidence ${c.source_path} ${c.source_digest}`:''}</p>)}<p className="text-xs">{current.resolution.origin} · {current.resolution.actor} · {current.resolution.recorded_at}</p></section>}
+            {canReplace && !canRespond && <button type="button" disabled={busy || !fresh || fresh.version!==current.version || fresh.status!==current.status} onClick={replaceResponse} className="rounded border px-3 py-2">Replace recorded response</button>}
+            {canRespond && <DecisionResponseForm key={keyOf(current)} current={current} snapshot={snapshot} draft={draft} update={updateDraft} busy={busy}
               stale={!fresh || fresh.version !== current.version || fresh.status !== current.status} selectedPatch={selectedPatch}
               attestation={attestation} setAttestation={setAttestation} onError={setError} run={runIntent}
-              send={body => submit({...body, attestation: attestation.trim() ? parseAttestation(attestation) : null}, 'Response recorded. The performer will receive the updated context and verify the result.')}
+              send={body => submit({...body, attestation: attestation.trim() ? parseAttestation(attestation) : null}, 'Response recorded. Delivery, acknowledgement and effects are tracked in the inbox.')}
               challenge={async body => {try {setChallenge(JSON.stringify(await mutateDecisions({...body, challenge:true}), null, 2));} catch (e) {setError(String(e));}}} />}
             {challenge && <details open><summary>Independent approver challenge</summary><pre className="max-h-40 overflow-auto whitespace-pre-wrap text-xs">{challenge}</pre></details>}
             {current.status==='conditional'&&<p role="status">Your conditional response is saved. It grants no approval until every explicit condition is checked against current evidence.</p>}

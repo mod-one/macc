@@ -22,6 +22,8 @@ pub(crate) enum Action {
     StopRun,
     StopTask,
     RetryTask,
+    RequestTaskChange,
+    SubmitTaskInstruction,
     Takeover,
     Explain,
     Diff,
@@ -87,6 +89,7 @@ pub(super) fn commands(s: &AppState) -> Vec<Command> {
         Screen::CoordinatorLive => {
             add(C('r'), "Run coordinator", A::Run);
             add(C('u'), "Resume retained work", A::Resume);
+            add(C('e'), "Request a task change", A::RequestTaskChange);
             add(C('t'), "Retry selected task", A::RetryTask);
             add(C('x'), "Stop selected task…", A::StopTask);
             if s.live_supervisor().is_some() && s.selected_live_task().is_none() {
@@ -288,6 +291,7 @@ pub(super) fn commands(s: &AppState) -> Vec<Command> {
     for c in &mut cs {
         c.enabled = match c.action {
             A::StopTask | A::RetryTask => selected && control && !blocked,
+            A::RequestTaskChange => selected && control && blocked,
             A::Diff | A::Explain => selected,
             A::OpenInboxRow => {
                 crate::inbox::count(s) > 0 || s.inbox_section == crate::inbox::Section::Decisions
@@ -331,6 +335,8 @@ pub(super) fn commands(s: &AppState) -> Vec<Command> {
     }
     for cmd in cs.iter_mut().filter(|c| !c.enabled && c.hint.is_empty()) {
         cmd.hint = match cmd.action {
+            A::RequestTaskChange if !control => "Request ownership to submit an instruction.",
+            A::RequestTaskChange => "Select a blocked task to request a change, not a retry.",
             A::Cooldown => "Request ownership to clear a tool cooldown.",
             A::Run if s.is_coordinator_running() => "A coordinator is already running.",
             A::Run | A::Reconcile | A::Recover | A::Resume | A::StopRun | A::Sync => {

@@ -3347,7 +3347,7 @@ async fn coordinator_reconcile_endpoint_maps_errors() {
 }
 
 #[tokio::test]
-async fn coordinator_resume_endpoint_returns_envelope_with_resumed_true() {
+async fn coordinator_resume_endpoint_returns_queued_message_without_claiming_completion() {
     let root = temp_root("resume-ok");
     fs::create_dir_all(&root).expect("create root");
     macc_core::coordinator::state_runtime::write_coordinator_pause_file(
@@ -3357,11 +3357,19 @@ async fn coordinator_resume_endpoint_returns_envelope_with_resumed_true() {
         "paused for test",
     )
     .expect("write pause file");
-    let state = test_web_state(
-        &root,
-        Arc::new(WebTestEngine::with_resume_result(Ok(()))),
-        WebAssetsMode::Embedded,
-    );
+    let pause_before = macc_core::coordinator::state_runtime::read_coordinator_pause_file(&root)
+        .expect("read pause");
+    let message = "Resume queued. The supervisor will process it after the current intervention.";
+    let engine = Arc::new(WebTestEngine::with_resume_result(Err(MaccError::Validation(
+        "legacy resume callback must not be called by the HTTP handler".into(),
+    ))));
+    // The route dispatches a typed command. Its receipt need not mean that
+    // execution has resumed, and must not invoke the legacy callback directly.
+    *engine.run_result.lock().expect("lock") = Some(Ok(CoordinatorCommandResult {
+        resume_message: Some(message.into()),
+        ..Default::default()
+    }));
+    let state = test_web_state(&root, engine.clone(), WebAssetsMode::Embedded);
     let app = build_web_router(state);
     let response = app
         .oneshot(
@@ -3385,6 +3393,7 @@ async fn coordinator_resume_endpoint_returns_envelope_with_resumed_true() {
     for key in [
         "status",
         "resumed",
+        "resume_message",
         "aggregated_performer_logs",
         "runtime_status",
         "exported_events_path",
@@ -3393,18 +3402,31 @@ async fn coordinator_resume_endpoint_returns_envelope_with_resumed_true() {
     ] {
         assert!(payload.get(key).is_some(), "missing {}", key);
     }
-    assert_eq!(payload["resumed"], true);
+    assert!(payload["resumed"].is_null());
+    assert_eq!(payload["resume_message"], message);
+    assert!(payload["runtime_status"].is_null());
+    assert!(engine.run_result.lock().expect("lock").is_none());
+    assert!(matches!(
+        engine.resume_result.lock().expect("lock").as_ref(),
+        Some(Err(_))
+    ));
+    assert_eq!(
+        macc_core::coordinator::state_runtime::read_coordinator_pause_file(&root)
+            .expect("read pause"),
+        pause_before,
+        "accepting a resume intent must not independently clear the pause"
+    );
 }
 
 #[tokio::test]
-async fn coordinator_resume_endpoint_returns_envelope_with_resumed_false_when_not_paused() {
+async fn coordinator_resume_endpoint_preserves_native_noop_command_result() {
     let root = temp_root("resume-noop");
     fs::create_dir_all(&root).expect("create root");
-    let state = test_web_state(
-        &root,
-        Arc::new(WebTestEngine::with_resume_result(Ok(()))),
-        WebAssetsMode::Embedded,
-    );
+    let engine = Arc::new(WebTestEngine::new(Ok(CoordinatorCommandResult {
+        resumed: Some(false),
+        ..Default::default()
+    })));
+    let state = test_web_state(&root, engine.clone(), WebAssetsMode::Embedded);
     let app = build_web_router(state);
     let response = app
         .oneshot(
@@ -3426,19 +3448,33 @@ async fn coordinator_resume_endpoint_returns_envelope_with_resumed_false_when_no
         .to_bytes();
     let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
     assert_eq!(payload["resumed"], false);
+    assert!(payload["resume_message"].is_null());
+    assert!(engine.run_result.lock().expect("lock").is_none());
+    assert!(engine.resume_result.lock().expect("lock").is_some());
+    assert!(
+        macc_core::coordinator::state_runtime::read_coordinator_pause_file(&root)
+            .expect("read pause")
+            .is_none()
+    );
 }
 
 #[tokio::test]
-async fn coordinator_resume_endpoint_maps_errors() {
+async fn coordinator_resume_endpoint_maps_native_command_errors() {
     let root = temp_root("resume-error");
     fs::create_dir_all(&root).expect("create root");
-    let state = test_web_state(
+    macc_core::coordinator::state_runtime::write_coordinator_pause_file(
         &root,
-        Arc::new(WebTestEngine::with_resume_result(Err(MaccError::Validation(
-            "resume failed".to_string(),
-        )))),
-        WebAssetsMode::Embedded,
-    );
+        "global",
+        "dev",
+        "retained pause after rejected resume",
+    )
+    .expect("write pause");
+    let pause_before = macc_core::coordinator::state_runtime::read_coordinator_pause_file(&root)
+        .expect("read pause");
+    let engine = Arc::new(WebTestEngine::new(Err(MaccError::Validation(
+        "resume failed".to_string(),
+    ))));
+    let state = test_web_state(&root, engine.clone(), WebAssetsMode::Embedded);
     let app = build_web_router(state);
     let response = app
         .oneshot(
@@ -3462,6 +3498,15 @@ async fn coordinator_resume_endpoint_maps_errors() {
     assert_eq!(payload["error"]["code"], errors::WEB_ERR_VALIDATION);
     assert_eq!(payload["error"]["category"], "Validation");
     assert_eq!(payload["error"]["message"], "resume failed");
+    assert!(payload.get("resumed").is_none());
+    assert!(engine.run_result.lock().expect("lock").is_none());
+    assert!(engine.resume_result.lock().expect("lock").is_some());
+    assert_eq!(
+        macc_core::coordinator::state_runtime::read_coordinator_pause_file(&root)
+            .expect("read pause"),
+        pause_before,
+        "a rejected resume command must retain the pause"
+    );
 }
 
 #[tokio::test]

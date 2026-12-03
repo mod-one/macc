@@ -1,4 +1,6 @@
 use super::*;
+#[path = "tests_multiple.rs"]
+mod multiple;
 use crate::coordinator::{
     model::{Task, TaskRegistry},
     state,
@@ -145,8 +147,8 @@ fn git(root: &Path, args: &[&str]) {
 }
 fn outcome(task: &Task) -> &Outcome {
     task.task_runtime
-        .resume_check
-        .as_ref()
+        .resume_checks
+        .first()
         .unwrap()
         .last
         .as_ref()
@@ -159,7 +161,7 @@ fn restart_rechecks_only_the_bound_task_and_preserves_audit() {
     let task = p.replay();
     assert_eq!(task.state, "blocked");
     assert_eq!(outcome(&task).status, Status::Waiting);
-    assert!(waiting_check(p.root(), &p.root().join("prd.json"), &task).is_some());
+    assert!(waiting_checks(p.root(), &p.root().join("prd.json"), &task).is_some());
     assert_eq!(p.install(), id);
     p.report("old-commit");
     assert_eq!(outcome(&p.replay()).status, Status::Waiting);
@@ -169,13 +171,13 @@ fn restart_rechecks_only_the_bound_task_and_preserves_audit() {
     assert_eq!(ready.state, "todo");
     assert_eq!(p.tasks()[1].state, "blocked");
     assert!(ready.external_block_is_cleared());
-    assert!(waiting_check(p.root(), &p.root().join("prd.json"), &ready).is_none());
+    assert!(waiting_checks(p.root(), &p.root().join("prd.json"), &ready).is_none());
     let mut changed = ready.clone();
     changed.blocked_on_external.as_mut().unwrap().clears_when = "Also requires a signature".into();
     assert!(!changed.external_block_is_cleared());
     assert_eq!(
-        p.replay().task_runtime.resume_check,
-        ready.task_runtime.resume_check
+        p.replay().task_runtime.resume_checks,
+        ready.task_runtime.resume_checks
     );
 }
 #[test]
@@ -234,7 +236,7 @@ fn passive_classification_does_not_release_or_run_a_script() {
         p.install();
         let t = p.replay();
         assert_eq!(t.state, "blocked");
-        assert!(t.task_runtime.resume_check.unwrap().checked_at.is_none());
+        assert!(t.task_runtime.resume_checks[0].checked_at.is_none());
         p.proposal.verifier = verifier;
     }
 }
@@ -259,7 +261,7 @@ fn changing_commit_during_diagnosis_prevents_registration() {
     assert!(snapshot
         .register(p.root(), None, &[p.proposal.clone()])
         .is_err());
-    assert!(p.tasks()[0].task_runtime.resume_check.is_none());
+    assert!(p.tasks()[0].task_runtime.resume_checks.is_empty());
 }
 
 #[test]
@@ -467,7 +469,12 @@ fn reconciliation_rechecks_the_retained_phase_on_its_new_commit() {
             json!({"branch":branch,"base_branch":"main","worktree_path":worker});
         registry["tasks"][0]["task_runtime"]["current_phase"] = json!("review");
         state::coordinator_state_registry_save(root, &args, &registry).unwrap();
-        let previous = project.install();
+        let mut second = project.proposal.clone();
+        second.verifier.as_mut().unwrap().script.push('\n');
+        let previous_ids = DiagnosisSnapshot::capture(root, None, &project.tasks())
+            .register(root, None, &[project.proposal.clone(), second])
+            .unwrap();
+        let previous = previous_ids[0].clone();
         let registered = state::coordinator_state_registry_load(root, &args).unwrap();
         let old_head = crate::git::head_commit(&worker).unwrap();
         if commit_specific {
@@ -481,9 +488,9 @@ fn reconciliation_rechecks_the_retained_phase_on_its_new_commit() {
         if !commit_specific {
             // An unwritable successor must stop the handoff before checkout or ref movement.
             let blocked = project.tasks().remove(0);
-            let check = blocked.task_runtime.resume_check.as_deref().unwrap();
+            let check = &blocked.task_runtime.resume_checks[1];
             let mut packet = packets::load(root, check).unwrap();
-            packet.advance_candidate(&previous, &head);
+            packet.advance_candidate(&previous_ids[1], &head);
             let id = crate::coordinator::decisions::digest(&packet);
             let file = root
                 .join(".macc/state/resume-checks")
@@ -491,7 +498,7 @@ fn reconciliation_rechecks_the_retained_phase_on_its_new_commit() {
             fs::create_dir(&file).unwrap();
             let failed = project.replay();
             assert_eq!(outcome(&failed).status, Status::Error);
-            assert_eq!(failed.task_runtime.resume_check.unwrap().id, previous);
+            assert_eq!(failed.task_runtime.resume_checks[0].id, previous);
             assert_eq!(crate::git::head_commit(&worker).unwrap(), old_head);
             assert!(!worker.join("independent.txt").exists());
             fs::remove_dir(file).unwrap();
@@ -505,10 +512,15 @@ fn reconciliation_rechecks_the_retained_phase_on_its_new_commit() {
             "{:?}",
             outcome(&task)
         );
-        let check = task.task_runtime.resume_check.as_deref().unwrap();
+        let check = &task.task_runtime.resume_checks[0];
         let packet = packets::load(root, check).unwrap();
         assert_eq!(packet.previous_packet.as_deref(), Some(previous.as_str()));
         assert_eq!(packet.binding["commit"], head);
+        for (reference, previous_id) in task.task_runtime.resume_checks.iter().zip(&previous_ids) {
+            let packet = packets::load(root, reference).unwrap();
+            assert_eq!(packet.previous_packet.as_ref(), Some(previous_id));
+            assert_eq!(packet.binding["commit"], head);
+        }
         // Restart from exactly the packets visible when Git moved the branch
         // and the registry still pointed to the previous candidate.
         #[cfg(unix)]
@@ -526,10 +538,21 @@ fn reconciliation_rechecks_the_retained_phase_on_its_new_commit() {
         }
         state::coordinator_state_registry_save(root, &args, &registered).unwrap();
         let recovered = project.replay();
+        assert_eq!(recovered.task_runtime.resume_checks.len(), 2);
         assert_eq!(
-            recovered.task_runtime.resume_check.as_ref().unwrap().id,
-            check.id
+            recovered
+                .task_runtime
+                .resume_checks
+                .iter()
+                .map(|r| &r.id)
+                .collect::<Vec<_>>(),
+            task.task_runtime
+                .resume_checks
+                .iter()
+                .map(|r| &r.id)
+                .collect::<Vec<_>>()
         );
+        assert_eq!(recovered.task_runtime.resume_checks[0].id, check.id);
         let resumed = if commit_specific {
             assert_eq!(task.state, "blocked");
             assert_eq!(outcome(&task).status, Status::Waiting);

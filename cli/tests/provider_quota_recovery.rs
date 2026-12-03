@@ -88,7 +88,8 @@ fn claude_session_limit_requeues_and_exposes_utc_countdown_without_throttling_co
 
 #[test]
 fn codex_usage_limit_preserves_its_absolute_retry_hint_and_countdown() {
-    let reset = chrono::Utc::now() + chrono::Duration::hours(3);
+    // The provider's offset-free hint uses the runner's local timezone.
+    let reset = chrono::Local::now() + chrono::Duration::hours(3);
     let message = format!(
         "ERROR: You’ve hit your usage limit. Try again at {}.",
         reset.format("%b %-d, %Y %-I:%M %p")
@@ -101,8 +102,12 @@ fn codex_usage_limit_preserves_its_absolute_retry_hint_and_countdown() {
     assert!(!is_tool_throttled(&tools, "claude", &now));
     let expiry = next_throttle_expiry(&tools).unwrap();
     let expiry = chrono::DateTime::parse_from_rfc3339(&expiry).unwrap();
-    let expected =
-        chrono::DateTime::parse_from_rfc3339(&reset.format("%Y-%m-%dT%H:%M:00Z").to_string())
-            .unwrap();
+    let expected = chrono::DateTime::parse_from_rfc3339(
+        &reset
+            .with_timezone(&chrono::Utc)
+            .format("%Y-%m-%dT%H:%M:00Z")
+            .to_string(),
+    )
+    .unwrap();
     assert!((expiry.timestamp() - expected.timestamp()).abs() <= 1);
 }

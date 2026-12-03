@@ -26,19 +26,34 @@ fn verify_binding(root: &Path, prd: &Path, task: &Task, packet: &Packet) -> Resu
 }
 
 /// A new supervisor incident can reuse a still-current wait without another AI call.
-pub fn waiting_check<'a>(root: &Path, prd: &Path, task: &'a Task) -> Option<&'a CheckRef> {
-    let check = task.task_runtime.resume_check.as_deref()?;
-    if check.category != Category::TechnicalCondition
-        || check
-            .last
-            .as_ref()
-            .is_some_and(|outcome| outcome.status != Status::Waiting)
+pub fn waiting_checks<'a>(root: &Path, prd: &Path, task: &'a Task) -> Option<&'a [CheckRef]> {
+    let checks = &task.task_runtime.resume_checks;
+    if checks.is_empty()
+        || checks.iter().any(|check| {
+            check.category != Category::TechnicalCondition
+                || check
+                    .last
+                    .as_ref()
+                    .is_some_and(|outcome| outcome.status == Status::Error)
+        })
     {
         return None;
     }
-    let packet = packets::load(root, check).ok()?;
-    verify_binding(root, prd, task, &packet).ok()?;
-    Some(check)
+    let packets = checks
+        .iter()
+        .map(|check| {
+            let packet = packets::load(root, check)?;
+            verify_binding(root, prd, task, &packet)?;
+            Ok(packet)
+        })
+        .collect::<Result<Vec<_>>>()
+        .ok()?;
+    binding::coverage(
+        task,
+        &packets.iter().map(|p| &p.proposal).collect::<Vec<_>>(),
+    )
+    .ok()?;
+    Some(checks)
 }
 
 fn observe(
@@ -75,64 +90,98 @@ fn observe(
     )
 }
 
+fn observe_all(root: &Path, task: &Task, packets: &[Packet], refs: &mut [CheckRef]) -> bool {
+    let mut ready = true;
+    for (packet, reference) in packets.iter().zip(refs) {
+        if reference.category != Category::TechnicalCondition {
+            // Observation cannot grant external access, a review or human approval.
+            ready = false;
+            continue;
+        }
+        reference.observation_sha256 = None;
+        let outcome = observe(root, task, packet, &mut reference.observation_sha256)
+            .unwrap_or_else(|e| Outcome {
+                status: Status::Error,
+                detail: e.to_string(),
+            });
+        ready &= outcome.status == Status::Ready;
+        reference.last = Some(outcome);
+        reference.checked_at = Some(helpers::now_iso_coordinator());
+    }
+    ready
+}
+
 fn check_task(
     root: &Path,
     prd: &Path,
     config: Option<&CoordinatorConfig>,
     task: &mut Task,
-    reference: &mut CheckRef,
-) -> Result<Outcome> {
-    let mut packet = packets::load_for_replay(root, prd, task, reference)?;
-    let mut outcome = observe(root, task, &packet, &mut reference.observation_sha256)?;
-    if outcome.status != Status::Ready {
-        return Ok(outcome);
+    refs: &mut [CheckRef],
+) -> Result<bool> {
+    let mut packets = refs
+        .iter_mut()
+        .map(|r| packets::load_for_replay(root, prd, task, r))
+        .collect::<Result<Vec<_>>>()?;
+    binding::coverage(
+        task,
+        &packets.iter().map(|p| &p.proposal).collect::<Vec<_>>(),
+    )?;
+    if !observe_all(root, task, &packets, refs) {
+        return Ok(false);
     }
     // Stage recovery in a copy. A failed reconciliation keeps the original task blocked.
     let mut next = task.clone();
-    if packet.proposal.decision.is_none() {
+    if packets.iter().all(|p| p.proposal.decision.is_none()) {
         crate::coordinator::worktree_recovery::recover_task(root, &mut next)?;
         crate::session_store::checkpoints::recovery::ensure_task_ready(root, &next.id)?;
         if next.has_worktree_attached() {
             let branch = CoordinatorConfigResolved::resolve(config).reference_branch;
-            let original = packet.binding["commit"]
+            let original = packets[0].binding["commit"]
                 .as_str()
                 .ok_or_else(|| error("Missing candidate commit"))?
                 .to_owned();
-            let mut successor_id = None;
+            let mut successors = Vec::new();
             let base = repair_handoff::reconcile_task_from(
                 root,
                 &mut next,
                 &branch,
                 Some(&original),
                 |base| {
-                    packet.advance_candidate(&reference.id, base);
-                    successor_id = Some(packets::save(root, &packet)?);
+                    // Persist every successor before Git moves the retained branch.
+                    for (packet, reference) in packets.iter_mut().zip(refs.iter()) {
+                        packet.advance_candidate(&reference.id, base);
+                        successors.push(packets::save(root, packet)?);
+                    }
                     Ok(())
                 },
             )?;
-            if let Some(id) = successor_id {
+            for (reference, id) in refs.iter_mut().zip(successors) {
                 reference.id = id;
             }
-            reference.observation_sha256 = None;
-            verify_binding(root, prd, &next, &packet)?;
-            outcome = observe(root, &next, &packet, &mut reference.observation_sha256)?;
-            if outcome.status != Status::Ready {
-                return Ok(outcome);
+            for packet in &packets {
+                verify_binding(root, prd, &next, packet)?;
+            }
+            if !observe_all(root, &next, &packets, refs) {
+                return Ok(false);
             }
             next.task_runtime.extra.insert(
                 repair_handoff::RESUME_KEY.into(),
-                json!({"base":base,"evidence":reference.id}),
+                json!({"base":base,"evidence":refs.iter().map(|r| &r.id).collect::<Vec<_>>()}),
             );
             crate::session_store::checkpoints::recovery::ensure_task_ready(root, &next.id)?;
         }
     }
-    verify_binding(root, prd, &next, &packet)?;
-    let p = &packet.proposal;
+    for packet in &packets {
+        verify_binding(root, prd, &next, packet)?;
+    }
+    let decision_index = packets.iter().position(|p| p.proposal.decision.is_some());
+    let index = decision_index.unwrap_or(0);
+    let p = &packets[index].proposal;
     if p.phase == "merge" {
         dm::merge_ready(root, &next.id)?
     }
     if let Some(decision) = &p.decision {
-        let head = packet.binding["commit"]
+        let head = packets[index].binding["commit"]
             .as_str()
             .ok_or_else(|| error("Missing candidate commit"))?;
         if next.has_worktree_attached() {
@@ -141,12 +190,17 @@ fn check_task(
                 return Err(error("The retained candidate needs reconciliation with its reference branch before this decision can resume"));
             }
         }
+        let evidence = refs
+            .iter()
+            .map(|r| format!("{}: {}", r.id, r.last.as_ref().expect("observed").detail))
+            .collect::<Vec<_>>()
+            .join("; ");
         dm::Store::open(root)?.record_observed_condition(
             decision,
             &next.id,
             &p.criterion,
-            &reference.id,
-            &outcome.detail,
+            &refs[index].id,
+            &evidence,
             head,
         )?;
         // Native decision sync rechecks all other decisions and reconciles the exact retained phase.
@@ -154,7 +208,11 @@ fn check_task(
         if let Some(block) = &next.blocked_on_external {
             next.task_runtime.external_block_resolution = Some(ExternalBlockResolution {
                 block_digest: Some(dm::digest(block)),
-                evidence: format!("{}: {}", reference.id, outcome.detail),
+                evidence: refs
+                    .iter()
+                    .map(|r| format!("{}: {}", r.id, r.last.as_ref().expect("observed").detail))
+                    .collect::<Vec<_>>()
+                    .join("; "),
                 resolved_at: helpers::now_iso_coordinator(),
                 block_reason: block.reason.clone(),
                 tracking_id: block.tracking_id.clone(),
@@ -169,7 +227,7 @@ fn check_task(
         rt.clear_last_error_details();
         *task = next;
     }
-    Ok(outcome)
+    Ok(true)
 }
 
 pub fn replay_at_startup(
@@ -192,46 +250,56 @@ pub fn replay_at_startup(
         if task.state != "blocked" {
             continue;
         }
-        let Some(mut reference) = task
-            .task_runtime
-            .resume_check
-            .clone()
-            .filter(|r| r.category == Category::TechnicalCondition)
-        else {
+        let mut references = task.task_runtime.resume_checks.clone();
+        if !references
+            .iter()
+            .any(|r| r.category == Category::TechnicalCondition)
+        {
             continue;
-        };
-        reference.observation_sha256 = None;
-        let outcome =
-            check_task(root, prd, config, task, &mut reference).unwrap_or_else(|e| Outcome {
-                status: Status::Error,
-                detail: e.to_string(),
-            });
+        }
+        match check_task(root, prd, config, task, &mut references) {
+            Ok(ready) => released |= ready,
+            Err(error) => {
+                for reference in &mut references {
+                    if reference.category == Category::TechnicalCondition {
+                        reference.last = Some(Outcome {
+                            status: Status::Error,
+                            detail: error.to_string(),
+                        });
+                        reference.checked_at = Some(helpers::now_iso_coordinator());
+                        reference.observation_sha256 = None;
+                    }
+                }
+            }
+        }
         checked = true;
-        released |= outcome.status == Status::Ready;
-        helpers::append_coordinator_event_with_severity(
-            root,
-            "resume_check",
-            &task.id,
-            &reference.phase,
-            outcome.status.label(),
-            &format!(
-                "{} (observation {}): {}",
-                reference.id,
-                reference
-                    .observation_sha256
-                    .as_deref()
-                    .unwrap_or("unavailable"),
-                outcome.detail
-            ),
-            if outcome.status == Status::Error {
-                "warning"
-            } else {
-                "info"
-            },
-        )?;
-        reference.last = Some(outcome);
-        reference.checked_at = Some(helpers::now_iso_coordinator());
-        task.task_runtime.resume_check = Some(reference);
+        for reference in &references {
+            let Some(outcome) = &reference.last else {
+                continue;
+            };
+            helpers::append_coordinator_event_with_severity(
+                root,
+                "resume_check",
+                &task.id,
+                &reference.phase,
+                outcome.status.label(),
+                &format!(
+                    "{} (observation {}): {}",
+                    reference.id,
+                    reference
+                        .observation_sha256
+                        .as_deref()
+                        .unwrap_or("unavailable"),
+                    outcome.detail
+                ),
+                if outcome.status == Status::Error {
+                    "warning"
+                } else {
+                    "info"
+                },
+            )?;
+        }
+        task.task_runtime.resume_checks = references;
     }
     if checked {
         if state::coordinator_state_registry_load(root, &args)? != original {

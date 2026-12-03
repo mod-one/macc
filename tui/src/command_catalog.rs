@@ -80,6 +80,7 @@ fn entering_text(s: &AppState) -> bool {
         Layer::Workspace => s.sessions.input_active(),
         Layer::Hooks => s.hooks.input_active(),
         Layer::Decision => s.decision_center.accepts_text(),
+        Layer::TaskInstruction => s.task_instruction.editing(),
         Layer::Queue => s.prd_queue_editor.as_ref().is_some_and(|e| e.is_editing()),
         Layer::Approval => s.approval_window.as_ref().is_some_and(|w| w.is_editing()),
         Layer::Apply => s.apply_assistant_editing(),
@@ -89,6 +90,22 @@ fn entering_text(s: &AppState) -> bool {
 fn contextual(state: &AppState) -> Vec<Command> {
     use crate::focus::Layer;
     match Layer::current(state) {
+        Layer::TaskInstruction => {
+            let mut commands = rows(vec![
+                (k::TAB, "Next field / button"),
+                (k::BACKTAB, "Previous field / button"),
+                (k::ENTER, "New line / activate button"),
+                (k::BACKSPACE, "Delete character"),
+                (k::HORIZONTAL, "Move text cursor"),
+                (k::ESC, "Later - keep draft"),
+            ]);
+            commands.insert(
+                0,
+                Command::ctrl('s', "Send instruction", Action::SubmitTaskInstruction)
+                    .when(state.task_instruction.can_send()),
+            );
+            commands
+        }
         Layer::Launch => rows(vec![
             (k::TAB, "Next option"),
             (k::BACKTAB, "Previous option"),

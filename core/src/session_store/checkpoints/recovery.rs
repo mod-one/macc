@@ -4,6 +4,7 @@ mod context;
 mod maintenance;
 mod restart;
 mod retained;
+mod reviewed_contract;
 pub use maintenance::maintain;
 pub use restart::restart_revision;
 #[cfg(test)]
@@ -50,10 +51,22 @@ pub(crate) fn idle_worktrees(
 
 /// Preview and apply resolve the same actual worker and authoritative PRD as dispatch.
 pub fn reconcile(root: &Path, id: &str, expected: Option<&str>) -> Result<Value> {
-    reconcile_mode(root, id, expected, false)
+    reconcile_mode(root, id, expected, ReconcileMode::Operator)
 }
 
-fn reconcile_mode(root: &Path, id: &str, expected: Option<&str>, automatic: bool) -> Result<Value> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReconcileMode {
+    Operator,
+    Automatic,
+    Supervised,
+}
+
+fn reconcile_mode(
+    root: &Path,
+    id: &str,
+    expected: Option<&str>,
+    mode: ReconcileMode,
+) -> Result<Value> {
     let _guard = lock(root)?;
     let (mut db, a) = db::active(root)?;
     let previous = load(&db, id)?;
@@ -76,14 +89,30 @@ fn reconcile_mode(root: &Path, id: &str, expected: Option<&str>, automatic: bool
         materialization_required,
     } = context::resolve(root, &previous)?;
     super::lifecycle::idle(&db, &current.worktree)?;
-    current.id = uuid::Uuid::new_v4().to_string();
-    current.reason = if automatic {
-        "automatic_context_reconciliation"
+    let reviewed = if mode == ReconcileMode::Supervised {
+        Some(
+            reviewed_contract::authorization(root, &previous, &current)?.ok_or_else(|| {
+                error(
+                    "Reviewed checkpoint contract authorization changed; no reconciliation applied",
+                )
+            })?,
+        )
     } else {
-        "operator_reconciliation"
+        None
+    };
+    let automatic = mode == ReconcileMode::Automatic;
+    current.id = uuid::Uuid::new_v4().to_string();
+    current.reason = match mode {
+        ReconcileMode::Automatic => "automatic_context_reconciliation",
+        ReconcileMode::Operator => "operator_reconciliation",
+        ReconcileMode::Supervised => "reviewed_supervisor_contract_reconciliation",
     }
     .into();
-    current.blocking_issues.push(if automatic { "Execution context aligned without changing requirements; all criteria and existing objections require revalidation" } else { "Operator accepted current sources; all criteria and existing objections require revalidation" }.into());
+    current.blocking_issues.push(match mode {
+        ReconcileMode::Automatic => "Execution context aligned without changing requirements; all criteria and existing objections require revalidation",
+        ReconcileMode::Operator => "Operator accepted current sources; all criteria and existing objections require revalidation",
+        ReconcileMode::Supervised => "Exact authorized plan revision reconciled; retained work is not accepted and still requires qualification under the revised contract",
+    }.into());
     current.blocking_issues.sort();
     current.blocking_issues.dedup();
     current.acceptance_criteria_ids = current.mandatory_task["tasks"][0]["acceptance_criteria"]
@@ -168,7 +197,7 @@ fn reconcile_mode(root: &Path, id: &str, expected: Option<&str>, automatic: bool
         &tx,
         id,
         "checkpoint_reconciled",
-        json!({"code":CODE,"replacement_checkpoint":current.id,"reviewed_sha256":sha,"automatic":automatic,"diagnostic":diagnostic}),
+        json!({"code":CODE,"replacement_checkpoint":current.id,"reviewed_sha256":sha,"automatic":automatic,"diagnostic":diagnostic,"supervised_contract":reviewed}),
     )?;
     sql(tx.commit())?;
     tracing::info!(code=CODE,task_id=%current.task_id,checkpoint=%current.id,worktree=%current.worktree,"Checkpoint execution context reconciled");
@@ -218,7 +247,12 @@ pub fn ensure_task_ready(root: &Path, task_id: &str) -> Result<()> {
             return Err(error(format!("{CODE}: task {task_id} checkpoint {id} differs from the dispatch contract. Review `macc session-store reconcile {id}` then apply with --expected-sha256 {}; unblock was not applied",preview["current_sha256"].as_str().unwrap_or_default())));
         }
         if preview["diagnostic"]["needs_context_update"] == true {
-            reconcile_mode(root, &id, preview["current_sha256"].as_str(), true)?;
+            reconcile_mode(
+                root,
+                &id,
+                preview["current_sha256"].as_str(),
+                ReconcileMode::Automatic,
+            )?;
         }
     }
     Ok(())
@@ -449,7 +483,18 @@ fn decision_context_ready(
         let preview = reconcile(root, &id, None)?;
         let before = &preview["previous"];
         let after = &preview["current"];
+        let reviewed = if before["source_hashes"] != after["source_hashes"]
+            || before["decision_context"]["contract_digest"]
+                != after["decision_context"]["contract_digest"]
+        {
+            reviewed_contract::from_preview(root, &preview)?.is_some()
+        } else {
+            false
+        };
         for field in ["worktree", "branch", "source_revision", "source_hashes"] {
+            if field == "source_hashes" && reviewed {
+                continue;
+            }
             if preview["previous"][field] != preview["current"][field] {
                 return Err(error(format!(
                     "{}: task {task} checkpoint {id} phase={} role={}: decision-only refresh refused: {field} changed; previous={} current={}; original work preserved",
@@ -458,6 +503,9 @@ fn decision_context_ready(
             }
         }
         for field in ["plan_id", "contract_digest"] {
+            if field == "contract_digest" && reviewed {
+                continue;
+            }
             if preview["previous"]["decision_context"][field]
                 != preview["current"]["decision_context"][field]
             {
@@ -467,7 +515,7 @@ fn decision_context_ready(
                 )));
             }
         }
-        if preview["diagnostic"]["requires_contract_review"] == true {
+        if preview["diagnostic"]["requires_contract_review"] == true && !reviewed {
             return Err(error(
                 "Decision refresh requires reviewed task reconciliation",
             ));
@@ -520,14 +568,14 @@ fn decision_context_ready(
             }
             assignment = Some(candidate);
         }
-        plans.push((id, preview));
+        plans.push((id, preview, reviewed));
     }
     if !apply {
         return Ok(None);
     }
     // Keep historical review payloads intact. A new review must recapture the
     // corrected code and get a new provider context; its old receipt grants nothing.
-    for (_, preview) in &plans {
+    for (_, preview, _) in &plans {
         if preview["previous"]["role"] == "performer" && preview["previous"]["phase"] == "fix" {
             let _guard = lock(root)?;
             let (db, a) = db::active(root)?;
@@ -547,9 +595,18 @@ fn decision_context_ready(
         }
         sql(tx.commit())?;
     }
-    for (id, preview) in plans {
+    for (id, preview, reviewed) in plans {
         if preview["diagnostic"]["needs_context_update"] == true {
-            reconcile_mode(root, &id, preview["current_sha256"].as_str(), true)?;
+            reconcile_mode(
+                root,
+                &id,
+                preview["current_sha256"].as_str(),
+                if reviewed {
+                    ReconcileMode::Supervised
+                } else {
+                    ReconcileMode::Automatic
+                },
+            )?;
         }
     }
     Ok(assignment)

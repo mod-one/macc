@@ -88,11 +88,11 @@ fn human_text_is_exact_scoped_and_survives_runtime_removal() {
     assert!(store.context(&plan, "C", "c", "dev", &p).is_ok());
     let text = "Conserver SQLite.\nNe PAS modifier le contrat public; conserver les accents éà.";
     let resolved = store
-        .answer(&d.id, d.version, text, None, "Human", false, &p)
+        .answer_structured(&d.id, d.version, text, None, "Human", false, &p)
         .unwrap();
     assert_eq!(resolved.resolution.as_ref().unwrap().text, text);
     assert!(store
-        .answer(&d.id, d.version, "stale", None, "Other", false, &p)
+        .answer_structured(&d.id, d.version, "stale", None, "Other", false, &p)
         .is_err());
     drop(store);
     crate::clear(&crate::ProjectPaths::from_root(tmp.path())).unwrap();
@@ -428,6 +428,7 @@ fn human_can_apply_recommended_graph_proposal_explicitly() {
             &d.id,
             d.version,
             &AnswerInput {
+                response_mode: Some(AnswerMode::Structured),
                 conditions: Vec::new(),
                 artifacts: Vec::new(),
                 text: "Oui, conserver le contrat".into(),
@@ -482,7 +483,7 @@ fn backup_is_consistent_restores_identity_and_never_rolls_back_newer_history() {
     let meta = capture_backup(tmp.path(), backup.path()).unwrap().unwrap();
     let source = backup.path().join(&meta.database_path);
     store
-        .answer(
+        .answer_structured(
             &d.id,
             d.version,
             "Keep the public contract",
@@ -677,7 +678,7 @@ fn project_feedback_reaches_future_prd_plans_but_task_consent_and_other_branches
     global.scope = "project".into();
     let d = store.submit(&plan, global, "Human", "human", &p).unwrap();
     store
-        .answer(
+        .answer_structured(
             &d.id,
             d.version,
             "Preserve historical relations in every future feature",
@@ -691,7 +692,7 @@ fn project_feedback_reaches_future_prd_plans_but_task_consent_and_other_branches
         .submit(&plan, question("task-only"), "agent:A", "agent", &p)
         .unwrap();
     store
-        .answer(
+        .answer_structured(
             &local.id,
             local.version,
             "Applies only to original task A",
@@ -737,7 +738,7 @@ fn review_records_negative_evidence_and_publication_is_bound_to_the_reviewed_com
         .submit(&plan, question("binding"), "agent:A", "agent", &p)
         .unwrap();
     store
-        .answer(
+        .answer_structured(
             &d.id,
             d.version,
             "Keep the public contract",
@@ -1012,10 +1013,10 @@ fn concurrent_human_answers_cannot_silently_override_subject_authority() {
     r.idempotency_key = "concurrent-b".into();
     r.question = "Other proposal".into();
     let b = s.submit(&plan, r, "agent:C", "agent", &p).unwrap();
-    s.answer(&a.id, a.version, "SQLite", None, "Owner", false, &p)
+    s.answer_structured(&a.id, a.version, "SQLite", None, "Owner", false, &p)
         .unwrap();
     assert!(s
-        .answer(&b.id, b.version, "Postgres", None, "Other", false, &p)
+        .answer_structured(&b.id, b.version, "Postgres", None, "Other", false, &p)
         .unwrap_err()
         .to_string()
         .contains("supersession"));
@@ -1046,7 +1047,7 @@ fn free_text_and_rejection_never_implicitly_apply_proposed_patch() {
         }],
     ));
     let d = s.submit(&plan, r, "agent:A", "agent", &p).unwrap();
-    s.answer(
+    s.answer_structured(
         &d.id,
         d.version,
         "Different human conditions",
@@ -1081,9 +1082,10 @@ fn governance_rules_raise_risk_enforce_fields_and_recheck_pending() {
     assert_eq!(d.effective_risk, Risk::Critical);
     assert_eq!(s.submit(&plan, r, "agent:A", "agent", &p).unwrap().id, d.id);
     assert!(s
-        .answer(&d.id, d.version, "yes", None, "Owner", false, &p)
+        .answer_structured(&d.id, d.version, "yes", None, "Owner", false, &p)
         .is_err());
     let input = AnswerInput {
+        response_mode: Some(AnswerMode::Structured),
         conditions: Vec::new(),
         artifacts: Vec::new(),
         text: "Reviewed".into(),
@@ -1343,7 +1345,7 @@ fn signed_transport_enrolls_empty_clone_and_rejects_tampering_or_rollback() {
     let d = s
         .submit(&plan, question("transport"), "agent:A", "agent", &p)
         .unwrap();
-    s.answer(
+    s.answer_structured(
         &d.id,
         d.version,
         "Preserve compatibility",
@@ -1891,7 +1893,7 @@ fn prd_queue_wait_arms_without_manual_resume_and_handles_each_answer_once() {
         .join(".macc/state/resume-after-decision.json")
         .exists());
     store
-        .answer(
+        .answer_structured(
             &decision.id,
             decision.version,
             "Use the versioned contract",

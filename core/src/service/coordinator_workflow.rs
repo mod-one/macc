@@ -58,6 +58,7 @@ pub enum CoordinatorCommand {
     UnblockTask {
         task_id: String,
         evidence: String,
+        instruction: Option<String>,
     },
     /// Record a human decision on a `human_approval` gate
     /// (`approve`, `reject`, `request-changes`).
@@ -220,6 +221,7 @@ pub struct RecoveryReportEntry {
 
 #[derive(Debug, Clone, Default)]
 pub struct CoordinatorCommandResult {
+    pub unblock: Option<UnblockOutcome>,
     pub status: Option<CoordinatorStatus>,
     pub resumed: Option<bool>,
     pub resume_message: Option<String>,
@@ -437,15 +439,23 @@ pub fn coordinator_command_invocation(
                 args,
             }
         }
-        CoordinatorCommand::UnblockTask { task_id, evidence } => CoordinatorCommandInvocation {
-            action: "unblock-task",
-            args: vec![
-                "--task".to_string(),
-                task_id.clone(),
-                "--evidence".to_string(),
-                evidence.clone(),
-            ],
-        },
+        CoordinatorCommand::UnblockTask {
+            task_id,
+            evidence,
+            instruction,
+        } => {
+            let mut args = vec!["--task".to_string(), task_id.clone()];
+            if !evidence.is_empty() {
+                args.extend(["--evidence".to_string(), evidence.clone()]);
+            }
+            if let Some(instruction) = instruction {
+                args.extend(["--instruction".to_string(), instruction.clone()]);
+            }
+            CoordinatorCommandInvocation {
+                action: "unblock-task",
+                args,
+            }
+        }
         CoordinatorCommand::RetryTaskPhase {
             task_id,
             phase,
@@ -611,10 +621,7 @@ pub fn coordinator_command_from_name(
                 tracking_id,
             })
         }
-        "unblock-task" => {
-            let (task_id, evidence) = parse_unblock_task_args(extra_args)?;
-            Ok(CoordinatorCommand::UnblockTask { task_id, evidence })
-        }
+        "unblock-task" => unblocking::parse_args(extra_args),
         "approve" | "reject" | "request-changes" => parse_gate_decision_args(action, extra_args),
         "approvals" => Ok(CoordinatorCommand::ListApprovals),
         "retry-phase" => {
@@ -894,14 +901,19 @@ pub fn coordinator_execute_command<E: crate::engine::Engine + ?Sized>(
                 tracking_id.as_deref(),
             )?;
         }
-        CoordinatorCommand::UnblockTask { task_id, evidence } => {
-            coordinator_unblock_task(
+        CoordinatorCommand::UnblockTask {
+            task_id,
+            evidence,
+            instruction,
+        } => {
+            result.unblock = Some(coordinator_submit_unblock(
                 paths,
                 request.coordinator_cfg,
                 request.env_cfg,
                 &task_id,
                 &evidence,
-            )?;
+                instruction.as_deref(),
+            )?);
         }
         CoordinatorCommand::GateDecision {
             task_id,
@@ -2258,6 +2270,7 @@ pub fn coordinator_block_task(
 #[path = "coordinator_unblock.rs"]
 pub(crate) mod unblocking;
 pub use unblocking::submit as submit_unblock_request;
+pub use unblocking::{submit_intent as coordinator_submit_unblock, UnblockOutcome};
 
 pub fn coordinator_unblock_task(
     paths: &ProjectPaths,
@@ -2678,17 +2691,6 @@ fn parse_gate_decision_args(action: &str, args: &[String]) -> Result<Coordinator
         evidence: values.get("--evidence").cloned(),
         reason: values.get("--reason").cloned(),
     })
-}
-
-fn parse_unblock_task_args(args: &[String]) -> Result<(String, String)> {
-    let values = parse_named_args(args, &["--task", "--evidence"])?;
-    let required = |name: &str| {
-        values
-            .get(name)
-            .cloned()
-            .ok_or_else(|| MaccError::Validation(format!("unblock-task requires {name} <value>")))
-    };
-    Ok((required("--task")?, required("--evidence")?))
 }
 
 fn parse_named_args(args: &[String], allowed: &[&str]) -> Result<BTreeMap<String, String>> {
@@ -3182,6 +3184,7 @@ mod tests {
             CoordinatorCommand::UnblockTask {
                 task_id: "TASK-1".into(),
                 evidence: "report.md".into(),
+                instruction: None,
             }
         );
         assert!(coordinator_command_from_name(

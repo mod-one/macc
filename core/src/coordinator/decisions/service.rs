@@ -26,6 +26,7 @@ pub fn registry(root: &Path) -> Result<TaskRegistry> {
     crate::coordinator_storage::CoordinatorReader::for_project(&ProjectPaths::from_root(root))?
         .registry()
 }
+pub use crate::prd_queue::registry_for_plan;
 pub fn active_plan(root: &Path) -> Result<(Store, Plan)> {
     let config = crate::load_canonical_config(&ProjectPaths::from_root(root).config_path)?;
     if !config
@@ -229,6 +230,7 @@ fn snapshot_for_plan(
         "events": store.scoped_history(plan)?,
         "operations": store.operations(&plan.id)?,
         "delivery": store.delivery_status(plan, p)?,
+        "supervisor_responses": store.supervisor_responses()?.into_iter().filter(|r| r.plan_id == plan.id || visible.iter().any(|d| d.id == r.decision_id)).collect::<Vec<_>>(),
         "approval_broker_available": super::secure::broker_available(p),
         "approval_tickets": store.approval_tickets()?.into_iter()
             .filter(|ticket| store.operator_in_scope(plan, &ticket.intent).is_ok())
@@ -296,6 +298,9 @@ impl Store {
             &decision.id,
             decision.version,
             &AnswerInput {
+                // This separate, authenticated operation records a project
+                // direction, not a free response to a worker's question.
+                response_mode: Some(AnswerMode::Structured),
                 conditions: Vec::new(),
                 artifacts: Vec::new(),
                 text: text.into(),
@@ -340,6 +345,16 @@ impl Store {
         origin: &str,
         policy: &Policy,
     ) -> Result<Decision> {
+        if origin == "supervisor_reconciliation"
+            || request
+                .topic
+                .as_deref()
+                .is_some_and(|topic| topic.starts_with("supervisor-response:"))
+        {
+            return Err(error(
+                "Supervisor reconciliation origin is reserved for native response processing",
+            ));
+        }
         let _fence = self.mutation_lock()?;
         self.submit_locked(plan, request, actor, origin, policy, None, None)
     }
@@ -357,10 +372,30 @@ impl Store {
         if previous.is_none() && request.revision_of.is_some() {
             return Err(error("Use the versioned revision API to replace a request"));
         }
-        if actor.trim().is_empty() || !matches!(origin, "human" | "agent" | "coordinator") {
+        if actor.trim().is_empty()
+            || !matches!(
+                origin,
+                "human" | "agent" | "coordinator" | "supervisor_reconciliation"
+            )
+        {
             return Err(error(
                 "Decision intake requires an attributed requester and recognized origin",
             ));
+        }
+        if origin == "supervisor_reconciliation" {
+            if !request
+                .topic
+                .as_deref()
+                .is_some_and(|topic| topic.starts_with("supervisor-response:"))
+            {
+                return Err(error(
+                    "Native supervisor proposals require an existing response job",
+                ));
+            }
+            self.guard_supervisor_response_effects(
+                &request,
+                request.patch_for(request.recommended_option_id.as_deref()),
+            )?;
         }
         if self.plan(&plan.id)?.graph_version != plan.graph_version {
             return Err(error(
@@ -458,7 +493,15 @@ impl Store {
         }
         for id in &request.affected_tasks {
             if id != "*" {
-                super::graph::task(&plan.graph, id)?;
+                // Native supervisor scope was checked above; its exact patch may create
+                // a verification task in the same governed commit as this request.
+                let introduced = origin == "supervisor_reconciliation"
+                    && request.patch_for(request.recommended_option_id.as_deref())
+                        .is_some_and(|patch| patch.operations.iter().any(|operation|
+                            matches!(operation, Operation::AddTask { task } if task["id"].as_str() == Some(id.as_str()))));
+                if !introduced {
+                    super::graph::task(&plan.graph, id)?;
+                }
             }
         }
         let mut ids = BTreeSet::new();
@@ -602,6 +645,10 @@ impl Store {
             }
             self.preview_patch(plan, patch, &registry(&self.root)?)?;
         }
+        self.guard_supervisor_response_effects(
+            &request,
+            request.patch_for(request.recommended_option_id.as_deref()),
+        )?;
         let proposed_graph = request
             .patch_for(request.recommended_option_id.as_deref())
             .map(|patch| self.preview_patch(plan, patch, &registry(&self.root)?))
@@ -648,6 +695,7 @@ impl Store {
             && (triage.standing.is_none()
                 || selected.is_some() && selected == request.recommended_option_id);
         let resolution = automatic.then(|| Resolution {
+            response_mode: None,
             conditions: Vec::new(),
             artifacts: Vec::new(),
             answered_version: None,
@@ -819,7 +867,8 @@ impl Store {
         sql(tx.commit())?;
         Ok(decision)
     }
-    pub fn answer(
+    /// Explicit structured decision binding. User-authored free text uses answer_details.
+    pub fn answer_structured(
         &mut self,
         id: &str,
         version: u64,
@@ -833,6 +882,7 @@ impl Store {
             id,
             version,
             &AnswerInput {
+                response_mode: Some(AnswerMode::Structured),
                 conditions: Vec::new(),
                 artifacts: Vec::new(),
                 text: text.into(),
@@ -855,6 +905,10 @@ impl Store {
         let text = input.text.as_str();
         let option = input.option.clone();
         let advisory = input.advisory;
+        let custom = input.is_custom();
+        if custom && !policy.enabled {
+            return Err(error("Enable versioned decisions before sending a custom response; no policy was changed"));
+        }
         let _fence = self.mutation_lock()?;
         if actor.trim().is_empty() || text.trim().is_empty() {
             return Err(error("An attributed nonempty answer is required"));
@@ -866,6 +920,7 @@ impl Store {
         if matches!(
             pending.status.as_str(),
             "resolved"
+                | "awaiting_supervisor"
                 | "rejected"
                 | "awaiting_effects"
                 | "conditional"
@@ -884,6 +939,7 @@ impl Store {
                         && r.selected_option_id == option
                         && r.advisory == advisory
                         && r.fields == input.fields
+                        && r.response_mode == input.response_mode
                         && r.conditions == input.conditions
                         && r.artifacts == input.artifacts
                         && (if r.outcome.is_empty() {
@@ -976,6 +1032,7 @@ impl Store {
             }
         }
         if matches!(pending.request.kind.as_str(), "approval" | "authorization")
+            && !custom
             && input.outcome == AnswerOutcome::Answer
             && input
                 .fields
@@ -1004,13 +1061,6 @@ impl Store {
             return Err(error("Conditional approval requires a binding answer; apply its graph effects only after checked conditions pass"));
         }
         super::response::validate_intervention(&pending.request, input)?;
-        if input.apply_patch {
-            let plan = self.plan(&pending.plan_id)?;
-            let progress = crate::prd_queue::load(&self.root)?;
-            if crate::prd_queue::displays_plan(&self.root, &progress, &plan) {
-                return Err(error("This PRD is retained. Record the response and review graph changes separately when its registry is active."));
-            }
-        }
         let selected_patch = input
             .patch
             .as_ref()
@@ -1018,7 +1068,7 @@ impl Store {
         if input.apply_patch && selected_patch.is_none() {
             return Err(error("There is no displayed patch for this choice"));
         }
-        if input.outcome == AnswerOutcome::Answer && !advisory {
+        if input.outcome == AnswerOutcome::Answer && !advisory && !custom {
             if let Some(domain) = &pending.domain {
                 for existing in self.applicable_decisions(&self.plan(&pending.plan_id)?)? {
                     if existing.id != pending.id
@@ -1052,12 +1102,24 @@ impl Store {
                 "Patch acceptance requires a binding answer and an unambiguous graph effect",
             ));
         }
+        if !custom
+            && !advisory
+            && input.outcome == AnswerOutcome::Answer
+            && (input.apply_patch || option.as_deref() == Some("apply"))
+        {
+            self.guard_supervisor_response_effects(&pending.request, selected_patch)?;
+        }
         let proposed_graph = if input.apply_patch {
-            Some(self.preview_patch(
-                &self.plan(&pending.plan_id)?,
-                selected_patch.unwrap(),
-                &registry(&self.root)?,
-            )?)
+            let plan = self.plan(&pending.plan_id)?;
+            let progress = crate::prd_queue::load(&self.root)?;
+            let runtime = if crate::prd_queue::displays_plan(&self.root, &progress, &plan) {
+                // Retained approvals need the exact plan/source/reference runtime,
+                // never task-ID matches or execution credit from the active PRD.
+                registry_for_plan(&self.root, &plan)?
+            } else {
+                registry(&self.root)?
+            };
+            Some(self.preview_patch(&plan, selected_patch.unwrap(), &runtime)?)
         } else {
             None
         };
@@ -1102,7 +1164,9 @@ impl Store {
             ));
         }
         decision.version += 1;
-        decision.status = if input.outcome == AnswerOutcome::Investigate {
+        decision.status = if custom {
+            "awaiting_supervisor"
+        } else if input.outcome == AnswerOutcome::Investigate {
             "investigating_requested"
         } else if !input.conditions.is_empty() {
             "conditional"
@@ -1115,6 +1179,7 @@ impl Store {
         }
         .into();
         decision.resolution = Some(Resolution {
+            response_mode: input.response_mode,
             conditions: input.conditions.clone(),
             artifacts: input.artifacts.clone(),
             answered_version: Some(version),
@@ -1153,6 +1218,9 @@ impl Store {
         }
         save_plan(&tx, &plan)?;
         event(&tx, &plan.id, "decision.resolved", &decision)?;
+        if custom {
+            super::supervision::enqueue(&tx, &decision, policy, false)?;
+        }
         sql(tx.commit())?;
         drop(_fence);
         if let Err(error) = crate::prd_queue::recovery::wake_after_answer(&self.root, id) {
@@ -1354,16 +1422,7 @@ impl Store {
                     bytes
                 }
             };
-            let mut queue = crate::prd_queue::load(root)?;
-            if let Some(entry) = queue.entries.iter_mut().find(|e| e.path == plan.source) {
-                use sha2::Digest;
-                entry.fingerprint = format!("{:x}", sha2::Sha256::digest(&projected_bytes));
-                entry.task_ids = super::graph::tasks(&plan.graph)?
-                    .iter()
-                    .filter_map(|t| t["id"].as_str().map(str::to_owned))
-                    .collect();
-                crate::prd_queue::save(root, &queue)?;
-            }
+            crate::prd_queue::plan_registry::project_registry(root, &plan, &projected_bytes)?;
             plan.projected_version = plan.graph_version;
             save_plan(&tx, &plan)?;
             sql(tx.execute("UPDATE outbox SET applied=1 WHERE id=?1", [id]))?;

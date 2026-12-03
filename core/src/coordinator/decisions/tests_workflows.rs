@@ -2,7 +2,9 @@
 use super::*;
 
 fn answer_input(text: &str) -> AnswerInput {
-    serde_json::from_value(json!({"text":text})).unwrap()
+    // These workflows explicitly select structured decisions, including the
+    // native planning-only effects path; neutral messages use the supervisor.
+    serde_json::from_value(json!({"response_mode":"structured","text":text})).unwrap()
 }
 fn commit_fixture(root: &Path) {
     std::fs::write(root.join(".gitignore"), ".macc/\n").unwrap();
@@ -47,7 +49,8 @@ fn alternative_option_b_applies_its_own_patch_and_exact_negative_constraint() {
     s.verify().unwrap();
 }
 #[test]
-fn custom_answer_waits_for_effects_new_tasks_inherit_and_planning_never_completes_implementation() {
+fn explicit_replan_waits_for_effects_new_tasks_inherit_and_planning_never_completes_implementation()
+{
     let (tmp, mut s, plan, _, p) = fixture();
     commit_fixture(tmp.path());
     let d = s
@@ -249,7 +252,7 @@ fn expired_requests_and_bounded_planning_remain_scoped_prerequisites() {
     let expired = s.submit(&plan, r, "agent:A", "agent", &p).unwrap();
     assert_eq!(expired.status, "expired");
     assert!(s
-        .answer(
+        .answer_structured(
             &expired.id,
             expired.version,
             "too late",
@@ -689,7 +692,7 @@ fn signed_divergence_has_explicit_three_way_choices_and_preserves_local_authorit
         .submit(&remote_plan, q, "agent:C", "agent", &p)
         .unwrap();
     remote
-        .answer(
+        .answer_structured(
             &d.id,
             d.version,
             "Remote human guidance",
@@ -821,7 +824,7 @@ fn process_crash_replays_committed_wal_outbox_and_clear_retains_decisions_and_so
             &p,
         )
         .unwrap();
-    s.answer(
+    s.answer_structured(
         &d.id,
         d.version,
         "Conserver exactement ces données",

@@ -188,6 +188,15 @@ impl Store {
                     };
                     evidence.insert(format!("{prefix}:{id}"), value);
                 }
+                "supervisor.response" => {
+                    let id = value["id"]
+                        .as_str()
+                        .ok_or_else(|| error("Supervisor response lacks identity"))?;
+                    if value["plan_id"].as_str() != Some(plan.as_str()) {
+                        return Err(error("Supervisor response belongs to another plan"));
+                    }
+                    evidence.insert(format!("supervisor-response:{id}"), value);
+                }
                 "operation.transition" => {
                     let op: OperationExecution = serde_json::from_value(value["operation"].clone())
                         .map_err(|e| error(e.to_string()))?;
@@ -254,7 +263,7 @@ impl Store {
             last = hash;
         }
         {
-            let mut statement=sql(self.db.prepare("SELECT key,value FROM metadata WHERE key LIKE 'evidence:%' OR key LIKE 'evidence-permission:%'"))?;
+            let mut statement=sql(self.db.prepare("SELECT key,value FROM metadata WHERE key LIKE 'evidence:%' OR key LIKE 'evidence-permission:%' OR key LIKE 'supervisor-response:%'"))?;
             for row in
                 sql(statement
                     .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))))?

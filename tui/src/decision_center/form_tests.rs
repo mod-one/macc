@@ -9,6 +9,13 @@ fn focus(center: &mut Center, control: Control) {
     }
     panic!("control is not reachable with Tab");
 }
+fn suggested(center: &mut Center) {
+    center.quick_menu = true;
+    center.menu_index = 16;
+    center.key_event(KeyCode::Enter);
+    center.advanced_fields = false;
+    center.focus = 0;
+}
 fn intervention() -> Center {
     let mut c = super::tests::center("high");
     let d = c.current.as_mut().unwrap();
@@ -27,6 +34,52 @@ fn intervention() -> Center {
     c
 }
 #[test]
+fn replacing_neutral_response_is_manual_versioned_and_keeps_original_text() {
+    for status in ["awaiting_supervisor", "blocked_external"] {
+        let mut c = intervention();
+        let mut d = c.current.clone().unwrap();
+        d.version = 2;
+        d.status = status.into();
+        d.resolution = Some(serde_json::from_value(json!({"response_mode":"custom","effects":"no_graph_change","answered_version":1,"text":"Original exact instruction\nKeep checks pending","selected_option_id":null,"actor":"Human","origin":"human_local_trust","policy_digest":"p","recorded_at":"now","advisory":false})).unwrap());
+        c.snapshot.as_mut().unwrap()["decisions"] = json!([d.clone()]);
+        c.open = false;
+        c.manual = false;
+        c.tick(None, false);
+        assert!(!c.open);
+        c.show_exact(d.clone());
+        assert!(!c.controls().contains(&Control::Send));
+        focus(&mut c, Control::Replace);
+        assert!(c.key_event(KeyCode::Enter).is_none());
+        assert_eq!(
+            c.drafts.get(&Center::key(&d)).unwrap().text,
+            d.resolution.as_ref().unwrap().text
+        );
+        c.drafts.get_mut(&Center::key(&d)).unwrap().text = "Revised instruction".into();
+        c.key_event(KeyCode::Esc);
+        c.show_exact(d.clone());
+        focus(&mut c, Control::Replace);
+        c.key_event(KeyCode::Enter);
+        focus(&mut c, Control::Send);
+        let Some(Action::Answer {
+            version,
+            text,
+            response_mode,
+            apply_patch,
+            effects,
+            ..
+        }) = c.key_event(KeyCode::Enter)
+        else {
+            panic!("expected explicit versioned response")
+        };
+        assert_eq!(version, 2);
+        assert_eq!(text, "Revised instruction");
+        assert_eq!(response_mode, dm::AnswerMode::Custom);
+        assert_eq!(effects, dm::AnswerEffects::NoGraphChange);
+        assert!(!apply_patch);
+        assert_eq!(c.current.as_ref().unwrap().resolution, d.resolution);
+    }
+}
+#[test]
 fn action_result_is_a_visible_form_and_missing_schema_field_gets_focus_before_send() {
     let mut c = intervention();
     c.snapshot.as_mut().unwrap()["policy"]["human_question_min_risk"] = "never_ask".into();
@@ -34,6 +87,8 @@ fn action_result_is_a_visible_form_and_missing_schema_field_gets_focus_before_se
     external.status = "blocked_external".into();
     c.snapshot.as_mut().unwrap()["decisions"] = json!([external]);
     c.show_exact(external);
+    c.set_response_mode(dm::InterventionResponse::Completed);
+    c.focus = 0;
     let fields = c.form_fields();
     let performed = fields.iter().position(|f| f.id == "performed").unwrap();
     assert!(c.controls()[c.focus] == Control::Field(performed));
@@ -91,6 +146,9 @@ fn declining_an_intervention_never_claims_it_was_performed() {
 fn actual_app_routes_modal_keys_and_keeps_one_shared_command_footer() {
     let (_temp, mut state) = crate::workspace_tests::fixture();
     state.decision_center = intervention();
+    state
+        .decision_center
+        .set_response_mode(dm::InterventionResponse::Completed);
     for (width, height) in [(40, 12), (80, 24), (110, 36)] {
         let rendered =
             crate::workspace_tests::text(&crate::workspace_tests::render(&state, width, height));
@@ -202,6 +260,7 @@ fn task_plan_patch_is_scrollable_and_requires_a_separate_explicit_acceptance() {
     let mut c = super::tests::center("high");
     let operations=(0..30).map(|i|json!({"op":"add_task","task":{"id":format!("NEW-{i}"),"title":format!("Followup {i}")}})).collect::<Vec<_>>();
     c.current.as_mut().unwrap().request.options[0].proposed_patch=Some(serde_json::from_value(json!({"plan_id":"p","base_graph_version":1,"idempotency_key":"review","reason":"Review all effects","operations":operations})).unwrap());
+    suggested(&mut c);
     c.key_event(KeyCode::Right); // choose Keep, never an implicit acceptance
     focus(&mut c, Control::More);
     c.key_event(KeyCode::Enter);
@@ -246,6 +305,7 @@ fn task_plan_patch_is_scrollable_and_requires_a_separate_explicit_acceptance() {
 #[test]
 fn numbered_choice_goes_straight_to_send_without_an_extra_note() {
     let mut c = super::tests::center("high");
+    suggested(&mut c);
     c.key_event(KeyCode::Char('1'));
     assert!(c.controls()[c.focus] == Control::Send);
     let Some(Action::Answer { text, option, .. }) = c.key_event(KeyCode::Enter) else {
@@ -265,6 +325,7 @@ fn a_single_typed_yes_no_field_is_the_answer_not_a_second_free_text_question() {
         multiline: false,
         choices: vec!["yes".into(), "no".into()],
     }];
+    suggested(&mut c);
     c.key_event(KeyCode::Char('1'));
     assert!(c.controls()[c.focus] == Control::Send);
     let Some(Action::Answer { text, fields, .. }) = c.key_event(KeyCode::Enter) else {
@@ -326,6 +387,7 @@ fn intervention_choices_precede_evidence_and_typed_deferral_needs_no_fake_result
         {"id":"defer","label":"Keep observations unverified","intervention_response":"defer_observation"}
     ])).unwrap();
     c.snapshot.as_mut().unwrap()["decisions"] = json!([c.current.clone().unwrap()]);
+    suggested(&mut c);
     c.focus = 0;
     assert!(c.controls()[0] == Control::Option);
     c.key_event(KeyCode::Char('2'));
@@ -356,6 +418,7 @@ fn explicit_mode_does_not_silently_relabel_a_legacy_provide_choice() {
     c.current.as_mut().unwrap().request.options =
         serde_json::from_value(json!([{"id":"provide","label":"Provide isolated access"}]))
             .unwrap();
+    suggested(&mut c);
     c.focus = 0;
     c.key_event(KeyCode::Char('1'));
     assert!(c.controls()[c.focus] == Control::Mode);
@@ -474,4 +537,177 @@ fn inbox_counts_external_requests_and_manual_approvals_without_prompting() {
     state.coordinator_pending_approvals.clear();
     state.sync_approval_window();
     assert!(state.approval_window.is_none());
+}
+
+#[test]
+fn custom_intervention_starts_with_text_and_sends_without_structured_claims() {
+    let mut c = intervention();
+    assert!(c.controls()[0] == Control::Note);
+    let text = "Use the current configuration.\nDefer Windows checks and report.";
+    for ch in text.chars() {
+        c.key_event(if ch == '\n' {
+            KeyCode::Enter
+        } else {
+            KeyCode::Char(ch)
+        });
+    }
+    c.key_event(KeyCode::Tab);
+    assert!(c.controls()[c.focus] == Control::Send);
+    let Some(Action::Answer {
+        response_mode,
+        text: sent,
+        fields,
+        option,
+        apply_patch,
+        ..
+    }) = c.key_event(KeyCode::Enter)
+    else {
+        panic!("a neutral custom answer needs no fake evidence");
+    };
+    assert_eq!(response_mode, dm::AnswerMode::Custom);
+    assert_eq!(sent, text);
+    assert!(fields.is_empty());
+    assert!(option.is_none());
+    assert!(!apply_patch);
+}
+
+#[test]
+fn defer_shortcut_preserves_text_and_attachments_and_requires_send() {
+    let mut c = intervention();
+    c.drafts.entry("q@1".into()).or_default().text = "My exact instruction".into();
+    c.drafts
+        .get_mut("q@1")
+        .unwrap()
+        .artifacts
+        .push(dm::ArtifactRef {
+            id: "proof".into(),
+            digest: "digest".into(),
+        });
+    c.quick_menu = true;
+    c.menu_index = 15;
+    assert!(c.key_event(KeyCode::Enter).is_none());
+    assert!(c.controls()[c.focus] == Control::Note);
+    assert_eq!(c.drafts["q@1"].text, "My exact instruction");
+    assert_eq!(c.drafts["q@1"].effects, dm::AnswerEffects::Replan);
+    assert_eq!(c.drafts["q@1"].answer_mode(), dm::AnswerMode::Custom);
+    assert_eq!(c.drafts["q@1"].artifacts[0].id, "proof");
+    assert!(c.message.contains("not passed checks"));
+    c.drafts.get_mut("q@1").unwrap().text.clear();
+    c.defer_verification();
+    assert!(c.drafts["q@1"]
+        .text
+        .contains("Do not mark deferred checks as passed"));
+}
+
+#[test]
+fn custom_form_has_no_classification_steps_and_keeps_draft_on_escape() {
+    let mut c = intervention();
+    c.key_event(KeyCode::Char('é'));
+    for (width, height) in [(40, 12), (80, 24), (110, 36)] {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| c.draw(frame)).unwrap();
+        let text = crate::workspace_tests::text(terminal.backend().buffer());
+        assert!(!text.contains("Step 1/"));
+        assert!(!text.contains("Action completed"));
+        assert!(text.contains("Send"), "{width}x{height}: {text}");
+    }
+    c.key_event(KeyCode::Esc);
+    assert_eq!(c.drafts["q@1"].text, "é");
+}
+
+#[test]
+fn supervisor_progress_matches_the_answer_not_later_graph_version() {
+    let mut c = intervention();
+    let d = c.current.as_mut().unwrap();
+    d.version = 4;
+    d.resolution = Some(serde_json::from_value(json!({"text":"Use current config","actor":"Human","origin":"operator","policy_digest":"p","recorded_at":"now","selected_option_id":null,"answered_version":2})).unwrap());
+    c.snapshot.as_mut().unwrap()["supervisor_responses"] = json!([
+        {"id":"old","decision_id":"q","answer_version":1,"status":"applied","interpretation":"Obsolete interpretation"},
+        {"id":"new","decision_id":"q","answer_version":3,"status":"awaiting_approval","recorded_at":"recorded time","delivered_at":"delivered time","acknowledged_at":"ack time","applied_at":null,"proposal_decision_id":"proposal-2"}
+    ]);
+    let text = c.delivery_overview();
+    assert!(text.contains("Recipient: supervisor | awaiting_approval"));
+    assert!(text.contains("Delivered: delivered time"));
+    assert!(text.contains("ACK: ack time"));
+    assert!(text.contains("Effects applied: pending"));
+    assert!(text.contains("proposal-2"));
+    assert!(!text.contains("Obsolete interpretation"));
+    assert!(text.contains("Recipient: worker"));
+    let original = serde_json::to_value(&c.current).unwrap();
+    let record = &mut c.snapshot.as_mut().unwrap()["supervisor_responses"][1];
+    record["original"] = original;
+    record["answer_version"] = json!(6);
+    c.current.as_mut().unwrap().version = 7;
+    assert!(c.delivery_overview().contains("ACK: ack time"));
+    c.current
+        .as_mut()
+        .unwrap()
+        .resolution
+        .as_mut()
+        .unwrap()
+        .text = "Replacement".into();
+    assert!(!c.delivery_overview().contains("ACK: ack time"));
+}
+
+#[test]
+fn explicit_structured_deferral_without_options_still_has_send() {
+    let mut c = intervention();
+    c.quick_menu = true;
+    c.menu_index = 14;
+    c.key_event(KeyCode::Enter);
+    assert!(c.controls()[c.focus] == Control::Send);
+    let Some(Action::Answer {
+        response_mode,
+        fields,
+        ..
+    }) = c.key_event(KeyCode::Enter)
+    else {
+        panic!("a structured deferral must remain sendable");
+    };
+    assert_eq!(response_mode, dm::AnswerMode::Structured);
+    assert_eq!(fields[dm::RESPONSE_MODE], "defer_observation");
+    assert!(!fields.contains_key("performed"));
+}
+
+#[test]
+fn enter_on_custom_suggestion_never_opens_the_response_type_wizard() {
+    let mut c = intervention();
+    c.current.as_mut().unwrap().request.options = serde_json::from_value(json!([
+        {"id":"ready","label":"Worker ready","intervention_response":"completed"}
+    ]))
+    .unwrap();
+    c.quick_menu = true;
+    c.menu_index = 16;
+    c.key_event(KeyCode::Enter);
+    assert!(c.controls()[c.focus] == Control::Option);
+    c.key_event(KeyCode::Enter);
+    assert!(c.controls()[c.focus] == Control::Note);
+    assert!(!c.controls().contains(&Control::Mode));
+    assert!(!c
+        .controls()
+        .iter()
+        .any(|control| matches!(control, Control::Field(_))));
+    assert!(c.is_custom());
+}
+#[test]
+fn secure_instruction_draft_is_restored_without_sending_or_replacing_local_edits() {
+    let mut c = super::tests::center("high");
+    let exact = "  Use the current configuration.\nKeep verification pending.  ";
+    let mut snapshot = c.snapshot.clone().unwrap();
+    snapshot["policy"]["trust_mode"] = serde_json::json!("secure_approval");
+    snapshot["decisions"][0]["request"]["response_draft"] = serde_json::json!(exact);
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(Ok(snapshot.clone())).unwrap();
+    c.rx = Some(rx);
+    c.tick(None, false);
+    assert_eq!(c.drafts["q@1"].text, exact);
+    assert_eq!(c.drafts["q@1"].response_mode, Some(dm::AnswerMode::Custom));
+    assert!(c.current.as_ref().unwrap().resolution.is_none());
+    c.drafts.get_mut("q@1").unwrap().text = "Operator edits".into();
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(Ok(snapshot)).unwrap();
+    c.rx = Some(rx);
+    c.tick(None, false);
+    assert_eq!(c.drafts["q@1"].text, "Operator edits");
 }

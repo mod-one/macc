@@ -85,7 +85,7 @@ jq -nc --arg sid "$2" '{type:"result",session_id:$sid,result:"MACC_TASK_RESULT: 
         let d = store
             .submit(&plan, request, "operator", "human", &policy)
             .unwrap();
-        store.answer(&d.id,d.version,"Preserve the existing public contract. This exact wording must reach the provider.",None,"operator",false,&policy).unwrap();
+        store.answer_structured(&d.id,d.version,"Preserve the existing public contract. This exact wording must reach the provider.",None,"operator",false,&policy).unwrap();
         let plan = store.plan(&plan.id).unwrap();
         Some(
             store
@@ -353,8 +353,10 @@ fn real_performer_can_request_user_hardware_intervention_without_losing_work() {
     assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), "initial");
     let p = dm::policy(temp.path()).unwrap();
     let answer = dm::AnswerInput {
+        response_mode: Some(dm::AnswerMode::Structured),
         text: "Actual hardware observation".into(),
         fields: std::collections::BTreeMap::from([
+            (dm::RESPONSE_MODE.into(), "completed".into()),
             ("performed".into(), "yes".into()),
             ("result".into(), "Device USB-42 ready".into()),
         ]),

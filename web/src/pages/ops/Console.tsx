@@ -23,6 +23,7 @@ import type {
 import { StatusBadge, type StatusTone } from '../../components/StatusBadge';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { ToolCooldownPanel } from '../../components/ToolCooldownPanel';
+import { TaskInstructionAction } from '../../components/TaskInstructionAction';
 import { TakeoverNotificationToast } from '../../components/TakeoverNotificationToast';
 import { useIsOwner } from '../../stores/ownershipStore';
 import {
@@ -346,7 +347,7 @@ const TaskRow: React.FC<{ task: ApiRegistryTask; isFeatured?: boolean }> = ({ ta
   return (
     <button
       type="button"
-      onClick={() => navigate(`/ops/registry/tasks/${encodeURIComponent(task.id)}`)}
+      onClick={() => navigate('/ops/registry', { state: { selectedTaskId: task.id } })}
       className="task-row"
       style={{
         display: 'grid',
@@ -750,7 +751,7 @@ const Console: React.FC = () => {
           {status.failure_report.task_id && (
             <button
               type="button"
-              onClick={() => navigate(`/ops/registry/tasks/${status.failure_report!.task_id}`)}
+              onClick={() => navigate('/ops/registry', { state: { selectedTaskId: status.failure_report!.task_id } })}
               style={{ marginLeft: 8, fontSize: '11px', color: 'var(--accent)', background: 'none', border: 'none', cursor: 'pointer', textDecoration: 'underline' }}
             >
               View task
@@ -790,7 +791,7 @@ const Console: React.FC = () => {
           {status.last_run_summary.task_id && (
             <button
               type="button"
-              onClick={() => navigate(`/ops/registry/tasks/${status.last_run_summary!.task_id}`)}
+              onClick={() => navigate('/ops/registry', { state: { selectedTaskId: status.last_run_summary!.task_id } })}
               style={{ marginTop: 4, padding: 0, fontSize: '11px', color: 'var(--accent)', background: 'none', border: 'none', cursor: 'pointer', textDecoration: 'underline' }}
             >
               Open {status.last_run_summary.task_id}{status.last_run_summary.error_code ? ` (${status.last_run_summary.error_code})` : ''}
@@ -910,7 +911,10 @@ const Console: React.FC = () => {
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
                 {sortedTasks.map((t) => (
-                  <TaskRow key={t.id} task={t} isFeatured={t.state === 'in_progress'} />
+                  <div key={t.id}>
+                    <TaskRow task={t} isFeatured={t.state === 'in_progress'} />
+                    {t.state === 'blocked' && <div className="px-3 pb-3"><TaskInstructionAction task={t} /></div>}
+                  </div>
                 ))}
                 {tasks.length > 30 && taskFilter === 'all' && (
                   <button

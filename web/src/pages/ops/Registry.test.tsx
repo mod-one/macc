@@ -1,10 +1,12 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import Registry from './Registry';
 
 const getRegistryTasksMock = vi.fn();
 const getConfigMock = vi.fn();
+vi.mock('../../stores/ownershipStore', () => ({ useIsOwner: () => true }));
+vi.mock('../../api/decisions', () => ({ mutateDecisions: vi.fn() }));
 
 vi.mock('../../api/client', () => ({
   getRegistryTasks: (...args: unknown[]) => getRegistryTasksMock(...args),
@@ -18,6 +20,19 @@ describe('Registry page', () => {
   beforeEach(() => {
     getRegistryTasksMock.mockReset();
     getConfigMock.mockReset();
+  });
+
+  it('offers neutral instructions from the blocked task inspector', async () => {
+    getRegistryTasksMock.mockResolvedValue([{
+      id: 'BLOCKED', state: 'blocked', title: 'Implement feasible work',
+      lastError: 'Environment unavailable', resultExplanation: null, events: [],
+    }]);
+    getConfigMock.mockResolvedValue({ enabledTools: [] });
+    render(<MemoryRouter initialEntries={[{ pathname: '/ops/registry', state: { selectedTaskId: 'BLOCKED' } }]}><Registry /></MemoryRouter>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Request a change' }));
+    expect(await screen.findByLabelText('Instruction to supervisor')).toHaveValue('');
+    expect(screen.getByText('Attach evidence or observation (optional)')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Send instruction' })).toBeDisabled();
   });
 
   it('opens the selected task from navigation state', async () => {

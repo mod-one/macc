@@ -7,7 +7,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Continuity {
     pub(super) parked: BTreeMap<usize, TaskRegistry>,
     pub(super) delivered: BTreeSet<usize>,
@@ -16,6 +16,9 @@ pub struct Continuity {
 }
 
 impl Continuity {
+    pub(super) fn is_switching(&self) -> bool {
+        self.switching
+    }
     pub(super) fn is_empty(&self) -> bool {
         self.floor.is_none()
             && self.parked.is_empty()
@@ -35,12 +38,22 @@ fn plan_matches(root: &Path, plan: &decisions::Plan, entry: &Entry) -> bool {
 }
 
 pub(super) fn unavailable(decision: &decisions::Decision) -> bool {
-    decision.status == "rejected"
-        && decision.request.kind == "intervention"
-        && decision
-            .resolution
-            .as_ref()
-            .is_some_and(|r| r.outcome == "reject" && r.origin.starts_with("human_"))
+    let supervisor_owned = decision.status == "awaiting_supervisor"
+        || decision.status == "awaiting_effects"
+            && decision.resolution.as_ref().is_some_and(|resolution| {
+                resolution
+                    .response_mode
+                    .is_none_or(|mode| mode == decisions::AnswerMode::Custom)
+                    && !resolution.advisory
+                    && matches!(resolution.outcome.as_str(), "" | "answer")
+            });
+    supervisor_owned
+        || decision.status == "rejected"
+            && decision.request.kind == "intervention"
+            && decision
+                .resolution
+                .as_ref()
+                .is_some_and(|r| r.outcome == "reject" && r.origin.starts_with("human_"))
 }
 
 fn ids(
@@ -105,6 +118,11 @@ fn ids(
                 let plan = store.plan(&decision.plan_id)?;
                 if unavailable(&decision)
                     && decision.request.task_id == task.id
+                    && saved
+                        .extra
+                        .get("decision_plan_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|id| id == plan.id)
                     && plan_matches(root, &plan, entry)
                 {
                     waiting.insert(task.id.clone());
@@ -263,7 +281,7 @@ pub(super) fn switch(
     progress.continuity.parked.insert(target, restored);
     progress.next = target;
     progress.continuity.switching = true;
-    save(&paths.root, progress)?;
+    super::progress_store::save_refreshed(&paths.root, progress)?;
     finish_switch(paths, config, progress)
 }
 
@@ -368,7 +386,14 @@ pub(super) fn decision_ready(
                 let d = store.decision(id)?;
                 let plan = store.plan(&d.plan_id)?;
                 if plan.reference_branch == reference
+                    && plan.projected_version == plan.graph_version
                     && plan_matches(root, &plan, &progress.entries[i])
+                    && registry
+                        .extra
+                        .get("decision_plan_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|id| id == plan.id)
+                    && !unavailable(&d)
                     && matches!(
                         d.status.as_str(),
                         "resolved" | "superseded" | "awaiting_effects" | "investigating_requested"

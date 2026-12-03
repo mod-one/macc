@@ -6,6 +6,7 @@ pub const RESPONSE_MODE: &str = "intervention_response";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InterventionResponse {
+    Custom,
     Completed,
     ConfirmFact,
     DeferObservation,
@@ -14,6 +15,7 @@ pub enum InterventionResponse {
 impl InterventionResponse {
     pub fn value(self) -> &'static str {
         match self {
+            Self::Custom => "custom",
             Self::Completed => "completed",
             Self::ConfirmFact => "confirm_fact",
             Self::DeferObservation => "defer_observation",
@@ -22,6 +24,7 @@ impl InterventionResponse {
     }
     pub fn label(self) -> &'static str {
         match self {
+            Self::Custom => "Free response - supervisor reconciliation",
             Self::Completed => "Action completed — report the result",
             Self::ConfirmFact => "Confirm a fact (operator statement)",
             Self::DeferObservation => "Explicitly defer the observation; keep it unverified",
@@ -53,9 +56,22 @@ pub fn intervention_response(
     }
     Ok(declared
         .or(explicit)
-        .unwrap_or(InterventionResponse::Completed))
+        .unwrap_or(InterventionResponse::Custom))
 }
 pub fn validate_intervention(request: &Request, input: &AnswerInput) -> crate::Result<()> {
+    if input.is_custom() {
+        if input.option.is_some()
+            || input.apply_patch
+            || !input.conditions.is_empty()
+            || input
+                .fields
+                .iter()
+                .any(|(k, v)| k != RESPONSE_MODE || v != "custom")
+        {
+            return Err(error("A custom response is a message, not a performed action, selected option or approval; use structured mode for an explicit result"));
+        }
+        return Ok(());
+    }
     if request.kind != "intervention" {
         if input.fields.contains_key(RESPONSE_MODE) {
             return Err(error(
@@ -74,6 +90,11 @@ pub fn validate_intervention(request: &Request, input: &AnswerInput) -> crate::R
         ));
     }
     match mode {
+        InterventionResponse::Custom => {
+            return Err(error(
+                "Choose an explicit intervention response type for a structured response",
+            ))
+        }
         InterventionResponse::Completed => {
             if input.fields.get("performed").map(String::as_str) != Some("yes")
                 || input
@@ -108,6 +129,9 @@ pub fn field_required(
     input: &AnswerInput,
     field: &ResponseField,
 ) -> crate::Result<bool> {
+    if input.is_custom() {
+        return Ok(false);
+    }
     if !field.required || input.outcome != AnswerOutcome::Answer {
         return Ok(false);
     }

@@ -204,6 +204,50 @@ inspect the task before retrying, as an accepted repair may still complete. Asyn
 or `spawn_blocking` for the synchronous service API so the listener and owner loop
 remain schedulable. No provider or model is involved in an unblock request.
 
+### Instructions are not evidence of resolution
+
+Use `macc coordinator unblock-task --task <id> --instruction "Use the current configuration; defer the unavailable checks and report what remains"`
+when the task needs a change of plan rather than an assertion that its blocker is
+fixed. Optional `--evidence <observation>` attaches the exact observation separately.
+The instruction creates a versioned decision awaiting the supervisor; the command
+reports **recorded**, not **unblocked**, and does not clear errors or reset the task.
+Decision management must be explicitly enabled. A stopped supervisor is not started
+automatically. Inspect the returned decision with `macc decisions show <id>`.
+
+In **TUI Coordinator Live**, select a blocked task and press `e` (**Request a task
+change**). Type the instruction directly; the separate evidence/observation field
+is optional. `Ctrl+S` sends it, `Tab` moves between fields/buttons, and `Esc` keeps
+the draft in this client session. Blocked tasks remain selectable even when they
+have no typed resume check. A plan change while composing rejects the submission
+rather than attaching the message to a different contract.
+
+In the **Web Console** or **Registry task detail**, use **Request a change**. The
+same neutral instruction and optional observation are submitted through the native
+decision API. Both interfaces show the decision/version receipt and its waiting
+status, preserve the draft on errors, and direct the operator to **Inbox** to track
+delivery, acknowledgement, and authorized effects. Neither action runs a verifier,
+starts the supervisor, nor requeues the blocked task.
+
+These instruction entry points target the **active PRD only**. The native helper
+does not yet accept a retained-plan selector. TUI/API reject a task ID found in
+another registered plan instead of silently choosing its active-plan homonym.
+Use the retained task's plan-scoped decision in Inbox; this form does not switch
+the active registry or restore retained work.
+
+The evidence-only path above remains available. Its durable `unblock_control`
+receipt now retains the exact evidence text, application time and operator identity
+in addition to the request ID/hash. Evidence is not a declaration of verification
+success or permission to waive acceptance criteria.
+
+For decision replies, `macc decisions answer <id> --version <n> --text "<exact message>"`
+uses neutral `custom` mode. Selecting `--option`, `--fields-file` or `--response-type`
+explicitly uses `structured` mode; `--response-mode custom|structured` overrides that
+selection, with contradictory inputs rejected by core. No `performed=yes` is inferred.
+The decisions HTTP API accepts `response_mode` on `action: answer` (omitted means
+custom) and `action: unblock_instruction` with `task_id`, `instruction` and optional
+`evidence`. Both clients distinguish recording from transmission, acknowledgement
+and application of effects; a recorded response is not a passed check.
+
 Checkpoint migration is automatic only between existing `worker-<digits>` or
 `slot-<digits>` worktrees immediately under the project's `.macc/worktree/` pool.
 Both must belong to the same repository and contain the same task in their scoped

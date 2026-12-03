@@ -21,6 +21,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--browser',default=os.environ.get('MACC_CHROMIUM_BIN'))
     parser.add_argument('--browser-arg',action='append',default=[])
+    scenarios=['layout','custom','intervention','simple-choice','simple-boolean','proposal-config','proposal-combined','proposal-context']
+    parser.add_argument('--scenario',action='append',choices=scenarios)
     parser.add_argument('--report',type=Path,required=True)
     args=parser.parse_args()
     browser=args.browser or next((shutil.which(v) for v in ['chromium','chromium-browser','google-chrome'] if shutil.which(v)),None)
@@ -40,12 +42,15 @@ def main():
                         with urllib.request.urlopen(url,timeout=.2):break
                     except OSError:time.sleep(.05)
                 else:raise RuntimeError('Local fixture server did not start')
-                for width,height in [(320,640),(768,1024),(1440,900)]:
-                    result=subprocess.run([browser,'--headless=new','--disable-gpu','--disable-dev-shm-usage',f'--window-size={width},{height}','--virtual-time-budget=10000',f'--user-data-dir={directory}/profile-{width}',*args.browser_arg,'--dump-dom',url],capture_output=True,text=True,timeout=45)
-                    match=re.search(r'<pre id="qualification-result">(.*?)</pre>',result.stdout,re.S)
-                    check=json.loads(html.unescape(match.group(1))) if match else {'status':'failed','error':'No browser result'}
-                    report['checks'].append(check)
-                    if result.returncode or check.get('status')!='passed':raise RuntimeError(f'Viewport {width}x{height}: {check}')
+                for scenario in args.scenario or scenarios:
+                    for width,height in [(320,640),(768,1024),(1440,900)]:
+                        result=subprocess.run([browser,'--headless=new','--disable-gpu','--disable-dev-shm-usage',f'--window-size={width},{height}','--virtual-time-budget=10000',f'--user-data-dir={directory}/profile-{scenario}-{width}',*args.browser_arg,'--dump-dom',f'{url}?scenario={scenario}'],capture_output=True,text=True,timeout=45)
+                        # The modal adds aria-hidden attributes to its siblings.
+                        match=re.search(r'<pre\b[^>]*\bid="qualification-result"[^>]*>(.*?)</pre>',result.stdout,re.S)
+                        check=json.loads(html.unescape(match.group(1))) if match else {'status':'failed','error':'No browser result','stderr':result.stderr[-2000:]}
+                        check['scenario']=scenario
+                        report['checks'].append(check)
+                        if result.returncode or check.get('status')!='passed':raise RuntimeError(f'{scenario} viewport {width}x{height}: {check}')
                 report['status']='passed'
             except Exception as error:report['error']=str(error)
             finally:

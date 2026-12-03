@@ -1,4 +1,6 @@
 //! Public-client regression of the workflow observed in familytree_test_ai.
+#[path = "../src/test_support/skills.rs"]
+mod skills;
 use serde_json::{json, Value};
 use std::{
     io::Write,
@@ -375,6 +377,7 @@ fn terminal_with_answer(root: &Path, args: &[&str], answer: &str) -> (bool, Stri
 #[test]
 fn interactive_apply_reports_the_lock_without_prompting_for_a_previous_benchmark() {
     let project = fixture();
+    skills::local_mandatory_skill_fixtures(project.path());
     let state = project.path().join(".macc/state");
     let previous = json!({"run_id":"previous","revision":"previous","status":"waiting_for_input",
         "completed":[],"error":null,"question":{"kind":"semantic_suite","message":"Previous benchmark question","data":{}}}).to_string();

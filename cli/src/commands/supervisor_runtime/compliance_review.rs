@@ -164,8 +164,10 @@ mod tests {
                 &external.id,
                 external.version,
                 &decisions::AnswerInput {
+                    response_mode: Some(decisions::AnswerMode::Structured),
                     text: "Device connected".into(),
                     fields: std::collections::BTreeMap::from([
+                        (decisions::RESPONSE_MODE.into(), "completed".into()),
                         ("performed".into(), "yes".into()),
                         ("result".into(), "The test device is visible".into()),
                     ]),

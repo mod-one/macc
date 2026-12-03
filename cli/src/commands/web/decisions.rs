@@ -3,6 +3,9 @@ use axum::{extract::State, http::HeaderMap, Json};
 use macc_core::coordinator::decisions as dm;
 use serde::Deserialize;
 use serde_json::{json, Value};
+#[cfg(test)]
+#[path = "decision_response_tests.rs"]
+mod response_tests;
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -28,6 +31,8 @@ pub(super) enum Mutation {
         text: String,
         option: Option<String>,
         #[serde(default)]
+        response_mode: Option<dm::AnswerMode>,
+        #[serde(default)]
         advisory: bool,
         #[serde(default)]
         apply_patch: bool,
@@ -47,6 +52,13 @@ pub(super) enum Mutation {
         attestation: Option<dm::Attestation>,
         #[serde(default)]
         challenge: bool,
+    },
+    /// Record a change request without claiming that the blocker is resolved.
+    UnblockInstruction {
+        task_id: String,
+        instruction: String,
+        #[serde(default)]
+        evidence: String,
     },
     Feedback {
         text: String,
@@ -131,6 +143,29 @@ pub(super) async fn mutate(
             return Err(ApiError::validation(
                 "Configure a local operator identity before recording decisions",
             ));
+        }
+        if let Mutation::UnblockInstruction {
+            task_id,
+            instruction,
+            evidence,
+        } = action
+        {
+            // This helper has no retained-plan selector. Reject ambiguous IDs
+            // rather than interpreting a retained task as the active task.
+            let (store, plan) = dm::read_active_plan(root)?;
+            if store.plans()?.iter().any(|other| {
+                other.id != plan.id
+                    && other.graph["tasks"].as_array().is_some_and(|tasks| {
+                        tasks.iter().any(|task| task["id"].as_str() == Some(task_id.as_str()))
+                    })
+            }) {
+                return Err(ApiError::validation(
+                    "This task ID also exists in another PRD. Unblock instructions currently support only unambiguous active-plan tasks; a retained-plan selector is not available. Open the plan-scoped decision in Inbox instead. No instruction was recorded or task unblocked.",
+                ));
+            }
+            return dm::submit_unblock_instruction(root, &task_id, &instruction, &evidence)
+                .map(|decision| Json(crate::commands::decisions::answer_result(&decision)))
+                .map_err(ApiError::from);
         }
         if let Mutation::Configure {
             policy,
@@ -218,6 +253,7 @@ pub(super) async fn mutate(
                 version,
                 text,
                 option,
+                response_mode,
                 advisory,
                 apply_patch,
                 fields,
@@ -230,6 +266,7 @@ pub(super) async fn mutate(
                 challenge,
             } => {
                 let input = dm::AnswerInput {
+                    response_mode: Some(response_mode.unwrap_or(dm::AnswerMode::Custom)),
                     conditions,
                     artifacts,
                     effects,
@@ -245,7 +282,9 @@ pub(super) async fn mutate(
                 if challenge {
                     dm::answer_challenge(&store.decision(&id)?, &input, &p)
                 } else {
-                    json!(store.answer_details(&id, version, &input, &actor, &p)?)
+                    crate::commands::decisions::answer_result(
+                        &store.answer_details(&id, version, &input, &actor, &p)?,
+                    )
                 }
             }
             Mutation::Feedback {
@@ -318,7 +357,7 @@ pub(super) async fn mutate(
                 dm::recover(root)?;
                 json!({"recovered":true})
             }
-            Mutation::Configure { .. } => unreachable!(),
+            Mutation::Configure { .. } | Mutation::UnblockInstruction { .. } => unreachable!(),
         };
         Ok(Json(value))
     })

@@ -17,6 +17,8 @@ pub(crate) fn execute(s: &mut AppState, action: Action) {
             }
         }
         Search => s.begin_search(),
+        RequestTaskChange => s.open_task_instruction(),
+        SubmitTaskInstruction => s.submit_task_instruction(),
         Widget(key) => crate::widget_input(s, key),
         Run | Resume | Sync | Reconcile | StopRun | Recover => {
             let effect = |s: &mut AppState| match action {

@@ -1,8 +1,10 @@
 mod file_review;
+mod response_interface;
 use super::AppContext;
 use clap::Subcommand;
 pub(crate) use file_review::confirm_sync_edits;
 use macc_core::{coordinator::decisions as dm, Result};
+pub(crate) use response_interface::{answer_result, response_mode};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -59,6 +61,9 @@ pub enum Action {
         apply_patch: bool,
         #[arg(long)]
         fields_file: Option<PathBuf>,
+        /// Text alone is custom; explicit options or fields use structured mode.
+        #[arg(long, value_parser = ["custom", "structured"])]
+        response_mode: Option<String>,
         /// Explicit intervention semantics; deferral never proves compliance.
         #[arg(long, value_parser=["completed","confirm_fact","defer_observation","unable"])]
         response_type: Option<String>,
@@ -996,6 +1001,7 @@ fn execute(root: &Path, action: &Action) -> Result<Value> {
             advisory,
             apply_patch,
             fields_file,
+            response_mode: requested_mode,
             response_type,
             conditions_file,
             artifacts_file,
@@ -1049,6 +1055,10 @@ fn execute(root: &Path, action: &Action) -> Result<Value> {
                 text.clone()
             };
             let input = dm::AnswerInput {
+                response_mode: Some(response_mode(
+                    requested_mode.as_deref(),
+                    option.is_some() || fields_file.is_some() || response_type.is_some(),
+                )?),
                 conditions: conditions_file
                     .as_ref()
                     .map(|f| read(f, p.max_request_bytes))
@@ -1072,8 +1082,8 @@ fn execute(root: &Path, action: &Action) -> Result<Value> {
             if *challenge {
                 return Ok(dm::answer_challenge(&store.decision(id)?, &input, &p));
             }
-            return Ok(json!(
-                store.answer_details(id, *version, &input, &actor, &p)?
+            return Ok(answer_result(
+                &store.answer_details(id, *version, &input, &actor, &p)?,
             ));
         }
         Action::Investigate {

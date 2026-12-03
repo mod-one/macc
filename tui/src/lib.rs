@@ -1,6 +1,9 @@
 use anyhow::Result;
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
+        KeyModifiers,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -56,6 +59,7 @@ pub mod sessions;
 mod sessions_tests;
 pub mod state;
 mod supervisor;
+mod task_instruction;
 mod tool_cooldowns;
 pub mod ui;
 #[cfg(test)]
@@ -111,7 +115,11 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen,);
+        let _ = execute!(
+            self.terminal.backend_mut(),
+            DisableBracketedPaste,
+            LeaveAlternateScreen,
+        );
         let _ = self.terminal.show_cursor();
     }
 }
@@ -160,6 +168,7 @@ pub fn run_tui_with_launch(mode: LaunchMode) -> Result<()> {
 
 fn run_app<B: Backend>(terminal: &mut Terminal<B>, state: &mut AppState) -> io::Result<()> {
     let mut catalog_tick = std::time::Instant::now() - Duration::from_secs(2);
+    let mut instruction_paste = false;
     loop {
         if state.current_screen() == Screen::Skills
             && catalog_tick.elapsed() >= Duration::from_secs(2)
@@ -171,10 +180,24 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, state: &mut AppState) -> io::
             catalog_tick = std::time::Instant::now();
         }
         state.tick();
+        if instruction_paste != state.task_instruction.open {
+            instruction_paste = state.task_instruction.open;
+            if instruction_paste {
+                execute!(io::stdout(), EnableBracketedPaste)?;
+            } else {
+                execute!(io::stdout(), DisableBracketedPaste)?;
+            }
+        }
         terminal.draw(|f| ui(f, state, true))?;
 
         if event::poll(Duration::from_millis(150))? {
-            if let Event::Key(key) = event::read()? {
+            let event = event::read()?;
+            if let Event::Paste(text) = &event {
+                if focus::Layer::current(state) == focus::Layer::TaskInstruction {
+                    state.task_instruction.paste(text);
+                }
+            }
+            if let Event::Key(key) = event {
                 if key.kind == KeyEventKind::Press {
                     if key
                         .modifiers
@@ -736,6 +759,7 @@ fn draw_overlays(f: &mut Frame, state: &AppState) {
         window.draw(f);
     }
     state.decision_center.draw(f);
+    state.task_instruction.draw(f);
     state.draw_apply_confirmation(f);
     state.draw_launch_dialog(f);
     if let Some(review) = &state.checkpoint_review {

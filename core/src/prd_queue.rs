@@ -7,6 +7,9 @@ pub(crate) use continuity::{displays_plan, retained_tasks, sync_dependencies};
 mod identity;
 mod logging;
 mod manual_delivery;
+pub mod plan_registry;
+mod progress_store;
+pub use plan_registry::registry_for_plan;
 pub mod readiness;
 pub mod recovery;
 mod resume_checkpoint;
@@ -304,7 +307,7 @@ fn validate_inspected(inspected: &[(Entry, Vec<Vec<String>>)]) -> Result<()> {
     Ok(())
 }
 
-#[derive(Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Progress {
     pub entries: Vec<Entry>,
     pub next: usize,
@@ -491,9 +494,7 @@ pub fn load(root: &Path) -> Result<Progress> {
 }
 
 pub fn save(root: &Path, progress: &Progress) -> Result<()> {
-    let path = state_path(root);
-    let bytes = serde_json::to_vec_pretty(progress).map_err(|e| invalid(e.to_string()))?;
-    crate::atomic_write(&crate::ProjectPaths::from_root(root), &path, &bytes)
+    progress_store::save_refreshed(root, &mut progress.clone())
 }
 
 fn incomplete_tasks(
@@ -616,9 +617,17 @@ async fn run_queue(
         crate::coordinator_storage::CoordinatorStoragePaths::from_project_paths(&paths),
     );
     continuity::finish_switch(&paths, config, &mut progress)?;
+    // A new queue is only prepared in memory by transition reconciliation.
+    // Publish it before refreshing concurrent supervised revisions below.
+    progress_store::save_refreshed(root, &mut progress)?;
     let mut handled_answers = std::collections::BTreeSet::new();
     while progress.next < progress.entries.len() {
-        let entry = progress.entries[progress.next].clone();
+        // A supervisor may publish a reviewed contract while this owner runs
+        // another PRD. Do not retain an older queue fingerprint across cycles.
+        progress = load(root)?;
+        let Some(entry) = progress.entries.get(progress.next).cloned() else {
+            break;
+        };
         if inspect(&root.join(&entry.path))?.0.fingerprint != entry.fingerprint {
             let reason = format!("PRD changed during execution: {}", entry.path);
             progress.status = "blocked".into();

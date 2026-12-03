@@ -2,8 +2,11 @@
 use super::{interaction::Control, *};
 impl Center {
     pub(super) fn response_mode(&self) -> dm::InterventionResponse {
+        if self.is_custom() {
+            return dm::InterventionResponse::Custom;
+        }
         let Some(d) = self.current.as_ref() else {
-            return dm::InterventionResponse::Completed;
+            return dm::InterventionResponse::Custom;
         };
         let draft = self.drafts.get(&Self::key(d)).cloned().unwrap_or_default();
         dm::intervention_response(
@@ -15,7 +18,7 @@ impl Center {
                 .map(|o| o.id.as_str()),
             &draft.fields,
         )
-        .unwrap_or(dm::InterventionResponse::Completed)
+        .unwrap_or(dm::InterventionResponse::Custom)
     }
     pub(super) fn completed_intervention(&self) -> bool {
         self.current
@@ -26,6 +29,11 @@ impl Center {
     pub(super) fn set_response_mode(&mut self, mode: dm::InterventionResponse) {
         if let Some(d) = &self.current {
             let draft = self.drafts.entry(Self::key(d)).or_default();
+            if mode == dm::InterventionResponse::Custom {
+                draft.make_custom();
+                return;
+            }
+            draft.response_mode = Some(dm::AnswerMode::Structured);
             // This is an explicit operator response, never a guess from an option label.
             draft
                 .fields
@@ -61,6 +69,9 @@ impl Center {
         if field.id == "__attestation" {
             return true;
         }
+        if self.is_custom() {
+            return false;
+        }
         let Some(d) = self.current.as_ref() else {
             return field.required;
         };
@@ -73,6 +84,9 @@ impl Center {
                         && matches!(field.id.as_str(), "performed" | "result")))
     }
     pub(super) fn field_visible(&self, field: &dm::ResponseField) -> bool {
+        if self.is_custom() {
+            return field.id == "__attestation";
+        }
         if self
             .current
             .as_ref()
@@ -118,6 +132,13 @@ impl Center {
         };
         let draft = self.drafts.get(&Self::key(d)).cloned().unwrap_or_default();
         let mut lines = vec![];
+        if self.is_custom() {
+            lines.push("Custom response: exact text for the supervisor; no action, approval or successful check is implied.".into());
+            if !draft.artifacts.is_empty() {
+                lines.push(format!("Evidence attached: {}", draft.artifacts.len()));
+            }
+            return format!("\n{}\n", lines.join("\n"));
+        }
         if let Some(o) = draft
             .option
             .checked_sub(1)
@@ -155,6 +176,8 @@ impl Center {
             return String::new();
         };
         let mut lines = vec!["Response recorded (operator statement).".to_string()];
+        lines.extend(self.supervisor_delivery(d));
+        lines.push("Recipient: worker (independent verification remains separate).".into());
         let rows = self
             .snapshot
             .as_ref()

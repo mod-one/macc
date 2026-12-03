@@ -215,6 +215,9 @@ pub struct OptionChoice {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
+    /// An editable message to review, never a resolution or an authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_draft: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intervention: Option<UserIntervention>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -278,6 +281,8 @@ fn default_scope() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Resolution {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_mode: Option<AnswerMode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<ApprovalCondition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -341,8 +346,14 @@ pub struct Decision {
 impl Decision {
     /// An operator may volunteer the result of an external intervention.
     pub fn accepts_human_response(&self) -> bool {
-        self.resolution.is_none()
+        (self.resolution.is_none()
+            || self.status == "awaiting_supervisor"
+            || self
+                .resolution
+                .as_ref()
+                .is_some_and(|r| r.response_mode == Some(AnswerMode::Custom)))
             && (self.status == "pending_human"
+                || self.status == "awaiting_supervisor"
                 || self.status == "blocked_external" && self.request.kind == "intervention")
     }
 }
@@ -462,6 +473,8 @@ pub struct ResponseField {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AnswerInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_mode: Option<AnswerMode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<ApprovalCondition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -478,6 +491,19 @@ pub struct AnswerInput {
     pub patch: Option<Patch>,
     pub fields: BTreeMap<String, String>,
     pub outcome: AnswerOutcome,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerMode {
+    Custom,
+    Structured,
+}
+impl AnswerInput {
+    pub fn is_custom(&self) -> bool {
+        self.response_mode.unwrap_or(AnswerMode::Custom) == AnswerMode::Custom
+            && self.outcome == AnswerOutcome::Answer
+            && !self.advisory
+    }
 }
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

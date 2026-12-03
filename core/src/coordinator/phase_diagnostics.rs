@@ -62,11 +62,12 @@ pub fn decision_wait_id(task: &Task) -> Option<&str> {
         .filter(|id| !id.is_empty() && *id != "context_refresh")
 }
 /// During context reconciliation the retained check describes a later step.
-pub fn current_resume_check(task: &Task) -> Option<&super::resume_check::CheckRef> {
-    task.task_runtime
-        .resume_check
-        .as_deref()
-        .filter(|_| !context_refresh_blocked(task))
+pub fn current_resume_checks(task: &Task) -> &[super::resume_check::CheckRef] {
+    if context_refresh_blocked(task) {
+        &[]
+    } else {
+        &task.task_runtime.resume_checks
+    }
 }
 pub fn context_refresh_blocked(task: &Task) -> bool {
     decision_wait_id(task).is_none()

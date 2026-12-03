@@ -3832,6 +3832,8 @@ fi
         )?;
 
         crate::test_support::isolate_fixture_project(&temp_base, &[tool_one.clone()]);
+        // Exercise mandatory imports without depending on the user's Git cache or network.
+        crate::test_support::local_mandatory_skill_fixtures(&temp_base);
 
         // 2. Apply with first tool
         run_with_engine(

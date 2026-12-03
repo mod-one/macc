@@ -57,6 +57,13 @@ enum PanelInput {
 }
 
 impl Panel {
+    pub(super) fn show_evidence(&mut self) {
+        self.show();
+        self.index = MODES
+            .iter()
+            .position(|(id, _)| *id == "evidence")
+            .unwrap_or(0);
+    }
     pub fn show(&mut self) {
         self.open = true;
         self.button = None;

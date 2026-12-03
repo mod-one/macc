@@ -1,0 +1,298 @@
+//! Durable custom messages. Receipt is never evidence of a satisfied prerequisite.
+use super::{store::*, *};
+use rusqlite::{OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+mod checkpoints;
+pub(crate) use checkpoints::reviewed_checkpoint_transition;
+mod instruction_wait;
+mod processing;
+mod proposals;
+mod recovery;
+#[cfg(test)]
+mod tests;
+
+const PREFIX: &str = "supervisor-response:";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SupervisedResponse {
+    pub id: String,
+    pub plan_id: String,
+    pub decision_id: String,
+    pub answer_version: u64,
+    pub status: String,
+    pub recorded_at: String,
+    pub delivered_at: Option<String>,
+    pub acknowledged_at: Option<String>,
+    pub applied_at: Option<String>,
+    pub interpretation: String,
+    pub detail: String,
+    pub proposal_decision_id: Option<String>,
+    pub original: Decision,
+    pub policy_digest: String,
+    pub context_digest: Option<String>,
+    pub prompt_digest: Option<String>,
+    pub owner: Option<String>,
+    pub lease_until: i64,
+    pub attempts: u32,
+    pub legacy: bool,
+    pub proposal: Option<SupervisorResponseProposal>,
+    #[serde(default)]
+    pub configuration_applied: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SupervisorResponseContext {
+    pub job: SupervisedResponse,
+    pub digest: String,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SupervisorResponseAction {
+    Context,
+    Replan,
+    Clarify,
+    KeepBlocked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigurationEffect {
+    pub expected_revision: String,
+    /// Canonical JSON pointers, never shell commands or arbitrary file writes.
+    pub changes: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DeferredVerification {
+    pub task_id: String,
+    pub source_task_id: String,
+    pub criteria: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SupervisorResponseProposal {
+    pub acknowledgement: String,
+    pub interpretation: String,
+    pub action: SupervisorResponseAction,
+    #[serde(default)]
+    pub patch: Option<Patch>,
+    #[serde(default)]
+    pub configuration: Option<ConfigurationEffect>,
+    #[serde(default)]
+    pub deferred_verifications: Vec<DeferredVerification>,
+    #[serde(default)]
+    pub clarification: Option<String>,
+}
+
+pub(super) fn enqueue(
+    tx: &Transaction<'_>,
+    d: &Decision,
+    policy: &Policy,
+    legacy: bool,
+) -> crate::Result<()> {
+    let id = digest(&(d.id.as_str(), d.version));
+    let job = SupervisedResponse {
+        id: id.clone(), plan_id: d.plan_id.clone(), decision_id: d.id.clone(),
+        answer_version: d.version, status: "queued".into(), recorded_at: now(),
+        delivered_at: None, acknowledged_at: None, applied_at: None,
+        interpretation: String::new(),
+        detail: "Response recorded. Waiting for the supervisor; no prerequisite is satisfied by this message.".into(),
+        proposal_decision_id: None, original: d.clone(), policy_digest: digest(policy),
+        context_digest: None, prompt_digest: None, owner: None, lease_until: 0,
+        attempts: 0, legacy, proposal: None, configuration_applied: false,
+    };
+    let inserted = sql(tx.execute(
+        "INSERT OR IGNORE INTO metadata(key,value) VALUES(?1,?2)",
+        rusqlite::params![format!("{PREFIX}{id}"), encode(&job)?],
+    ))?;
+    if inserted != 0 {
+        event(tx, &d.plan_id, "supervisor.response", &job)?;
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn supervisor_responses(&self) -> crate::Result<Vec<SupervisedResponse>> {
+        let mut stmt = sql(self.db.prepare(
+            "SELECT value FROM metadata WHERE key LIKE 'supervisor-response:%' ORDER BY rowid",
+        ))?;
+        let rows = sql(stmt.query_map([], |r| r.get::<_, String>(0)))?;
+        rows.map(|r| decode(&sql(r)?)).collect()
+    }
+    fn supervised_response(&self, id: &str) -> crate::Result<SupervisedResponse> {
+        decode(&sql(self.db.query_row(
+            "SELECT value FROM metadata WHERE key=?1",
+            [format!("{PREFIX}{id}")],
+            |r| r.get::<_, String>(0),
+        ))?)
+    }
+    fn save_supervised_response(&mut self, job: &SupervisedResponse) -> crate::Result<()> {
+        let tx = sql(self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate))?;
+        sql(tx.execute(
+            "UPDATE metadata SET value=?2 WHERE key=?1",
+            rusqlite::params![format!("{PREFIX}{}", job.id), encode(job)?],
+        ))?;
+        event(&tx, &job.plan_id, "supervisor.response", job)?;
+        sql(tx.commit())
+    }
+    fn owned_supervised_response(
+        &self,
+        id: &str,
+        owner: &str,
+    ) -> crate::Result<SupervisedResponse> {
+        let job = self.supervised_response(id)?;
+        if job.status != "processing"
+            || job.owner.as_deref() != Some(owner)
+            || job.lease_until < chrono::Utc::now().timestamp()
+        {
+            return Err(error("Supervisor response lease changed or expired"));
+        }
+        self.check_supervised_revision(&job)?;
+        Ok(job)
+    }
+    fn check_supervised_revision(&self, job: &SupervisedResponse) -> crate::Result<()> {
+        let d = self.decision(&job.decision_id)?;
+        let current_policy = policy(&self.root)?;
+        if d.version != job.answer_version
+            || d.resolution != job.original.resolution
+            || d.status != "awaiting_supervisor"
+            || !current_policy.enabled
+            || digest(&current_policy) != job.policy_digest
+        {
+            return Err(error(
+                "Response or policy changed; the supervisor proposal is no longer applicable",
+            ));
+        }
+        if d.request.expires_at.as_ref().is_some_and(|s| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .is_ok_and(|at| at.timestamp() <= chrono::Utc::now().timestamp())
+        }) {
+            return Err(error(
+                "The response request expired; obtain a current revision before applying effects",
+            ));
+        }
+        self.verify_human_binding(&d, &current_policy)?;
+        Ok(())
+    }
+    pub fn record_supervisor_delivery(
+        &mut self,
+        id: &str,
+        owner: &str,
+        prompt_digest: &str,
+    ) -> crate::Result<()> {
+        let _lock = self.mutation_lock()?;
+        let mut job = self.owned_supervised_response(id, owner)?;
+        job.delivered_at = Some(now());
+        job.prompt_digest = Some(prompt_digest.into());
+        self.save_supervised_response(&job)
+    }
+    pub fn fail_supervisor_response(
+        &mut self,
+        id: &str,
+        owner: &str,
+        detail: &str,
+    ) -> crate::Result<()> {
+        let _lock = self.mutation_lock()?;
+        let mut job = self.supervised_response(id)?;
+        if job.owner.as_deref() != Some(owner) {
+            return Err(error("Supervisor response owner changed"));
+        }
+        job.status = "failed".into();
+        job.detail = detail.into();
+        job.owner = None;
+        self.save_supervised_response(&job)
+    }
+    /// Infrastructure cooldown is not a new semantic attempt or an applied effect.
+    pub fn defer_supervisor_response(
+        &mut self,
+        id: &str,
+        owner: &str,
+        detail: &str,
+    ) -> crate::Result<()> {
+        let _lock = self.mutation_lock()?;
+        let mut job = self.owned_supervised_response(id, owner)?;
+        job.status = "queued".into();
+        job.detail = detail.into();
+        job.owner = None;
+        job.attempts = job.attempts.saturating_sub(1);
+        self.save_supervised_response(&job)
+    }
+}
+
+/// A task change request is durable authority input, not a registry unlock.
+pub fn submit_unblock_instruction(
+    root: &std::path::Path,
+    task_id: &str,
+    instruction: &str,
+    evidence: &str,
+) -> crate::Result<Decision> {
+    let p = policy(root)?;
+    if !p.enabled {
+        return Err(error(
+            "Enable versioned decisions before submitting an instruction; the task remains blocked",
+        ));
+    }
+    if instruction.trim().is_empty() {
+        return Err(error("An exact nonempty instruction is required"));
+    }
+    let (mut store, plan) = active_plan(root)?;
+    if store.plans()?.iter().any(|other| {
+        other.id != plan.id
+            && other.project_id == plan.project_id
+            && other.reference_branch == plan.reference_branch
+            && other.graph["tasks"].as_array().is_some_and(|tasks| {
+                tasks
+                    .iter()
+                    .any(|task| task["id"].as_str() == Some(task_id))
+            })
+    }) {
+        return Err(error("This task ID belongs to multiple PRDs. Open its plan-scoped decision in Inbox instead; no instruction was assigned to an ambiguous task."));
+    }
+    let registry = registry_for_plan(root, &plan)?;
+    let task = registry
+        .find_task(task_id)
+        .ok_or_else(|| error("Task is outside the selected plan"))?;
+    if task.state != "blocked" {
+        return Err(error("Instruction requires a blocked task"));
+    }
+    let actor = crate::service::coordinator_workflow::operator_identity(root);
+    let request: Request = serde_json::from_value(json!({
+        "idempotency_key":format!("unblock-instruction:{}",digest(&(task_id,instruction,evidence,&task.task_runtime.claim_id))),
+        "kind":"intervention", "task_id":task_id, "scope":"task", "response_draft":instruction,
+        "question":"Reconcile the operator instruction before resuming retained work",
+        "context":format!("Blocked task: {}\nOperator supplied evidence (not a passed check): {evidence}", task.task_runtime.last_error_message.as_deref().unwrap_or("unknown")),
+        "investigated":["Read the current blocked task and exact operator instruction"],
+        "recommendation":"Have the supervisor reconcile the exact instruction under current governance; keep unavailable verification explicit",
+        "risk":"high", "intervention":{"action":"Explain the requested change","inaccessible_reason":"The current task contract or precondition prevents progress","expected_result":"A governed reconciliation, not an inferred successful test"}
+    })).map_err(|e| error(e.to_string()))?;
+    let d = store.submit(&plan, request, &actor, "human", &p)?;
+    store.record_instruction_target(&plan, &d, task)?;
+    if d.resolution.as_ref().is_some_and(|r| r.text == instruction) {
+        return Ok(d);
+    }
+    // Secure deployments use the existing Inbox broker/challenge flow. Persist
+    // the exact draft, but do not manufacture a human signature or queue effects.
+    if p.trust_mode == "secure_approval" {
+        return Ok(d);
+    }
+    store.answer_details(
+        &d.id,
+        d.version,
+        &AnswerInput {
+            response_mode: Some(AnswerMode::Custom),
+            text: instruction.into(),
+            ..Default::default()
+        },
+        &actor,
+        &p,
+    )
+}

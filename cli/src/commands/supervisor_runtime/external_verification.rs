@@ -80,13 +80,15 @@ pub(super) fn pending_diagnosis(
     let tasks: Vec<_> = incident
         .tasks
         .iter()
-        .filter(|t| incident::repair_candidate(t))
+        .filter(|t| incident::diagnostic_candidate(t))
         .collect();
     if tasks.is_empty() {
         return Ok(None);
     }
     let mut prerequisites = vec![];
     let mut ids = vec![];
+    let mut supervisor_wait = false;
+    let mut human_wait = false;
     for task in tasks {
         let Some(wait) = macc_core::coordinator::decisions::pending_for_task(root, &task.id)?
         else {
@@ -104,10 +106,34 @@ pub(super) fn pending_diagnosis(
         {
             return Ok(None);
         }
-        prerequisites.push(format!("{} v{} ({}): {}. Open Decisions; answer or revise this exact request. Retained task work is preserved.",wait.id,wait.version,wait.status,wait.question));
+        if wait.status == "awaiting_supervisor" {
+            supervisor_wait = true;
+            prerequisites.push(format!("{} v{} (awaiting_supervisor): {}. The exact operator response is recorded for supervised reconciliation; inspect its delivery/proposal status in Decisions. Do not retry the worker or repair source while its effects remain pending. Retained task work is preserved.",wait.id,wait.version,wait.question));
+        } else {
+            human_wait = true;
+            prerequisites.push(format!("{} v{} ({}): {}. Open Decisions; answer or revise this exact request. Retained task work is preserved.",wait.id,wait.version,wait.status,wait.question));
+        }
         ids.push(task.id.clone());
     }
-    Ok(Some(Diagnosis{resume_check_ids:Default::default(),summary:"DM_PENDING: native human decision required; source repair and unchanged retries cannot answer it.".into(),repairable:false,requires_human:true,restart_only:false,task_ids:ids,external_prerequisites:prerequisites,retry_at:None,unavailable_tool:None,related_task_ids:vec![],macc_findings:vec![],macc_repair_required:false}))
+    let summary = if supervisor_wait {
+        "DM_SUPERVISOR_PENDING: recorded operator responses await supervised reconciliation; no new diagnosis, source repair or unchanged worker retry is appropriate. Inspect response status and any pending approval in Decisions."
+    } else {
+        "DM_PENDING: native human decision required; source repair and unchanged retries cannot answer it."
+    };
+    Ok(Some(Diagnosis {
+        resume_check_ids: Default::default(),
+        summary: summary.into(),
+        repairable: false,
+        requires_human: human_wait,
+        restart_only: false,
+        task_ids: ids,
+        external_prerequisites: prerequisites,
+        retry_at: None,
+        unavailable_tool: None,
+        related_task_ids: vec![],
+        macc_findings: vec![],
+        macc_repair_required: false,
+    }))
 }
 
 /// Capture exact decision revisions before any source mutation; never clear an
@@ -243,6 +269,48 @@ mod source_routing_tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn custom_response_waits_for_supervisor_without_source_diagnosis_or_restart() {
+        let (root, mut incident) = native_wait(true);
+        let wait = dm::pending_for_task(root.path(), "A").unwrap().unwrap();
+        let mut store = dm::Store::open(root.path()).unwrap();
+        let answer = store
+            .answer_details(
+                &wait.id,
+                wait.version,
+                &dm::AnswerInput {
+                    text: "Use the existing environment; preserve deferred checks".into(),
+                    ..Default::default()
+                },
+                "Human",
+                &dm::policy(root.path()).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(answer.status, "awaiting_supervisor");
+        let diagnosis = pending_diagnosis(root.path(), &incident).unwrap().unwrap();
+        assert!(diagnosis.summary.contains("DM_SUPERVISOR_PENDING"));
+        assert!(!diagnosis.repairable);
+        assert!(!diagnosis.restart_only);
+        assert!(!diagnosis.requires_human);
+        assert!(diagnosis.external_prerequisites[0].contains("exact operator response is recorded"));
+        assert!(source_repair_refs(root.path(), &["A".into()]).is_err());
+        assert!(store.supervisor_responses().unwrap()[0]
+            .delivered_at
+            .is_none());
+        incident.tasks[0].blocked_on_external =
+            Some(macc_core::coordinator::model::ExternalTaskBlock {
+                reason: "Supported environment unavailable".into(),
+                clears_when: "Independently verify the supported environment".into(),
+                ..Default::default()
+            });
+        incident.tasks[0].task_runtime.last_error_code = Some("E904".into());
+        assert!(pending_diagnosis(root.path(), &incident)
+            .unwrap()
+            .unwrap()
+            .summary
+            .contains("DM_SUPERVISOR_PENDING"));
     }
 }
 

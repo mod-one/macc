@@ -45,6 +45,7 @@ libc = "0.2"
 
 [dev-dependencies]
 http-body-util = "0.1"
+inventory = "0.3"
 tower = { version = "0.4", features = ["util"] }
 zip = "2.2"
 tempfile = "3.8"

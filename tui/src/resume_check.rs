@@ -19,7 +19,7 @@ pub(crate) fn line(check: &CheckRef, good: Color, warn: Color, bad: Color) -> Li
     };
     Line::from(vec![
         Span::styled(
-            format!("Resume · {status} · {}  ", check.phase),
+            format!("Prerequisite · {status} · {}  ", check.phase),
             Style::default().fg(color),
         ),
         Span::raw(detail.to_owned()),

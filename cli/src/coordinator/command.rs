@@ -509,14 +509,12 @@ Performers cannot commit without it. Fix this first:\n\
         }
     };
 
-    match &command {
-        CoordinatorCommand::BlockTask { task_id, .. } => {
-            println!("Task {task_id} is blocked. Dependants were reconciled.");
-        }
-        CoordinatorCommand::UnblockTask { task_id, evidence } => {
-            println!("Task {task_id} is unblocked with evidence: {evidence}");
-        }
-        _ => {}
+    if let CoordinatorCommand::BlockTask { task_id, .. } = &command {
+        println!("Task {task_id} is blocked. Dependants were reconciled.");
+    }
+
+    if let Some(outcome) = response.unblock.as_ref() {
+        println!("{}", outcome.message());
     }
 
     if let Some(line) = response.gate_decision.as_ref() {

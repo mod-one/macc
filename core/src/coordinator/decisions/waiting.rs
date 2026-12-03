@@ -100,6 +100,7 @@ fn find_pending_in_plan(
         if matches!(
             d.status.as_str(),
             "pending_human"
+                | "awaiting_supervisor"
                 | "blocked_external"
                 | "conditional"
                 | "expired"
@@ -194,6 +195,9 @@ pub(super) fn clear_wait_binding(runtime: &mut crate::coordinator::model::TaskRu
 
 impl PendingDecision {
     pub fn reason(&self) -> String {
+        if self.status == "awaiting_supervisor" {
+            return format!("DM_PENDING: Response recorded for decision {}. Waiting for supervisor reconciliation; start the supervisor if it is stopped. No verification or plan change has been applied", self.id);
+        }
         if self.status == "blocked_external" {
             return format!("DM_PENDING: blocked: external intervention required; decision {}: {}. Action: {}. Unavailable: {}. Retained work is preserved", self.id, self.question, self.action.as_deref().unwrap_or(&self.question), self.inaccessible_reason.as_deref().unwrap_or("Inspect the exact native request"));
         }

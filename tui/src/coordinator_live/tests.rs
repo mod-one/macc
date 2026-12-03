@@ -185,3 +185,26 @@ fn blocked_check_is_selectable_without_counting_as_active_or_enabling_retry() {
         .iter()
         .any(|c| c.action == command_catalog::Action::RetryTask && !c.enabled));
 }
+
+#[test]
+fn live_detail_shows_every_prerequisite_including_pending_human_approval() {
+    let (project, mut state) = fixture();
+    navigation::Destination::Live.open(&mut state);
+    let registry = serde_json::json!({"tasks":[{"id":"CHECKED","state":"blocked","task_runtime":{"resume_checks":[
+        {"id":"ci","category":"technical_condition","phase":"test","criterion":"CI report",
+         "last":{"status":"ready","detail":"CI report verified"},"checked_at":"2026-01-01T00:00:00Z"},
+        {"id":"approval","category":"human_approval","phase":"test","criterion":"Release owner approval",
+         "last":null,"checked_at":null}
+    ]}}]});
+    macc_core::coordinator::state::coordinator_state_registry_save(
+        project.path(),
+        &Default::default(),
+        &registry,
+    )
+    .unwrap();
+    state.refresh_coordinator_snapshot();
+    let screen = text(&render(&state, 140, 40));
+    assert!(screen.contains("CI report verified"));
+    assert!(screen.contains("Release owner approval"));
+    assert_eq!(state.coordinator_snapshot.as_ref().unwrap().blocked, 1);
+}

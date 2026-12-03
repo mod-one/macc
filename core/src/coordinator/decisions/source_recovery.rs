@@ -214,6 +214,7 @@ impl Store {
             d.version += 1;
             d.status = "resolved".into();
             d.resolution = Some(Resolution {
+                response_mode: None,
                 text: format!("Verified source repair {commit}: {proof}"),
                 selected_option_id: None,
                 actor: "supervisor".into(),

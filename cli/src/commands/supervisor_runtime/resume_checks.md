@@ -1,5 +1,8 @@
 For each observed root prerequisite, propose a recovery dossier in the optional
-top-level resume_checks array. Classify by what releases the task. Use
+top-level resume_checks array. Multiple entries may name the same task: they are
+AND conditions, never alternatives. Cover every recorded unmet prerequisite for
+each task; a partial dossier is rejected before any registry reference is published.
+Identical entries are deduplicated. Classify by what releases the task. Use
 technical_condition for an independently observable prerequisite, external_action
 for access or work that cannot yet be observed, human_approval for required
 votes, and review_correction for rejected work. The latter three have no verifier.
@@ -9,7 +12,7 @@ with an observation that only establishes readiness to run them.
 
 Each dossier has task_id, phase (the retained dev/test/review/fix/merge),
 category, target (exact stable identifier), criterion (verbatim expected_result
-of a native intervention, PRD blocked_on_external.clears_when, or sole unmet
+of a native intervention, PRD blocked_on_external.clears_when, or one unmet
 PRD criterion), decision (exact {id,version} for a native wait, otherwise null)
 and verifier. For technical_condition provide the complete verifier object
 {source,script}. Use only a target supported by the task and runner evidence.
@@ -39,3 +42,10 @@ Check the exact target and every part of the prerequisite. For CI include the
 candidate commit, environment, result and timestamp window. For ADB require
 the reserved serial and authorized device state. Only MACC executes this script
 at coordinator startup and decides whether the original phase can resume.
+Passing one observation never satisfies another prerequisite, a required human
+approval, or a future acceptance test. Every observation is rerun against the
+current bound source and candidate; stale packets require a fresh diagnosis.
+
+MACC retains the exact diagnosis response before parsing or binding proposals.
+Invalid proposals do not discard the diagnosis and cannot authorize repair or
+release; the response and validation error remain in the incident log directory.

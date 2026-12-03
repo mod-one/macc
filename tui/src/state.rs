@@ -241,6 +241,7 @@ pub struct AppState {
     /// The approval window, opened by itself when a gate awaits a decision.
     pub approval_window: Option<crate::approval::Window>,
     pub decision_center: crate::decision_center::Center,
+    pub(crate) task_instruction: crate::task_instruction::Panel,
     /// Gates (by id and subject revision) the operator put off with "Later";
     /// they re-open when the revision changes or on demand (`A`).
     pub approval_snoozed: std::collections::HashSet<(String, Option<String>)>,
@@ -435,6 +436,7 @@ impl AppState {
             coordinator_pending_approvals: Vec::new(),
             approval_window: None,
             decision_center: crate::decision_center::Center::default(),
+            task_instruction: crate::task_instruction::Panel::default(),
             approval_snoozed: std::collections::HashSet::new(),
             approvals_last_refresh: None,
             coordinator_last_refresh: None,
@@ -979,8 +981,8 @@ impl AppState {
                         | "queued"
                 ) && !(state == "claimed" && runtime_status == "phase_done");
 
-            let has_blocked_check = state == "blocked" && task.task_runtime.resume_check.is_some();
-            if is_live_active || has_blocked_check {
+            // Blocked tasks remain actionable even without a typed resume check.
+            if is_live_active || state == "blocked" {
                 let (model, effort) = self
                     .working_copy
                     .as_ref()
@@ -1221,6 +1223,7 @@ impl AppState {
     /// The operator is typing elsewhere: do not steal the keyboard.
     fn approval_input_busy(&self) -> bool {
         self.decision_center.open
+            || self.task_instruction.open
             || self.search_editing
             || self.command_palette_open
             || self.prd_queue_editor.is_some()
@@ -2945,6 +2948,7 @@ impl AppState {
     pub fn tick(&mut self) {
         self.poll_observations();
         self.poll_doctor();
+        self.task_instruction.poll();
         let decisions_busy =
             self.approval_input_busy() || self.approval_window.is_some() || self.help_open;
         self.decision_center.tick(

@@ -14,8 +14,12 @@ use std::time::Duration;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Diagnosis {
     /// Issued by MACC after binding a supervisor script to a stopped task.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub resume_check_ids: std::collections::BTreeMap<String, String>,
+    #[serde(
+        default,
+        deserialize_with = "super::resume_checks::deserialize_ids",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub resume_check_ids: std::collections::BTreeMap<String, Vec<String>>,
     /// Optional absolute provider reset time, copied into the durable wait policy.
     #[serde(default)]
     pub retry_at: Option<String>,
@@ -46,10 +50,13 @@ pub struct Diagnosis {
 impl Diagnosis {
     pub fn waiting_for_checks(&self) -> bool {
         !self.task_ids.is_empty()
-            && self
-                .task_ids
-                .iter()
-                .all(|id| self.resume_check_ids.contains_key(id))
+            && !self.requires_human
+            && self.external_prerequisites.is_empty()
+            && self.task_ids.iter().all(|id| {
+                self.resume_check_ids
+                    .get(id)
+                    .is_some_and(|ids| !ids.is_empty())
+            })
     }
 }
 
@@ -103,6 +110,7 @@ pub async fn diagnose(
     dir: &Path,
     incident: &Incident,
     config: Option<&macc_core::config::CoordinatorConfig>,
+    retained: &mut Option<Diagnosis>,
 ) -> Result<Diagnosis> {
     let evidence =
         serde_json::to_string_pretty(incident).map_err(|e| MaccError::Validation(e.to_string()))?;
@@ -133,15 +141,20 @@ pub async fn diagnose(
         &incident.tasks,
     );
     let before = super::workspace::snapshot(worktree)?;
-    agent.run(worktree, &prompt, dir, "diagnosis").await?;
+    let execution = agent.run(worktree, &prompt, dir, "diagnosis").await;
+    let response = super::resume_checks::read_response(
+        &worktree.join(".macc/supervisor-diagnosis.json"),
+        dir,
+        incident,
+        retained,
+    );
+    execution?;
     if super::workspace::snapshot(worktree)? != before {
         return Err(MaccError::Validation(
             "Diagnosis modified source; analysis worktree retained for inspection".into(),
         ));
     }
-    let response: super::resume_checks::Response =
-        read_json(&worktree.join(".macc/supervisor-diagnosis.json"))?;
-    response.bind(&bindings, root, config, incident)
+    response?.bind(&bindings, root, config, incident)
 }
 
 pub(super) fn scope_diagnosis(diagnosis: &mut Diagnosis, incident: &Incident) {

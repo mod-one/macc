@@ -32,6 +32,8 @@ fn performer_can_request_essential_physical_action_and_receives_exact_human_resu
         assert!(s.context(&plan, "B", "dependent", "dev", &p).is_err());
         assert!(s.context(&plan, "C", "independent", "dev", &p).is_ok());
         let mut input = AnswerInput {
+            response_mode: Some(AnswerMode::Structured),
+            fields: BTreeMap::from([(RESPONSE_MODE.into(), "completed".into())]),
             text: "Connected and unlocked. Output follows.".into(),
             ..Default::default()
         };
@@ -147,6 +149,8 @@ fn propagated_intervention_preserves_worker_evidence_and_independent_failure() {
     store.reevaluate_pending(&plan, &policy).unwrap();
     let pending = store.decision(&decision.id).unwrap();
     let mut answer = AnswerInput {
+        response_mode: Some(AnswerMode::Structured),
+        fields: BTreeMap::from([(RESPONSE_MODE.into(), "completed".into())]),
         text: "Device connected".into(),
         ..Default::default()
     };
@@ -180,6 +184,8 @@ fn human_rejection_of_unavailable_intervention_never_becomes_a_result() {
         )
         .unwrap();
     let input = AnswerInput {
+        response_mode: Some(AnswerMode::Structured),
+        fields: BTreeMap::from([(RESPONSE_MODE.into(), "unable".into())]),
         text: "I do not have the phone today".into(),
         outcome: AnswerOutcome::Reject,
         ..Default::default()
@@ -206,6 +212,7 @@ fn conditional_answer_blocks_until_checked_evidence_and_changed_evidence_fences_
         source_digest: Some(evidence_digest(data)),
     };
     let input = AnswerInput {
+        response_mode: Some(AnswerMode::Structured),
         text: "Approve only after rollback evidence".into(),
         conditions: vec![c],
         ..Default::default()
@@ -239,6 +246,7 @@ fn evidence_is_exact_retained_and_never_disclosed_without_explicit_operator_cons
         .submit(&plan, question("evidence"), "agent:A", "agent", &p)
         .unwrap();
     let input = AnswerInput {
+        response_mode: Some(AnswerMode::Structured),
         text: "Keep the original device contract".into(),
         artifacts: vec![ArtifactRef {
             id: a.id.clone(),
@@ -309,6 +317,7 @@ fn investigation_is_read_only_bounded_and_returns_report_without_inferred_consen
         .submit(&plan, question("investigate-first"), "agent:A", "agent", &p)
         .unwrap();
     let input = AnswerInput {
+        response_mode: Some(AnswerMode::Structured),
         text: "Compare both client implementations before I decide".into(),
         outcome: AnswerOutcome::Investigate,
         ..Default::default()
@@ -786,7 +795,7 @@ fn resume_check_observes_intervention_and_restores_only_retained_fix() {
     assert_eq!(
         t.state, "changes_requested",
         "{:?}",
-        t.task_runtime.resume_check
+        t.task_runtime.resume_checks
     );
     assert_eq!(t.task_runtime.current_phase.as_deref(), Some("fix"));
     assert_eq!(

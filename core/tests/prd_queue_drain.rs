@@ -93,9 +93,14 @@ async fn operator_drain_exits_successfully_and_preserves_the_active_prd() {
     )
     .unwrap();
     result.unwrap();
-    assert!(matches!(coordinator_managed_command_state(&paths).unwrap(),
+    let managed = coordinator_managed_command_state(&paths).unwrap();
+    assert!(
+        matches!(&managed,
         CoordinatorManagedCommandState::Succeeded { finish_reason: Some(reason), .. }
-            if reason.contains("Drain complete")));
+            if reason.contains("Drain complete")),
+        "{managed:?}; run={:?}",
+        log.storage.get_latest_coordinator_run().unwrap()
+    );
 
     let progress = prd_queue::load(root).unwrap();
     assert_eq!(progress.next, 0);

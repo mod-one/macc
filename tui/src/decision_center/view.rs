@@ -123,12 +123,16 @@ impl Center {
             ));
             caption = editor.lines().next().unwrap_or("Action form").to_owned();
         } else if self.reviewing_patch {
-            summary = self
-                .selected_patch()
-                .map(|patch| format!("EXACT TASK-PLAN CHANGE\n{}", patch.describe().join("\n")))
-                .unwrap_or_else(|| "No task-plan patch for this choice.".into());
+            summary = if self.reviewing_supervisor_proposal {
+                self.supervisor_proposal_preview().unwrap_or_else(||
+                    "The complete proposal cannot be verified. Go back and refresh before approving.".into())
+            } else {
+                self.selected_patch()
+                    .map(|patch| format!("EXACT TASK-PLAN CHANGE\n{}", patch.describe().join("\n")))
+                    .unwrap_or_else(|| "No task-plan patch for this choice.".into())
+            };
             caption = "Review before accepting · PgUp/PgDn scroll".into();
-            editor = "Accepting includes this exact patch with your response. It does not send the response yet. Tab selects Accept or Back; Enter confirms the selected button.".into();
+            editor = "Accepting selects only the exact displayed effects with your response. It does not send the response or mark checks passed. Tab selects Accept or Back; Enter confirms the selected button.".into();
         } else if self.quick_menu {
             for (i, label) in MORE.iter().enumerate() {
                 summary.push_str(&format!(
@@ -260,6 +264,16 @@ impl Center {
             }
             summary.push_str(&self.delivery_overview());
             match focus {
+                Control::Proposal => {
+                    caption = "Review supervisor proposal".into();
+                    editor = self.supervisor_proposal().map(|(_, proposal)| {
+                        format!("{}\nEnter opens the exact task-plan and configuration effects. Nothing is selected or approved until you explicitly accept it, then Send.", proposal.interpretation)
+                    }).unwrap_or_default();
+                }
+                Control::Attach => {
+                    caption = "Attach evidence (optional)".into();
+                    editor = "Enter: choose retained evidence or register a file. Attaching a reference does not send the answer or grant permission to share its contents.".into();
+                }
                 Control::Mode => {
                     caption = "Response type — choose explicitly".into();
                     editor = [
@@ -288,6 +302,8 @@ impl Center {
                 Control::Note => {
                     caption = if self.feedback {
                         "Your project direction"
+                    } else if self.is_custom() {
+                        "Your response (exact text for the supervisor)"
                     } else if self
                         .current
                         .as_ref()
@@ -405,6 +421,7 @@ impl Center {
         }
         if !self.quick_menu
             && !self.actions.open
+            && !self.is_custom()
             && self.current.as_ref().is_some_and(|d| self.can_respond(d))
         {
             let steps = self.controls();
@@ -507,6 +524,9 @@ impl Center {
         let mut buttons = Vec::new();
         for (control, label) in [
             (Control::Send, "Send"),
+            (Control::Replace, "Replace recorded response"),
+            (Control::Proposal, "Review proposal"),
+            (Control::Attach, "Attach evidence"),
             (
                 Control::Later,
                 if self.current.as_ref().is_some_and(|d| !self.can_respond(d)) {
@@ -540,7 +560,17 @@ impl Center {
             vec![
                 Line::from(vec![
                     Span::styled(
-                        " [Accept exact patch] ",
+                        if self.reviewing_supervisor_proposal {
+                            if self.supervisor_proposal().is_some_and(|(_, proposal)| {
+                                proposal.patch.is_none() && proposal.configuration.is_none()
+                            }) {
+                                " [Accept context proposal] "
+                            } else {
+                                " [Apply proposed changes] "
+                            }
+                        } else {
+                            " [Accept exact patch] "
+                        },
                         if self.patch_accept {
                             button_style
                         } else {
@@ -564,7 +594,11 @@ impl Center {
                 Line::from("Enter: activate focused action · Esc: back"),
             ]
         } else if inner.height < 10 {
-            vec![Line::from("Tab/Enter · Esc Later")]
+            vec![Line::from(if controls.contains(&Control::Send) {
+                "Tab/Enter Send Esc"
+            } else {
+                "Tab/Enter Esc"
+            })]
         } else {
             vec![
                 Line::from(buttons),

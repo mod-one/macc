@@ -22,6 +22,7 @@ import { Button } from '../../components/Button';
 import { StatusBadge, type StatusTone } from '../../components/StatusBadge';
 import { RightDrawer } from '../../components/RightDrawer';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
+import { TaskInstructionAction } from '../../components/TaskInstructionAction';
 import * as Icons from '../../components/icons';
 import { cn } from '../../components/styles';
 
@@ -383,6 +384,13 @@ const Registry: React.FC = () => {
       >
         {selectedTask && (
           <div className="space-y-8">
+            {selectedTask.state === 'blocked' && (
+              <section className="space-y-3 rounded-md border border-[var(--border)] p-3">
+                <h3 className="font-medium">Change the plan, not the evidence</h3>
+                <p className="text-sm text-[var(--text-secondary)]">If the prerequisite is still unmet, send an instruction to the supervisor instead of claiming it was resolved.</p>
+                <TaskInstructionAction key={selectedTask.id} task={selectedTask} />
+              </section>
+            )}
             <div className="grid grid-cols-2 gap-4">
               <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-primary)]/50 p-3">
                 <label className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)] block mb-1">Current Phase</label>

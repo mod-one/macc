@@ -2,8 +2,75 @@
 use super::*;
 
 fn settled(root: &Path, status: &str) -> Value {
-    wait_for(|| report(root).is_some_and(|v| v["intervention"]["status"] == status));
-    report(root).unwrap()
+    let result = std::panic::catch_unwind(|| {
+        wait_for(|| {
+            report(root).is_some_and(|v| {
+                v["intervention"]["status"] == status
+                    || matches!(
+                        v["intervention"]["status"].as_str(),
+                        Some("recovered" | "escalated" | "interrupted")
+                    )
+            })
+        });
+        let current = report(root).unwrap();
+        assert_eq!(
+            current["intervention"]["status"], status,
+            "{}",
+            current["intervention"]["detail"]
+        );
+        current
+    });
+    match result {
+        Ok(current) => current,
+        Err(error) => {
+            eprintln!(
+                "Expected supervisor status {status}; fixture {}",
+                root.display()
+            );
+            for file in [
+                ".macc/log/supervisor/latest.json",
+                ".macc/calls.log",
+                ".macc/log/coordinator/daemon-stderr.log",
+                ".macc/log/coordinator/daemon-stdout.log",
+            ] {
+                diagnostic_tail(&root.join(file));
+            }
+            if let Some(current) = report(root) {
+                if let Some(dir) = current["intervention"]["log_dir"].as_str() {
+                    for file in [
+                        "diagnosis-stderr.log",
+                        "repair-stderr.log",
+                        "verification-stderr.log",
+                        "repair-round-2-stderr.log",
+                        "verification-round-2-stderr.log",
+                        "validation-0.log",
+                        "baseline-0.log",
+                        "tool-error.json",
+                    ] {
+                        diagnostic_tail(&Path::new(dir).join(file));
+                    }
+                }
+            }
+            std::panic::resume_unwind(error);
+        }
+    }
+}
+
+fn diagnostic_tail(path: &Path) {
+    use std::io::{Read, Seek, SeekFrom};
+    let tail = (|| -> std::io::Result<String> {
+        let mut file = std::fs::File::open(path)?;
+        let start = file.metadata()?.len().saturating_sub(4096);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        file.take(4096).read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    })();
+    match tail {
+        Ok(text) => eprintln!("{} (last 4096 bytes):\n{text}", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!("{}: {error}", path.display()),
+    }
 }
 fn calls(root: &Path, phase: &str) -> usize {
     std::fs::read_to_string(root.join(".macc/calls.log"))
@@ -17,6 +84,21 @@ fn calls(root: &Path, phase: &str) -> usize {
 fn rejected_verification_is_fed_back_and_the_next_round_is_integrated() {
     let temp = fixture(false);
     let root = temp.path();
+    // The first repair leaves the same named failure as the baseline. Opaque
+    // failing shell output cannot establish that fact for native validation.
+    let validation = "echo 'TAP version 13'; echo '1..1'; if test $(cat defect.txt) = fixed; then echo 'ok 1 - defect corrected'; else echo 'not ok 1 - defect corrected'; exit 1; fi";
+    let config = root.join(".macc/macc.yaml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let old = "      - \"test $(cat defect.txt) = fixed\"\n";
+    assert!(text.contains(old), "fixture validation command changed");
+    std::fs::write(
+        &config,
+        text.replace(
+            old,
+            &format!("      - {}\n", serde_json::to_string(validation).unwrap()),
+        ),
+    )
+    .unwrap();
     std::fs::write(root.join(".macc/fake-agent.sh"),r#"#!/bin/sh
 set -eu
 log="$(dirname "$0")/calls.log"
@@ -58,6 +140,19 @@ esac
     assert!(dir.join("round-1/baseline-0.log").exists());
     assert!(dir.join("validation-0.log").exists());
     assert!(!dir.join("baseline-0.log").exists());
+    let failing_report = "TAP version 13\n1..1\nnot ok 1 - defect corrected\n";
+    assert_eq!(
+        std::fs::read_to_string(dir.join("round-1/validation-0.log")).unwrap(),
+        failing_report
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("round-1/baseline-0.log")).unwrap(),
+        failing_report
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("validation-0.log")).unwrap(),
+        "TAP version 13\n1..1\nok 1 - defect corrected\n"
+    );
     drop(supervisor);
 }
 

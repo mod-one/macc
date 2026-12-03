@@ -13,6 +13,7 @@ mod repair;
 mod repair_changes;
 mod repair_evidence;
 mod report;
+mod responses;
 mod restart_observation;
 mod resume_checks;
 mod review_protocol_recovery;
@@ -88,7 +89,12 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
         policy::Ledger::default()
     };
     let mut stall_observation = None;
+    let response_owner = responses::owner();
     loop {
+        // Response reconciliation precedes wake/replay and does not require an incident.
+        if let Err(error) = responses::process_one(&paths, &response_owner).await {
+            tracing::warn!(%error, "Supervisor response processing failed; watchdog continues");
+        }
         let canonical = macc_core::load_canonical_config(&paths.config_path)?;
         let config = canonical.automation.supervisor.clone().unwrap_or_default();
         let storage = CoordinatorStoragePaths::from_project_paths(&paths);

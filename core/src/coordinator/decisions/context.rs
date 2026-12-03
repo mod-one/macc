@@ -172,6 +172,11 @@ impl Store {
                 decision.status.as_str(),
                 "awaiting_effects" | "investigating_requested"
             ) && decision.request.task_id == task
+                && !decision
+                    .request
+                    .topic
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("supervisor-response:"))
                 && matches!(phase, "dev" | "fix")
             {
                 let next = if decision.status == "investigating_requested" {
@@ -201,6 +206,7 @@ impl Store {
                     | "investigating"
                     | "expired"
                     | "awaiting_effects"
+                    | "awaiting_supervisor"
                     | "conditional"
                     | "investigating_requested"
                     | "blocked_external"
@@ -305,6 +311,18 @@ impl Store {
                 let mut value = plan.graph.clone();
                 value.as_object_mut().unwrap().remove("tasks");
                 value.as_object_mut().unwrap().remove("tasks_done");
+                if let Ok(registry) = registry_for_plan(&self.root, plan) {
+                    if let Some(evidence) = registry
+                        .find_task(task)
+                        .and_then(|task| task.task_runtime.extra.get("unblock_control"))
+                        .filter(|value| value["evidence"].as_str().is_some_and(|s| !s.is_empty()))
+                    {
+                        value.as_object_mut().unwrap().insert("operator_unblock_evidence".into(), serde_json::json!({
+                            "record":evidence,
+                            "meaning":"Operator-supplied evidence, not an instruction, approval or independently passed check"
+                        }));
+                    }
+                }
                 if value.as_object().unwrap().is_empty() {
                     None
                 } else {

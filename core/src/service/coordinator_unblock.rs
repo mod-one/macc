@@ -1,8 +1,12 @@
 //! The same validated unblock/repair operation for offline and owner-loop execution.
 use super::*;
 use crate::coordinator::control::Request;
+#[path = "coordinator_unblock_intent.rs"]
+mod intent;
 #[path = "coordinator_protocol_recovery.rs"]
 mod protocol_recovery;
+pub(super) use intent::parse_args;
+pub use intent::{submit_intent, UnblockOutcome};
 pub(super) fn execute(
     paths: &ProjectPaths,
     coordinator_cfg: Option<&CoordinatorConfig>,
@@ -193,7 +197,13 @@ pub(crate) fn apply(
         .remove(crate::coordinator::precondition_scope::OUT_OF_SCOPE_FIX_KEY);
     runtime.extra.insert(
         "unblock_control".into(),
-        serde_json::json!({"request_id":request.request_id,"request_hash":request.digest()?}),
+        serde_json::json!({
+            "request_id":request.request_id,
+            "request_hash":request.digest()?,
+            "evidence":evidence,
+            "applied_at":crate::coordinator::helpers::now_iso_coordinator(),
+            "actor":operator_identity(&paths.root),
+        }),
     );
     let changed = crate::coordinator::task_selector::reconcile_task_blocks(
         &mut registry,

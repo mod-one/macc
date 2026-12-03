@@ -74,6 +74,24 @@ fn duplicate_late_and_reused_requests_cannot_reset_a_phase() {
     };
     assert!(apply(root.path(), &reused).is_err());
 }
+
+#[test]
+fn unblock_receipt_preserves_exact_evidence_without_declaring_a_pass() {
+    let (root, before) = fixture("blocked");
+    let evidence = "  Operator observation:\nWindows 22H2, supported-version checks NOT run.\n";
+    let request = Request::new(&before, evidence).unwrap();
+    apply(root.path(), &request).unwrap();
+    let current = task(root.path());
+    let receipt = &current.task_runtime.extra["unblock_control"];
+    assert_eq!(receipt["evidence"], evidence);
+    assert_eq!(receipt["request_id"], request.request_id);
+    assert_eq!(receipt["request_hash"], request.digest().unwrap());
+    assert!(receipt["applied_at"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert!(current.task_runtime.external_block_resolution.is_none());
+    assert!(receipt.get("performed").is_none());
+}
 #[test]
 fn historical_unblocks_are_informational_and_do_not_erase_later_failures() {
     for state in ["in_progress", "merged", "blocked"] {

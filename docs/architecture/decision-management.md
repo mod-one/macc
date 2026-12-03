@@ -9,7 +9,7 @@ Stop the coordinator before first activation or disabling the feature. Consultat
 ```sh
 macc decisions config --enabled true --mode high
 macc decisions list
-macc decisions answer REQUEST_ID --version 1 --text 'Exact answer and conditions'
+macc decisions answer REQUEST_ID --version 1 --response-mode custom --text 'Exact answer and instructions'
 macc decisions feedback --text 'Retain the existing public contract'
 macc decisions history
 macc decisions task-context TASK_ID
@@ -17,11 +17,11 @@ macc decisions verify
 macc decisions recover
 ```
 
-TUI: `D` opens a focused question/action form. `Tab` and `Shift+Tab` move between fields and the visible **Send / Later / Details / More** buttons. Arrows or Space select a choice; Enter in a multiline input inserts a newline, and Enter on **Send** submits explicitly. Missing required fields are focused before any server call. **More** exposes rejection, further investigation, history, project direction, exact patch acceptance, approval challenges and the lifecycle/evidence menu. Operator action forms also use Tab and Enter. No function key is required or advertised in this popup, including inside VS Code. Escape keeps the version-bound draft. Text editing supports Unicode, cursor movement with Left/Right, Backspace and Delete; resizes preserve the cursor and draft. The popup owns its command area, so the global footer cannot obscure the form.
+TUI: `D` opens a focused question/action form with a multiline **Your response** field first. A custom answer does not require the response-type wizard. `Tab` and `Shift+Tab` move between the input and the visible **Send / Attach evidence / Later / Details / More** buttons. Enter in a multiline input inserts a newline; Enter on **Send** submits explicitly. **More** exposes suggested/structured responses, deferral with a plan revision, rejection, further investigation, history, project direction, generic patch acceptance, approval challenges and lifecycle actions. Missing fields for an explicitly selected structured response are focused before submission. Operator action forms also use Tab and Enter. No function key is required or advertised in this popup, including inside VS Code. Escape keeps the version-bound draft. Text editing supports Unicode, cursor movement with Left/Right, Backspace and Delete; resizes preserve the cursor and draft. The popup owns its command area, so the global footer cannot obscure the form.
 
-Web uses the same requested fields, explicit intervention confirmation, inline validation and preserved drafts. Its Send/Later actions remain visible while the body scrolls. Context, diagnostics and administrative actions are expandable; they do not precede the response form. A changed or answered request disables stale submission and offers **Review latest request**, retaining the old version's draft. Polling does not clear submission errors.
+Web also starts with neutral free text. Suggested answers and **More options: structured responses** are optional shortcuts; neither a completed action nor a successful check is inferred from text. **Defer verification and continue implementation** requests a plan revision, preserves existing text and fills a suggested instruction only when the text is empty. The TUI exposes the same shortcut in **More**. Attachments remain optional and retain their independent sharing permissions. Send/Later stay visible while the Web body scrolls. Context, diagnostics and administrative actions are expandable. A changed or answered request disables stale submission and offers **Review latest request**, retaining the old version's draft. Polling does not clear submission errors.
 
-Simple choice flow: choose a numbered option with the arrows or its number, press Enter to continue to **Send**, then Enter to submit. `0` selects a custom answer. A declared yes/no response field supplies the response text directly; an additional note is optional. After the native service confirms that this exact request/version has a recorded answer, the popup closes. Errors and pending independent approvals keep it open. Recorded history has no pending-form instructions or required-field counters. The short question appears once; full context and the original unabridged request remain in **Details**. Display compaction, field validation, receipts and formatting are deterministic client code, without additional model calls. Performer/planner instructions require script-first investigation, one short question and up to four short choices; scripts verify accessible facts instead of asking the person for redundant output. Essential intervention observations, signed approvals and explicit graph/evidence consent remain separate requirements.
+Structured choice flow: open the suggested responses, choose a numbered option with the arrows or its number, then explicitly submit with **Send**. `0`, or Enter on **Custom answer**, returns directly to free text without a classification wizard. An explicitly selected yes/no field supplies the response text directly; an additional note is optional. After the native service confirms that this exact request/version has a recorded answer, the popup closes. This is a receipt, not proof that effects were applied. Errors and pending independent approvals keep it open. Recorded history has no pending-form instructions or required-field counters. The short question appears once; full context and the original unabridged request remain in **Details**. Display compaction, field validation, receipts and formatting are deterministic client code, without additional model calls. Performer/planner instructions require script-first investigation, one short question and up to four short choices; scripts verify accessible facts instead of asking the person for redundant output. Essential intervention observations, signed approvals and explicit graph/evidence consent remain separate requirements.
 
 TUI configuration: **Configure → Coordinator → Decisions** edits activation, consultation threshold, budgets, trust and advanced rules. `s` saves through native policy checks; `a` exports an isolated policy-approval challenge. Secure-mode approval tickets remain operational actions in the decision center. Questions, answers and history stay in Operate → Inbox (`I`).
 
@@ -104,7 +104,7 @@ macc decisions graph reconcile patch.json --source-digest sha256:INSPECTED_DIGES
 
 Operations support add/update, dependency add/remove, disable, supersede and decision bindings. Validation rejects cycles, dangling dependencies, ID reuse, forged execution history and changes to delivered tasks. Consumers of a retired task must be rewired/retired in the same patch. Active contracts require a stopped worker; explicit retirement quarantines incompatible completions without deleting their worktrees. Replaced tasks inherit applicable decisions through the supersession mapping.
 
-A performer may attach `proposed_patch` to a structured request. The same risk policy routes it. Autonomous resolution and graph commit share one SQLite transaction. For human intake, selecting an option and applying its patch are separate actions. Patch application additionally requires the explicit checkbox/TUI **More → Accept the displayed task-plan patch** or CLI `--apply-patch`, the displayed selected option’s patch, a binding answer and a current graph version. Free text, advisory responses, rejection and request-changes cannot implicitly apply a patch. Agent proposals cannot remove approval dependencies or rewrite governance. The standalone audit produces patch proposals rather than rewriting protected PRDs.
+A performer may attach `proposed_patch` to a structured request. The same risk policy routes it. Autonomous resolution and graph commit share one SQLite transaction. For ordinary human intake, selecting an option and applying its patch are separate actions. Patch application additionally requires the explicit checkbox/TUI **More → Accept the displayed task-plan patch** or CLI `--apply-patch`, the displayed selected option's patch, a binding answer and a current graph version. Supervisor consequence requests (`topic: supervisor-response:...`) provide a direct **Apply proposed changes** action after the exact proposal preview; that explicit selection can include both option `apply` and `apply_patch: true`. It is never a default. See the supervised-effects section below. Free text, advisory responses, rejection and request-changes cannot implicitly apply a patch. Agent proposals cannot remove approval dependencies or rewrite governance. The standalone audit produces patch proposals rather than rewriting protected PRDs.
 
 CAS rejects competing graph versions; idempotency prevents duplicate commits. An outbox projects accepted graphs into the PRD and updates queue fingerprints. Recovery recognizes earlier accepted projections, repairs missing exports and refuses to overwrite unknown edits. Explicit reconciliation preserves the inspected external JSON in the journal.
 
@@ -261,7 +261,7 @@ Live provider qualification, a deployed organization's human-authenticated appro
 
 Options may each carry their own `proposed_patch` and `requires_replan`. A selected alternative uses that alternative's patch. The legacy request-level patch belongs to the recommended choice; it is never silently applied for another answer. Positive human responses accept `effects: auto | no_graph_change | replan` and optional explicit `patch`. The CLI exposes `--effects` and `--patch-file`; the Web form and TUI Home actions expose the same choices.
 
-`awaiting_effects` means the answer is durably recorded but dependent implementation cannot resume yet. The coordinator can dispatch the originating development task in **planning-only** mode, within `investigation.max_rounds`. Its delivered context authorizes a mechanical DAG proposal through:
+Custom responses first enter `awaiting_supervisor`; they do not authorize a worker retry or the old verification. `awaiting_effects` means an authorized answer still requires native plan effects before dependent implementation can resume. For the existing structured-answer planning path, the coordinator can dispatch the originating development task in **planning-only** mode, within `investigation.max_rounds`. Its delivered context authorizes a mechanical DAG proposal through:
 
 ```sh
 "$MACC_DECISION_CLI" --cwd "$MACC_DECISION_ROOT" decisions effects propose ID --version N --file effects.json
@@ -360,7 +360,18 @@ npm --prefix web run build
 python3 automat/tests/decision_browser.py --browser /path/to/chromium --report /tmp/decision-browser.json
 ```
 
-The browser harness serves a local component fixture with mocked API responses, checks actual 320/768/1440-pixel viewport layout and deferred drafts, and downloads nothing. Missing Chromium produces `not_run` and exit 77. It does not certify screen-reader behavior or native backend deployment. Existing `automat/tests/o2_real_tools.py` remains an explicitly opt-in, budgeted real-provider transport qualification tool; its default validates the plan without model calls. Deployed independent identity/authentication, screen readers, live providers and non-Unix operation capture still require their actual environment.
+The browser harness serves a local component fixture with mocked API responses,
+checks actual 320/768/1440-pixel viewport layout, retained drafts, exact neutral
+custom submission and explicit structured responses, and downloads nothing. Its
+eight scenarios run at all three sizes; `--scenario custom` selects one scenario.
+Proposal scenarios cover configuration-only, combined configuration/plan, and
+context-only approval, including complete previews and explicit Send.
+Missing Chromium produces `not_run` and exit 77. It does not certify screen-reader
+behavior or native backend deployment. Existing `automat/tests/o2_real_tools.py`
+remains an explicitly opt-in, budgeted real-provider transport qualification
+tool; its default validates the plan without model calls. Deployed independent
+identity/authentication, screen readers, live providers and non-Unix operation
+capture still require their actual environment.
 
 ## Essential questions and manual interventions
 
@@ -510,6 +521,146 @@ strict separation between diagnostic completion, feature acceptance and release.
 See [Persistent project state](../PERSISTENT_PROJECT_STATE.md) for automatic legacy
 migration, shared worktree authority, clear retention, Git visibility and backups.
 
+## Neutral answers and supervised effects
+
+`response_mode: custom | structured` separates instructions from explicit
+structured responses. TUI and Web always send this mode; CLI text-only answers
+default to `custom`, while explicit options, response types or structured fields
+select `structured`. Use `--response-mode` to state the intent explicitly. The
+intervention `--response-type` is a separate choice, not an alias for this mode.
+Legacy callers can omit the mode, but omission on incoming text alone is neutral,
+never an implicit completed action. Incompatible explicit modes/fields are
+rejected by the common contract rather than silently becoming approvals.
+
+A custom answer preserves the exact original text and optional artifact
+references. It does not invent `performed=yes`, select a recommended option,
+declare a check passed, apply a patch or approve a sensitive operation. A request
+to work with the current configuration and defer verification is an instruction
+to reconcile the plan, not evidence that the old prerequisite was satisfied.
+For native unblock, `--instruction` creates this versioned decision;
+`--evidence` reports a claimed observation and does not change the task contract.
+
+```bash
+# Neutral instruction; no action/result is claimed.
+macc decisions answer REQUEST_ID --version N --response-mode custom \
+  --text 'Use the current configuration, report the outstanding checks and continue feasible work.'
+
+# Request a revision; do not mark deferred criteria as passed.
+macc decisions answer REQUEST_ID --version N --response-mode custom --effects replan \
+  --text 'Keep Windows 24H2 verification as future work and continue implementation on the current environment.'
+
+macc coordinator unblock-task --task TASK_ID \
+  --instruction 'Reconcile the plan for the current environment; keep the release gate unverified.'
+```
+
+Recording a custom answer queues durable supervisor processing. It does **not**
+enable decision management, start the supervisor, invoke a worker or restart the
+coordinator. With decisions disabled, activation remains explicit and drafts are
+kept. With the supervisor stopped, the answer waits; start it explicitly with
+`macc supervisor start --daemon` when processing is desired. Only affected work
+waits; the existing continuation of eligible independent tasks and other PRDs
+remains in force.
+
+Queue projection uses a short publication fence separate from the coordinator's
+lifetime queue lock. Owner saves refresh only contracts published from the exact
+registered plan/source revision, preserving runtime, retained work and cursor
+authority. This prevents a long-running independent PRD from overwriting newly
+deferred verification tasks in a parked PRD. Wake tickets remain gated on the
+matching projection acknowledgement; a cancelled wait is never recreated.
+
+The supervisor receives the question, original answer, current contract,
+blockers and retained work. Its interpretation and proposed effects are separate
+records with their own provenance. Effects use native, version-checked plan and
+configuration operations and the existing approval policy. A deferred check
+becomes an identifiable future verification obligation. Tasks requiring its
+result remain gated; neither implementing other work nor recording an answer
+proves compliance or permits release.
+
+A clarification stays pending until the person replies. Its exact answer is
+queued for another supervised reconciliation with the original question and
+instruction, not treated as consent to change the plan. Each continuation
+inherits the original task/path scope, evidence/approval boundaries and any
+`no_graph_change` restriction. The policy's investigation `max_rounds` bounds
+the entire clarification chain. The original request completes only after
+authorized effects finish, or remains externally blocked if the supervisor
+retains the blocker. An acknowledged context-only response is `no_change`, not
+an applied plan change or a passed verification.
+
+When consequence approval is required, the child request has a topic beginning
+`supervisor-response:` and an `apply` option bound to the exact proposed patch.
+The Web displays the complete proposal with **Apply proposed changes** directly. TUI has
+**Review proposal**, then **Apply proposed changes** in the scrollable preview,
+with **Back** selected initially. No **More** wizard is required. Explicitly
+accepting selects `response_mode: structured` and `option: apply`;
+`apply_patch` is true only when the exact proposal includes a graph patch.
+Configuration-only proposals display their expected revision and exact changes;
+context-only proposals explicitly change neither plan nor configuration.
+**Send** still records the response. A recommended option,
+opening the preview, or sending custom text never selects this consent.
+Returning to custom clears patch acceptance while retaining the person's text.
+TUI and Web bind consequence acceptance to the complete current request, not
+just its patch. Alternate option/patch menus cannot imply consent to hidden
+configuration changes; Send and signature preparation require that full review.
+Changing the request or returning to custom invalidates this acceptance.
+Stale versions and any required independent attestations remain enforced.
+Current signer authority is checked again before effects, including after a
+restart. Revoking a signer does not silently retain their earlier authorization.
+Consequence requests inherit the original typed scope, requirement references,
+affected paths and impact, with a risk floor no lower than the source decision.
+The current governance rules are reapplied to those fields; embedding a rule's
+inputs only in the explanatory context is not sufficient authority scoping.
+
+```bash
+# After reviewing this exact child request and proposal:
+macc decisions show PROPOSAL_ID
+macc decisions answer PROPOSAL_ID --version N --response-mode structured \
+  --option apply --apply-patch
+```
+
+Provide any required evidence or attestation through the existing flags; this
+shortcut neither fabricates it nor bypasses policy. The free-text response to
+the parent and the approval of its child proposal are distinct decisions.
+
+Clients display four independent milestones: **recorded**, **delivered to the
+supervisor**, **acknowledged by the supervisor**, and **effects applied**.
+Worker delivery/ACK and independent compliance remain separate receipts. The
+snapshot's `supervisor_responses` records contain `id`, `plan_id`, `decision_id`,
+`answer_version`, `status`, `recorded_at`, `delivered_at`, `acknowledged_at`,
+`applied_at`, `interpretation`, `detail` and `proposal_decision_id`. Statuses are
+`queued`, `processing`, `awaiting_approval`, `applying`, `applied`, `no_change`,
+`failed` and `superseded`. A job's `answer_version` is the committed decision
+revision containing the answer; normally it is `resolution.answered_version + 1`,
+not the request revision that the person answered or a later effects revision.
+The immutable `original.resolution` identifies the exact answer across legacy
+recovery revisions. Clients prefer that original identity when available. Missing
+timestamps mean that milestone has not been recorded; a worker ACK is not
+evidence that the supervisor applied effects.
+
+Recorded neutral answers are read-only by default. **Replace recorded response**
+explicitly opens the saved text as a draft for an eligible pending/externally
+blocked request. Editing does not send anything; **Send** creates a versioned
+replacement while the earlier message remains in history. Awaiting-supervisor
+responses do not repeatedly reopen the automatic question popup.
+Reconciliation atomically supersedes obsolete unapplied native child proposals
+with their response job, versions the children and journals their original
+resolutions unchanged. Superseded children no longer block a fresh worker
+context. Committed partial effects and their bound authority are retained for
+explicit reconciliation, not rolled back or silently relabelled as unapplied.
+
+Application preparation persists a native `supervisor.application` journal event
+alongside the `supervisor-application:<response-id>` receipt. The event carries
+`id`, `plan_id` and `receipt` (exact request digest, initial child version and
+expected target configuration revision). This is an application preparation
+receipt, not evidence that the effects completed.
+
+Legacy answer history is retained verbatim, including contradictory structured
+fields. Eligible free-text answers associated with still-blocked tasks can be
+queued once for supervised reconciliation; they must not be reinterpreted as
+completed actions or newly granted approvals. Unattributable legacy unblock
+events and finished tasks are not silently replayed. A queued legacy response
+still waits for an explicitly enabled/running supervisor. Restarting a client
+reads this durable progress rather than guessing success from a resolved label.
+
 ## Explicit intervention responses and durable waiting
 
 New decision contexts use protocol v5. Historical v2/v3/v4 prompts and optional
@@ -527,7 +678,10 @@ Intervention options can declare `intervention_response`:
   waive mandatory PRD criteria, apply a graph patch, or authorize release.
 - `unable`: rejects assistance and leaves dependent work stopped.
 
-Existing options keep their original meaning and completed-action requirements.
+`custom` is the neutral response semantics when no intervention type is selected;
+it never defaults to `completed`. Completed-action requirements apply only to an
+explicitly selected completed response. Historical stored options and responses
+keep their original representation; they are not rewritten as new approvals.
 Clients never infer a deferral from a label or silently change a prior response.
 An explicit response-type change clears incompatible action claims and option
 selection. Secure approval still signs the exact submitted response.
@@ -535,16 +689,17 @@ selection. Secure approval still signs the exact submitted response.
 In the CLI, a selected option supplies its label when `--text` is omitted:
 
 ```bash
-macc decisions answer <id> --version <version> --option <typed-option-id>
-macc decisions answer <id> --version <version> --response-type defer_observation
-macc decisions answer <id> --version <version> --response-type confirm_fact \
+macc decisions answer <id> --version <version> --response-mode structured --option <typed-option-id>
+macc decisions answer <id> --version <version> --response-mode structured --response-type defer_observation
+macc decisions answer <id> --version <version> --response-mode structured --response-type confirm_fact \
   --text "Observed fact" --fields-file facts.json
-macc decisions answer <id> --version <version> --response-type unable --outcome reject
+macc decisions answer <id> --version <version> --response-mode structured --response-type unable --outcome reject
 ```
 
-The TUI shows choices before evidence, current requirements and step progress.
-Typed deferrals go directly to Send; legacy choices expose an explicit response
-type. `Tab` continues from multiline text; `Enter` inserts a new line. A successful
+The TUI starts with free text, without classification steps. Deliberately selected
+structured responses show their current requirements; typed deferrals do not
+require a fake action/result. Legacy untyped options never imply a completed
+action. `Tab` continues from multiline text; `Enter` inserts a new line. A successful
 Send closes only when the same native decision has a newer version and its
 `resolution.answered_version` matches the submitted version. Escape hides the
 popup and preserves the draft; it does not answer, reject or cancel the request.
@@ -700,6 +855,24 @@ retains the diagnosis and work and exposes the exact required intervention.
 
 ### Native decision-context refresh
 
+In `secure_approval` mode, `coordinator unblock-task --instruction` saves the
+exact text as an editable `request.response_draft`, not as a signed answer. The
+TUI and Web Inbox restore that draft without replacing local edits. Use the
+existing independent broker or prepare an answer challenge and supply its signed
+attestation. CLI users can inspect `macc decisions show <id>` and use
+`macc decisions answer <id> --version <version> --response-mode custom
+--text <exact-message> --challenge`, then repeat with `--attestation-file`.
+Until approval, there is no supervisor job, successful check or task restart.
+
+A stopped coordinator may not have observed the pending instruction. Its native
+journal therefore binds that instruction to the exact retained invocation and
+contract. After an approved, projected one-version replan, sync can restore the
+wait and reconcile its checkpoint through the native resume controller. Replaced
+answers and completed supervisor clarifications follow their verified lineage
+back to that same binding. Changed claims, new failures, unrelated operator
+blocks or modified retained files cannot reuse the old permission. This resumes
+the retained phase; it does not mark its deferred checks as passed.
+
 A lease-fenced `DM_STALE` receipt caused by a decision binding change is routed
 separately from an unavailable application precondition. Completion retains the
 worker, branch, tool and phase; it does not enter retry salvage or merge. Native
@@ -732,3 +905,13 @@ The active PRD and queue events show where execution continued. Run
 wake the queue when automatic restart is enabled. Otherwise use
 `macc coordinator resume`. Approval of a PRD revision is required to defer or
 change a mandatory criterion.
+
+Accepted graph projection updates the PRD source, its retained task definitions
+and queue fingerprint before acknowledging the outbox revision. It never replaces
+the active registry with a retained one. An existing automatic wake ticket is
+rebound only from its exact prior queue entry to the committed plan revision;
+restart waits for that revision's projection acknowledgement. This also applies
+when a resolved decision belongs to another retained PRD. Cancelled or stale
+tickets, changed reference branches, operator stops and disabled automatic
+restart do not gain permission to restart from projection alone. Interrupted
+projection is replayable without discarding retained task execution history.

@@ -216,7 +216,7 @@ impl Store {
         patch: &Patch,
         registry: &TaskRegistry,
     ) -> crate::Result<Value> {
-        let scoped = self.scoped_registry(plan, registry);
+        let scoped = crate::prd_queue::plan_registry::for_graph(&self.root, plan, registry)?;
         let registry = &scoped;
         if patch.plan_id != plan.id || patch.base_graph_version != plan.graph_version {
             return Err(error(
@@ -578,7 +578,7 @@ impl Store {
                 "PRD changed since preview; inspect the current disk projection before reconciling",
             ));
         }
-        let graph = self.preview_patch(&plan, patch, &super::registry(root)?)?;
+        let graph = self.preview_patch(&plan, patch, &TaskRegistry::default())?;
         let tx = sql(self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate))?;
@@ -621,22 +621,6 @@ impl Store {
         let plan = self.plan(plan_id)?;
         let actor = self.graph_authority(&plan, patch, None, actor, proof)?;
         let actor = actor.as_str();
-        let mut registry = self.scoped_registry(&plan, registry);
-        let latest = self.scoped_registry(&plan, &super::registry(&self.root)?);
-        for task in latest.tasks {
-            if task.is_merged()
-                || task
-                    .task_runtime
-                    .pid
-                    .is_some_and(crate::coordinator::helpers::is_pid_running)
-            {
-                if let Some(existing) = registry.find_task_mut(&task.id) {
-                    *existing = task;
-                } else {
-                    registry.tasks.push(task);
-                }
-            }
-        }
         let fingerprint = digest(patch);
         let previous: Option<String> = sql(self
             .db
@@ -653,7 +637,8 @@ impl Store {
             }
             return self.plan(plan_id);
         }
-        let graph = self.preview_patch(&plan, patch, &registry)?;
+        crate::prd_queue::plan_registry::validate_source(&self.root, &plan, true)?;
+        let graph = self.preview_patch(&plan, patch, registry)?;
         let tx = sql(self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate))?;

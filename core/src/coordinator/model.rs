@@ -651,9 +651,14 @@ pub struct TaskRuntime {
     /// Verdict produced by a task declared with `gate`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_verdict: Option<GateVerdict>,
-    /// Locally registered supervisor check and its latest runner observation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume_check: Option<Box<super::resume_check::CheckRef>>,
+    /// All locally registered prerequisites; every applicable check must pass.
+    #[serde(
+        default,
+        alias = "resume_check",
+        deserialize_with = "super::resume_check::deserialize_refs",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub resume_checks: Vec<super::resume_check::CheckRef>,
     /// Evidence that clears the current external block declaration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_block_resolution: Option<ExternalBlockResolution>,

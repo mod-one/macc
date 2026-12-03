@@ -71,6 +71,7 @@ pub(super) fn version(root: &Path, prd: &Path, task: &Task, p: &Proposal) -> Res
         if v.script.trim().is_empty() || v.script.len() > 16384 {
             return Err(error("Verifier script must be 1..16384 bytes"));
         }
+        super::verifier::validate(&v.script)?;
         if task.state != "blocked"
             || task.gate.is_some()
             || contract.get("gate").is_some_and(|gate| !gate.is_null())
@@ -97,13 +98,14 @@ pub(super) fn version(root: &Path, prd: &Path, task: &Task, p: &Proposal) -> Res
             if root.join(&plan.source).canonicalize().ok()
                 != Some(prd.canonicalize().map_err(error)?)
                 || d.subject_digest != dm::digest(&contract)
-                || rt.unmet_preconditions.len() > 1
             {
-                return Err(error("The recorded decision no longer identifies the sole prerequisite of this contract"));
+                return Err(error(
+                    "The recorded decision no longer identifies a prerequisite of this contract",
+                ));
             }
             if rt.last_error_origin.as_deref() == Some("precondition") {
                 let recorded = rt.extra.get("decision_wait_reason").and_then(Value::as_str);
-                if !rt.unmet_preconditions.first().is_some_and(|condition| {
+                if !rt.unmet_preconditions.iter().any(|condition| {
                     condition == &p.criterion || Some(condition.as_str()) == recorded
                 }) {
                     return Err(error(
@@ -121,8 +123,8 @@ pub(super) fn version(root: &Path, prd: &Path, task: &Task, p: &Proposal) -> Res
             }
         }
     } else if technical {
-        if phase_diagnostics::decision_wait_id(task).is_some()
-            || dm::pending_for_task(root, &task.id)?.is_some()
+        if phase_diagnostics::decision_wait_id(task).is_none()
+            && dm::pending_for_task(root, &task.id)?.is_some()
         {
             return Err(error("A native decision must be bound explicitly"));
         }
@@ -141,7 +143,7 @@ pub(super) fn version(root: &Path, prd: &Path, task: &Task, p: &Proposal) -> Res
                 ));
             }
         } else if rt.last_error_origin.as_deref() != Some("precondition")
-            || rt.unmet_preconditions.as_slice() != [p.criterion.as_str()]
+            || !rt.unmet_preconditions.contains(&p.criterion)
             || ![
                 "acceptance_criteria",
                 "requirements",
@@ -155,9 +157,7 @@ pub(super) fn version(root: &Path, prd: &Path, task: &Task, p: &Proposal) -> Res
             .iter()
             .any(|key| contains_text(&contract[key], &p.criterion))
         {
-            return Err(error(
-                "Expected a single unmet criterion from the task contract",
-            ));
+            return Err(error("Expected an unmet criterion from the task contract"));
         }
     }
     let head = if technical {
@@ -166,6 +166,41 @@ pub(super) fn version(root: &Path, prd: &Path, task: &Task, p: &Proposal) -> Res
         None
     };
     anchor(prd, task, &contract, head)
+}
+
+/// Partial dossiers cannot authorize a task-level release. Passive conditions
+/// count as coverage, but still require their native action/approval on replay.
+pub(super) fn coverage(task: &Task, proposals: &[&Proposal]) -> Result<()> {
+    let rt = &task.task_runtime;
+    if let Some(wait) = phase_diagnostics::decision_wait_id(task) {
+        if !proposals
+            .iter()
+            .any(|p| p.decision.as_ref().is_some_and(|d| d.id == wait))
+        {
+            return Err(error(
+                "A native decision must be bound explicitly in the prerequisite set",
+            ));
+        }
+    }
+    for criterion in rt.unmet_preconditions.iter().map(String::as_str).chain(
+        task.blocked_on_external
+            .as_ref()
+            .map(|b| b.clears_when.as_str()),
+    ) {
+        let covered = proposals.iter().any(|p| {
+            p.criterion == criterion
+                || (p.decision.is_some()
+                    && rt.extra.get("decision_wait_reason").and_then(Value::as_str)
+                        == Some(criterion))
+        });
+        if !covered {
+            return Err(error(format!(
+                "Incomplete prerequisite coverage for {}: {criterion}",
+                task.id
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn read_contract(prd: &Path, id: &str) -> Result<Value> {

@@ -6,6 +6,7 @@ pub(super) enum Layer {
     Apply,
     TaskDetail,
     Decision,
+    TaskInstruction,
     Approval,
     Finished,
     Paused,
@@ -31,6 +32,7 @@ impl Layer {
             Self::Launch
             | Self::Apply
             | Self::Decision
+            | Self::TaskInstruction
             | Self::Approval
             | Self::Queue
             | Self::Search
@@ -51,6 +53,8 @@ impl Layer {
             Launch
         } else if page == Screen::Apply && s.apply_confirmation_open() {
             Apply
+        } else if s.task_instruction.open {
+            TaskInstruction
         } else if s.decision_center.open {
             Decision
         } else if s.approval_window.is_some() {
@@ -127,6 +131,11 @@ pub(super) fn widget_input(state: &mut AppState, key: KeyCode) {
                         action,
                     );
                 }
+            }
+        }
+        Layer::TaskInstruction => {
+            if state.task_instruction.key(key) {
+                state.submit_task_instruction();
             }
         }
         Layer::Approval => {

@@ -75,6 +75,7 @@ fn public_sync_accepts_a_completed_series_and_retains_its_git_delivery_proof() {
             next: 1,
             status: "completed".into(),
             reason: None,
+            continuity: Default::default(),
         },
     )
     .unwrap();
@@ -223,6 +224,7 @@ fn public_resume_restores_the_decision_owner_without_dispatching_past_the_gate()
         next: 1,
         status: "blocked".into(),
         reason: None,
+        continuity: Default::default(),
     };
     let history = root.join(".macc/state/prd-queue-history/reset");
     std::fs::create_dir_all(&history).unwrap();

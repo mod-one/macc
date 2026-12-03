@@ -187,8 +187,9 @@ pub fn load_latest_run_summary(
     let headline = headline_for(latest, blocked_task, dependent_task_ids.len());
     let next_action = blocked_task
         .and_then(|task| {
-            crate::coordinator::phase_diagnostics::current_resume_check(task)
-                .and_then(|check| check.next_action(&task.id))
+            crate::coordinator::phase_diagnostics::current_resume_checks(task)
+                .iter()
+                .find_map(|check| check.next_action(&task.id))
                 .or_else(|| waits.next_action(task))
         })
         .unwrap_or_else(|| next_action_for(latest, blocked_task, error_code.as_deref()));

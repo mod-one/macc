@@ -105,6 +105,11 @@ pub fn sync(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Result<()> 
                 d.status.as_str(),
                 "awaiting_effects" | "investigating_requested"
             ) && d.request.task_id == task.id
+                && !d
+                    .request
+                    .topic
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("supervisor-response:"))
                 && !task.is_human_approval_gate()
         }) {
             let allowed =
@@ -185,6 +190,9 @@ pub fn sync(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Result<()> 
         }
         // Dependency explanations can quote their root's native DM_STALE.
         // They neither own that invocation nor authorize requeuing this task.
+        if !active {
+            store.restore_applied_instruction_wait(&plan, task)?;
+        }
         let refresh = task.task_runtime.last_error_code.as_deref() != Some("E905")
             && (task.task_runtime.extra.contains_key("decision_wait")
                 || task
@@ -332,6 +340,7 @@ fn blocks_task(status: &str) -> bool {
             | "investigating"
             | "expired"
             | "awaiting_effects"
+            | "awaiting_supervisor"
             | "conditional"
             | "investigating_requested"
             | "blocked_external"
@@ -551,6 +560,7 @@ impl Store {
         });
         d.investigation = Some(triage.report);
         d.resolution = Some(Resolution {
+            response_mode: None,
             conditions: Vec::new(),
             artifacts: Vec::new(),
             answered_version: None,

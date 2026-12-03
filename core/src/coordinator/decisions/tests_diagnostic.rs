@@ -69,9 +69,11 @@ fn fixture(
                 &d.id,
                 d.version,
                 &AnswerInput {
+                    response_mode: Some(AnswerMode::Structured),
                     text: "ok".into(),
                     option: Some("assist".into()),
                     fields: BTreeMap::from([
+                        (RESPONSE_MODE.into(), "completed".into()),
                         ("performed".into(), "yes".into()),
                         ("result".into(), "ok".into()),
                     ]),
@@ -83,7 +85,7 @@ fn fixture(
             .unwrap();
     } else {
         store
-            .answer(
+            .answer_structured(
                 &d.id,
                 d.version,
                 "ok",

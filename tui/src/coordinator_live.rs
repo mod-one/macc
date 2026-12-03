@@ -172,9 +172,16 @@ pub(super) fn draw(f: &mut Frame, state: &AppState, body_area: Rect) {
             Span::styled("   Title: ", Style::default().fg(theme.muted)),
             Span::styled(title, Style::default()),
         ]));
-        if let Some(check) = full_task
+        if t.workflow_state == macc_core::coordinator::WorkflowState::Blocked {
+            detail_lines.push(Line::styled(
+                "[e] Request a change: send an instruction to the supervisor; evidence is optional. This is not a retry.",
+                Style::default().fg(theme.accent),
+            ));
+        }
+        for check in full_task
             .as_ref()
-            .and_then(macc_core::coordinator::phase_diagnostics::current_resume_check)
+            .map(macc_core::coordinator::phase_diagnostics::current_resume_checks)
+            .unwrap_or_default()
         {
             detail_lines.push(crate::resume_check::line(
                 check, theme.good, theme.warn, theme.bad,
@@ -351,16 +358,20 @@ pub(super) fn draw(f: &mut Frame, state: &AppState, body_area: Rect) {
                         logs_lines.push(Line::from(format!("Supervisor next: {action}")));
                     }
                 }
-                if let Some(check) = summary.task_id.as_deref().and_then(|id| {
+                if let Some(checks) = summary.task_id.as_deref().and_then(|id| {
                     let registry = state.coordinator_registry_for_render()?;
-                    macc_core::coordinator::phase_diagnostics::current_resume_check(
-                        registry.find_task(id)?,
+                    Some(
+                        macc_core::coordinator::phase_diagnostics::current_resume_checks(
+                            registry.find_task(id)?,
+                        )
+                        .to_vec(),
                     )
-                    .cloned()
                 }) {
-                    logs_lines.push(crate::resume_check::line(
-                        &check, theme.good, theme.warn, theme.bad,
-                    ));
+                    for check in &checks {
+                        logs_lines.push(crate::resume_check::line(
+                            check, theme.good, theme.warn, theme.bad,
+                        ));
+                    }
                 }
                 if let Some(reason) = summary
                     .recent_runs

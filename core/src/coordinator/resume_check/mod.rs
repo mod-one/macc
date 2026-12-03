@@ -6,7 +6,7 @@ mod packets;
 mod replay;
 mod verifier;
 pub use packets::DiagnosisSnapshot;
-pub use replay::{replay_at_startup, waiting_check};
+pub use replay::{replay_at_startup, waiting_checks};
 
 use super::decisions::DecisionRef;
 use crate::MaccError;
@@ -109,6 +109,24 @@ pub struct CheckRef {
     pub checked_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_sha256: Option<String>,
+}
+
+/// Old registries stored one nullable `resume_check`; new writers emit a list.
+pub(crate) fn deserialize_refs<'de, D>(deserializer: D) -> Result<Vec<CheckRef>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Refs {
+        Many(Vec<CheckRef>),
+        One(Box<CheckRef>),
+    }
+    Ok(match Option::<Refs>::deserialize(deserializer)? {
+        Some(Refs::Many(refs)) => refs,
+        Some(Refs::One(reference)) => vec![*reference],
+        None => Vec::new(),
+    })
 }
 
 impl CheckRef {

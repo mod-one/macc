@@ -6,6 +6,8 @@ use crate::SaveSubcommands;
 pub(crate) struct CoordinatorArgs {
     /// Coordinator command (run, control-plane-run, dispatch, advance, resume, sync, sync-prd, status, reconcile, block-task, unblock-task, approvals, approve, reject, request-changes, unlock, cleanup, retry-phase, cutover-gate, stop, sessions, validate-transition, validate-runtime-transition, runtime-status-from-event, storage-import, storage-export, events-export, storage-verify, storage-sync, select-ready-task, state-apply-transition, state-set-runtime, state-task-field, state-task-exists, state-counts, state-locks, state-set-merge-pending, state-set-merge-processed, state-increment-retries, state-upsert-slo-warning, state-slo-metric)
     /// Use `prds help` to manage the ordered PRD file queue and visual editor.
+    /// For unblock-task use --task ID with --evidence PROOF, or --instruction TEXT
+    /// to request supervised plan changes without directly unblocking the task.
     #[arg(default_value = "run")]
     pub(crate) command_name: String,
     /// Start the coordinator after a relative delay, for example 30m or 2h

@@ -10,10 +10,17 @@ pub(super) struct Wake {
     pub(super) decisions: BTreeSet<String>,
     #[serde(default)]
     pub(super) operator_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) projection: Option<super::projection::ProjectedWake>,
 }
 
 impl Wake {
     pub(super) fn save(&self, paths: &ProjectPaths) -> Result<()> {
+        let _lock = super::projection::wake_lock(&paths.root)?;
+        self.save_locked(paths)
+    }
+
+    pub(super) fn save_locked(&self, paths: &ProjectPaths) -> Result<()> {
         crate::atomic_write(
             paths,
             &paths.root.join(WAKE),
@@ -44,15 +51,17 @@ impl Wake {
             }
             if matches!(
                 decision.status.as_str(),
-                "resolved" | "superseded" | "awaiting_effects" | "investigating_requested"
-            ) || (continuity::unavailable(&decision) && {
-                let paths = ProjectPaths::from_root(root);
-                let canonical = crate::load_canonical_config(&paths.config_path)?;
-                match canonical.automation.coordinator {
-                    Some(cfg) => continuity::can_continue(root, &cfg)?,
-                    None => false,
-                }
-            }) {
+                "resolved" | "superseded" | "investigating_requested"
+            ) || (decision.status == "awaiting_effects" && !continuity::unavailable(&decision))
+                || (continuity::unavailable(&decision) && {
+                    let paths = ProjectPaths::from_root(root);
+                    let canonical = crate::load_canonical_config(&paths.config_path)?;
+                    match canonical.automation.coordinator {
+                        Some(cfg) => continuity::can_continue(root, &cfg)?,
+                        None => false,
+                    }
+                })
+            {
                 ready.insert(id.clone());
             }
         }
@@ -81,6 +90,7 @@ pub(crate) fn arm_blocked_run(
         reference: CoordinatorConfigResolved::resolve(Some(cfg)).reference_branch,
         decisions,
         operator_requested: false,
+        projection: None,
     };
     // Publish before reading decision status so an answer racing this stop is observed.
     if ticket.decisions.is_empty() {
@@ -103,6 +113,7 @@ pub(crate) fn arm_blocked_run(
 }
 
 pub(crate) fn cancel_wait(root: &Path) -> Result<()> {
+    let _lock = super::projection::wake_lock(root)?;
     let file = root.join(WAKE);
     match std::fs::remove_file(&file) {
         Ok(()) => Ok(()),
@@ -135,6 +146,14 @@ pub(crate) fn wake_after_answer(root: &Path, id: &str) -> Result<Option<String>>
 /// Only a wake bound to the current queue entry can restart it. The supervisor
 /// also retries this check after a crash between the answer and process launch.
 pub fn wake_after_decision(root: &Path) -> Result<Option<String>> {
+    let Some(ticket) = eligible_wake(root)? else {
+        return Ok(None);
+    };
+    let paths = ProjectPaths::from_root(root);
+    resume_queue(&paths, None, Some(&ticket))
+}
+
+pub(super) fn eligible_wake(root: &Path) -> Result<Option<Wake>> {
     let Some(ticket) = Wake::load(root)? else {
         return Ok(None);
     };
@@ -143,6 +162,12 @@ pub fn wake_after_decision(root: &Path) -> Result<Option<String>> {
         return Ok(None);
     }
     let progress = load(root)?;
+    if (!ticket.operator_requested && progress.status == "stopped_by_user")
+        || CoordinatorConfigResolved::resolve(cfg.automation.coordinator.as_ref()).reference_branch
+            != ticket.reference
+    {
+        return Ok(None);
+    }
     if !progress
         .entries
         .get(progress.next)
@@ -151,6 +176,9 @@ pub fn wake_after_decision(root: &Path) -> Result<Option<String>> {
         return Ok(None);
     }
     if running(&ProjectPaths::from_root(root))? {
+        return Ok(None);
+    }
+    if !super::projection::projection_acknowledged(root, &ticket)? {
         return Ok(None);
     }
     if !ticket.operator_requested
@@ -165,6 +193,5 @@ pub fn wake_after_decision(root: &Path) -> Result<Option<String>> {
     {
         return Ok(None);
     }
-    let paths = ProjectPaths::from_root(root);
-    resume_queue(&paths, None, Some(&ticket))
+    Ok(Some(ticket))
 }

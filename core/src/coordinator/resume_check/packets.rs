@@ -9,7 +9,7 @@ use crate::coordinator::{
 };
 use crate::{ProjectPaths, Result};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -176,8 +176,8 @@ impl DiagnosisSnapshot {
         let args = storage_args(config, &CoordinatorEnvConfig::default());
         let mut registry =
             TaskRegistry::from_value(&state::coordinator_state_registry_load(root, &args)?)?;
-        let mut ids = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut packets = Vec::new();
+        let mut groups: BTreeMap<&str, Vec<&Proposal>> = BTreeMap::new();
         for proposal in proposals {
             let original = self.0.get(&proposal.task_id).ok_or_else(|| {
                 error("Task or original PRD contract is absent from the diagnosis snapshot")
@@ -191,11 +191,8 @@ impl DiagnosisSnapshot {
             if proposal.verifier.is_none() {
                 diagnosed["commit"] = serde_json::Value::Null;
             }
-            if !seen.insert(&proposal.task_id) {
-                return Err(error("Duplicate proposed task"));
-            }
             let task = registry
-                .find_task_mut(&proposal.task_id)
+                .find_task(&proposal.task_id)
                 .ok_or_else(|| error("Task disappeared from the active registry"))?;
             let binding = binding::version(root, &prd, task, proposal)?;
             if binding != diagnosed {
@@ -210,24 +207,48 @@ impl DiagnosisSnapshot {
                     .as_ref()
                     .map(|v| dm::evidence_digest(v.script.as_bytes())),
             };
-            let id = save(root, &packet)?;
-            if task
-                .task_runtime
-                .resume_check
-                .as_ref()
-                .is_none_or(|r| r.id != id)
-            {
-                task.task_runtime.resume_check = Some(Box::new(CheckRef {
-                    id: id.clone(),
-                    category: proposal.category,
-                    phase: proposal.phase.clone(),
-                    criterion: proposal.criterion.clone(),
-                    last: None,
-                    checked_at: None,
-                    observation_sha256: None,
-                }));
+            groups.entry(&proposal.task_id).or_default().push(proposal);
+            packets.push(packet);
+        }
+        // Validate the entire batch before writing any packets or registry refs.
+        for (id, proposals) in &groups {
+            binding::coverage(registry.find_task(id).expect("validated task"), proposals)?;
+        }
+        let mut ids = Vec::new();
+        let mut references: BTreeMap<String, Vec<CheckRef>> = BTreeMap::new();
+        for packet in &packets {
+            let id = save(root, packet)?;
+            let proposal = &packet.proposal;
+            let task = registry
+                .find_task(&proposal.task_id)
+                .expect("validated task");
+            let refs = references.entry(proposal.task_id.clone()).or_default();
+            if !refs.iter().any(|r| r.id == id) {
+                refs.push(
+                    task.task_runtime
+                        .resume_checks
+                        .iter()
+                        .find(|r| r.id == id)
+                        .cloned()
+                        .unwrap_or_else(|| CheckRef {
+                            id: id.clone(),
+                            category: proposal.category,
+                            phase: proposal.phase.clone(),
+                            criterion: proposal.criterion.clone(),
+                            last: None,
+                            checked_at: None,
+                            observation_sha256: None,
+                        }),
+                );
             }
             ids.push(id);
+        }
+        for (task_id, refs) in references {
+            registry
+                .find_task_mut(&task_id)
+                .expect("validated task")
+                .task_runtime
+                .resume_checks = refs;
         }
         state::coordinator_state_registry_save(root, &args, &registry.to_value()?)?;
         Ok(ids)

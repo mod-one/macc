@@ -47,6 +47,7 @@ fn explicit_deferral_has_no_fabricated_action_and_does_not_establish_compliance(
         .submit(&plan, request("defer"), "agent:A", "agent", &p)
         .unwrap();
     let mut answer = AnswerInput {
+        response_mode: Some(AnswerMode::Structured),
         text: "Keep observations unverified".into(),
         option: Some("defer".into()),
         ..Default::default()
@@ -99,6 +100,7 @@ fn legacy_completion_still_requires_real_result_and_required_device_field() {
         .submit(&plan, request("complete"), "agent:A", "agent", &p)
         .unwrap();
     let mut input = AnswerInput {
+        response_mode: Some(AnswerMode::Structured),
         text: "yes".into(),
         option: Some("provide".into()),
         ..Default::default()
@@ -119,6 +121,7 @@ fn explicit_fact_mode_and_unknown_or_contradictory_modes_are_checked_natively() 
         .submit(&plan, request("fact"), "agent:A", "agent", &p)
         .unwrap();
     let mut input = AnswerInput {
+        response_mode: Some(AnswerMode::Structured),
         text: "Device exists; not connected".into(),
         fields: BTreeMap::from([
             (RESPONSE_MODE.into(), "confirm_fact".into()),
@@ -227,6 +230,7 @@ fn native_wait_receipt_is_lease_fenced_invocation_scoped_and_survives_late_answe
         d.id
     );
     let answer = AnswerInput {
+        response_mode: Some(AnswerMode::Structured),
         text: "Explicitly defer".into(),
         option: Some("defer".into()),
         ..Default::default()
@@ -305,6 +309,7 @@ fn an_answer_before_the_next_heartbeat_records_a_native_context_refresh() {
             &d.id,
             1,
             &AnswerInput {
+                response_mode: Some(AnswerMode::Structured),
                 text: "Explicitly defer observations".into(),
                 option: Some("defer".into()),
                 ..Default::default()
