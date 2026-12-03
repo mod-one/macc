@@ -1176,12 +1176,7 @@ fn run_reference_branch_preflight(
                 );
                 Ok(())
             } else {
-                Err(MaccError::Validation(format!(
-                    "{}: Reference branch \"{}\" has uncommitted changes.\n\
-                     Commit, stash, discard, or rerun with --allow-dirty-reference.",
-                    preflight::E702,
-                    reference_branch
-                )))
+                Err(MaccError::Validation(preflight::format_report_cli(&report)))
             }
         }
 

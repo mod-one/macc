@@ -1032,7 +1032,7 @@ pub fn status_porcelain_v1(
     };
     let output = run_git_output(
         worktree_path,
-        &["status", "--porcelain=v1", untracked_flag],
+        &["status", "--porcelain=v1", "-z", untracked_flag],
         "status porcelain",
     )?;
     if !output.status.success() {
@@ -1044,11 +1044,31 @@ pub fn status_porcelain_v1(
             ),
         });
     }
-    let entries = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|l| l.len() >= 3)
-        .map(parse_porcelain_v1_line)
-        .collect();
+    let invalid = || MaccError::Git {
+        operation: "status_porcelain".into(),
+        message: "Invalid NUL-delimited Git status path".into(),
+    };
+    let status = std::str::from_utf8(&output.stdout).map_err(|_| invalid())?;
+    let mut records = status.split_terminator('\0');
+    let mut entries = Vec::new();
+    while let Some(record) = records.next() {
+        let path = record
+            .get(3..)
+            .filter(|p| !p.is_empty())
+            .ok_or_else(invalid)?;
+        let xy = record.as_bytes();
+        let original_path = if xy[..2].iter().any(|b| matches!(b, b'R' | b'C')) {
+            Some(records.next().ok_or_else(invalid)?.to_owned())
+        } else {
+            None
+        };
+        entries.push(GitPorcelainEntry {
+            index_status: xy[0] as char,
+            worktree_status: xy[1] as char,
+            path: path.into(),
+            original_path,
+        });
+    }
     Ok(entries)
 }
 
@@ -1058,30 +1078,6 @@ pub struct GitPorcelainEntry {
     pub worktree_status: char,
     pub path: String,
     pub original_path: Option<String>,
-}
-
-fn parse_porcelain_v1_line(line: &str) -> GitPorcelainEntry {
-    let mut chars = line.chars();
-    let index_status = chars.next().unwrap_or(' ');
-    let worktree_status = chars.next().unwrap_or(' ');
-    // skip the space separator
-    let rest = &line[3..];
-    // Renames: "R old -> new" or "old\0new" (v1 uses space-arrow in some modes)
-    if let Some((original, path)) = rest.split_once(" -> ") {
-        GitPorcelainEntry {
-            index_status,
-            worktree_status,
-            path: path.to_string(),
-            original_path: Some(original.to_string()),
-        }
-    } else {
-        GitPorcelainEntry {
-            index_status,
-            worktree_status,
-            path: rest.to_string(),
-            original_path: None,
-        }
-    }
 }
 
 /// Create a local branch at `start_point` (branch name, tag, or rev).

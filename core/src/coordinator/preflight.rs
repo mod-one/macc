@@ -243,7 +243,8 @@ pub fn inspect_reference_branch_preflight(
     }
 
     // Dirty-state check across all worktrees for this branch (spec §7.8)
-    let worktree_paths = worktrees_for_branch(repo_root, reference_branch).unwrap_or_default();
+    let worktree_paths = worktrees_for_branch(repo_root, reference_branch)
+        .map_err(|e| PreflightError::new(E703, e.to_string()))?;
 
     if worktree_paths.is_empty() {
         // Branch not checked out anywhere — clean by definition (spec §7.12)
@@ -261,9 +262,12 @@ pub fn inspect_reference_branch_preflight(
     let mut any_dirty = false;
 
     for wt_path in &worktree_paths {
-        let entries = status_porcelain_v1(wt_path, config.include_untracked).unwrap_or_default();
-        let dirty_entries: Vec<GitStatusEntry> =
-            entries.into_iter().map(GitStatusEntry::from).collect();
+        let mut entries = status_porcelain_v1(wt_path, config.include_untracked)
+            .map_err(|e| PreflightError::new(E703, e.to_string()))?;
+        if let Ok(root) = wt_path.canonicalize() {
+            exclude_projected_prds(&root, reference_branch, &mut entries);
+        }
+        let dirty_entries: Vec<_> = entries.into_iter().map(GitStatusEntry::from).collect();
 
         if !dirty_entries.is_empty() {
             any_dirty = true;
@@ -298,6 +302,32 @@ pub fn inspect_reference_branch_preflight(
         status,
         recommended_action,
     })
+}
+
+/// Leave entries dirty on any uncertainty about their origin or contents.
+fn exclude_projected_prds(root: &Path, branch: &str, entries: &mut Vec<GitPorcelainEntry>) {
+    let candidate = |e: &GitPorcelainEntry| {
+        e.original_path.is_none()
+            && matches!((e.index_status, e.worktree_status), (' ', 'M') | ('?', '?'))
+    };
+    if !entries.iter().any(candidate) {
+        return;
+    }
+    let Ok(Some(store)) = super::decisions::Store::inspect_registered(root) else {
+        return;
+    };
+    let Ok(plans) = store.plans() else { return };
+    entries.retain(|entry| {
+        !candidate(entry)
+            || !plans.iter().any(|plan| {
+                plan.reference_branch == branch
+                    && plan.project_id == store.project_id
+                    && Path::new(&plan.source) == Path::new(&entry.path)
+                    && store
+                        .matches_projected_prd(plan, entry.index_status == '?')
+                        .unwrap_or(false)
+            })
+    });
 }
 
 /// Create the reference branch from the given source (spec §7.6).

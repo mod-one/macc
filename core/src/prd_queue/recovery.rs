@@ -322,6 +322,21 @@ fn resume_queue(
         {
             return Ok(None);
         }
+        // Preserve the durable wake while an unrelated edit blocks startup.
+        // The supervisor can recheck Git at its next tick without launching a child.
+        use crate::coordinator::preflight;
+        let policy = CoordinatorConfigResolved::resolve(Some(cfg)).reference_branch_preflight;
+        if policy.enabled && policy.dirty_policy == preflight::DirtyReferencePolicy::Block {
+            let report = preflight::inspect_reference_branch_preflight(
+                &paths.root,
+                &expected.reference,
+                &policy,
+            )
+            .map_err(|e| invalid(e.to_string()))?;
+            if report.status == preflight::ReferencePreflightStatus::Dirty {
+                return Err(invalid(preflight::format_report_cli(&report)));
+            }
+        }
         if expected.operator_requested {
             cancel_wait(&paths.root)?;
         }

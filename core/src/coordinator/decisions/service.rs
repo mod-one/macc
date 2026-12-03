@@ -1365,17 +1365,20 @@ impl Store {
                 sql(self.db.execute("INSERT INTO outbox(plan_id,kind,payload) SELECT ?1,'graph',?2 WHERE NOT EXISTS(SELECT 1 FROM outbox WHERE plan_id=?1 AND applied=0)",rusqlite::params![plan.id,encode(&plan)?]))?;
             }
         }
-        let pending: Vec<(i64, String)> = {
+        let mut pending: std::collections::VecDeque<(i64, String)> = {
             let mut stmt = sql(self
                 .db
                 .prepare("SELECT id,plan_id FROM outbox WHERE applied=0 AND (?1 IS NULL OR plan_id=?1) ORDER BY id"))?;
             let rows = sql(stmt.query_map([selected_plan], |r| Ok((r.get(0)?, r.get(1)?))))?;
             rows.map(sql).collect::<Result<_>>()?
         };
-        for (id, plan_id) in pending {
+        while let Some((id, plan_id)) = pending.pop_front() {
             let tx = sql(self
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate))?;
+            let Some(intent) = super::projection_write::pending_intent(&tx, id)? else {
+                continue; // Another projector already acknowledged this item.
+            };
             let mut plan: Plan = decode(&sql(tx.query_row(
                 "SELECT payload FROM plans WHERE id=?1",
                 [&plan_id],
@@ -1415,9 +1418,24 @@ impl Store {
             }
             let projected_bytes = match bytes {
                 Some(bytes) if !needs_write => bytes,
-                _ => {
+                previous => {
                     let bytes =
                         serde_json::to_vec_pretty(&plan.graph).map_err(|e| error(e.to_string()))?;
+                    let write = super::projection_write::intent(
+                        &tx,
+                        root,
+                        &plan,
+                        previous.as_deref(),
+                        &bytes,
+                    )?;
+                    if intent != write {
+                        // Persist provenance before touching the file. Re-read the plan
+                        // and the previous file under the next transaction before writing.
+                        sql(tx.execute("UPDATE outbox SET payload=json_set(payload,'$.write_intent',json(?2)) WHERE id=?1", rusqlite::params![id, encode(&write)?]))?;
+                        sql(tx.commit())?;
+                        pending.push_front((id, plan_id));
+                        continue;
+                    }
                     crate::atomic_write(&paths, &target, &bytes)?;
                     bytes
                 }
@@ -1430,7 +1448,7 @@ impl Store {
                 &tx,
                 &plan.id,
                 "graph.projection.rebuilt",
-                &json!({"version":plan.graph_version}),
+                &json!({"version":plan.graph_version, "write": intent}),
             )?;
             sql(tx.commit())?;
         }

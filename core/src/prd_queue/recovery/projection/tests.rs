@@ -363,3 +363,112 @@ fn retained_revision_wakes_another_waiting_prd_only_after_native_projection() {
     assert_eq!(restored.find_task("VERIFY").unwrap().state, "todo");
     assert_eq!(load(root).unwrap().continuity.parked[&1], active);
 }
+
+fn git(root: &Path, args: &[&str]) {
+    let output = crate::git::run_git_output_mapped(root, args, "test").unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn commit_base(root: &Path, tracked: &[&str]) {
+    std::fs::write(root.join(".gitignore"), "/.macc/\n").unwrap();
+    git(root, &["add", ".gitignore"]);
+    if !tracked.is_empty() {
+        git(root, &[&["add", "--"][..], tracked].concat());
+    }
+    git(root, &["commit", "-qm", "base"]);
+}
+
+#[test]
+fn decision_projection_passes_git_preflight_and_user_edits_keep_the_wake() {
+    use crate::coordinator::preflight::{
+        inspect_reference_branch_preflight, ReferencePreflightStatus,
+    };
+    let (temp, mut store, plan, decision) = fixture();
+    let root = temp.path();
+    commit_base(root, &["a.json"]);
+    let inspect = || inspect_reference_branch_preflight(root, "main", &Default::default()).unwrap();
+    approve(root, &mut store, &decision);
+    store.project_selected(root, Some(&plan.id)).unwrap();
+    let file = root.join("a.json");
+    let bytes = std::fs::read(&file).unwrap();
+    assert_eq!(inspect().status, ReferencePreflightStatus::Clean);
+    assert!(!crate::git::status_porcelain_v1(root, true)
+        .unwrap()
+        .is_empty());
+    assert!(super::super::wake::eligible_wake(root).unwrap().is_some());
+
+    let other = root.join("other -> a.json");
+    std::fs::write(&other, &bytes).unwrap();
+    let blocked = super::super::wake::wake_after_decision(root)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        blocked.contains("E702") && blocked.contains("other -> a.json"),
+        "{blocked}"
+    );
+    assert!(Wake::load(root).unwrap().is_some());
+    std::fs::remove_file(other).unwrap();
+
+    let mut edited = bytes.clone();
+    edited.push(b'\n');
+    std::fs::write(&file, edited).unwrap();
+    assert_eq!(inspect().status, ReferencePreflightStatus::Dirty);
+    std::fs::write(&file, bytes).unwrap();
+    git(root, &["add", "--", "a.json"]);
+    assert_eq!(inspect().status, ReferencePreflightStatus::Dirty);
+    git(root, &["reset", "-q", "HEAD", "--", "a.json"]);
+    assert_eq!(inspect().status, ReferencePreflightStatus::Clean);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(inspect().status, ReferencePreflightStatus::Dirty);
+    }
+}
+
+#[test]
+fn approving_a_graph_already_on_disk_does_not_claim_a_user_edit() {
+    use crate::coordinator::preflight::{
+        inspect_reference_branch_preflight, ReferencePreflightStatus,
+    };
+    let (temp, mut store, plan, decision) = fixture();
+    let root = temp.path();
+    commit_base(root, &["a.json"]);
+    let revised = approve(root, &mut store, &decision);
+    std::fs::write(
+        root.join("a.json"),
+        serde_json::to_vec_pretty(&revised.graph).unwrap(),
+    )
+    .unwrap();
+    store.project_selected(root, Some(&plan.id)).unwrap();
+    assert_eq!(
+        inspect_reference_branch_preflight(root, "main", &Default::default())
+            .unwrap()
+            .status,
+        ReferencePreflightStatus::Dirty
+    );
+}
+
+#[test]
+fn projection_only_claims_untracked_prds_it_created() {
+    use crate::coordinator::preflight::{
+        inspect_reference_branch_preflight, ReferencePreflightStatus,
+    };
+    for created in [false, true] {
+        let (temp, mut store, plan, decision) = fixture();
+        let root = temp.path();
+        commit_base(root, &[]);
+        if created {
+            std::fs::remove_file(root.join("a.json")).unwrap();
+            store.project_selected(root, Some(&plan.id)).unwrap();
+        }
+        approve(root, &mut store, &decision);
+        store.project_selected(root, Some(&plan.id)).unwrap();
+        let report = inspect_reference_branch_preflight(root, "main", &Default::default()).unwrap();
+        assert_eq!(report.status == ReferencePreflightStatus::Clean, created);
+    }
+}

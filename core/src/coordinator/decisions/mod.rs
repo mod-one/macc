@@ -28,6 +28,7 @@ mod intake;
 mod investigation;
 mod observed_condition;
 pub use intake::validate_initial_requests;
+mod projection_write;
 mod promotion;
 pub(crate) use promotion::{guard_prd_promotion, promotion_destination};
 mod interaction;
