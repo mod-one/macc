@@ -28,6 +28,8 @@ mod intake;
 mod investigation;
 mod observed_condition;
 pub use intake::validate_initial_requests;
+mod projection_git;
+pub(crate) use projection_git::{reference_source, PublishedPrd};
 mod projection_write;
 mod promotion;
 pub(crate) use promotion::{guard_prd_promotion, promotion_destination};

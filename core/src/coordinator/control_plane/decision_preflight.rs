@@ -124,6 +124,7 @@ mod tests {
             &BTreeMap::new(),
         )
         .unwrap();
+        let worktrees_before = crate::git::worktree_list_porcelain(tmp.path()).unwrap();
         assert!(!ready(tmp.path(), &mut registry, "B").unwrap());
         let tasks = registry["tasks"].as_array().unwrap();
         let task = tasks.iter().find(|t| t["id"] == "B").unwrap();
@@ -139,6 +140,9 @@ mod tests {
             4
         );
         assert!(task["task_runtime"]["claim_id"].is_null());
-        assert!(!tmp.path().join(".macc/worktree").exists());
+        assert_eq!(
+            crate::git::worktree_list_porcelain(tmp.path()).unwrap(),
+            worktrees_before
+        );
     }
 }

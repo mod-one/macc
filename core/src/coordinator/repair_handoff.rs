@@ -30,12 +30,12 @@ pub(super) fn git(path: &Path, args: &[&str]) -> Result<String> {
 /// Successful reconciliation keeps the branch and leaves unfinished work uncommitted.
 pub fn reconcile(root: &Path, task: &Task, reference: &str) -> Result<String> {
     let _roles = super::worktree_roles::lock(root)?;
-    reconcile_inner(root, task, reference, None, |_| Ok(()))
+    reconcile_inner(root, task, reference, None, None, |_| Ok(()))
 }
 
 /// Supported recovery used by coordinator sync, unblock and supervisor repair.
 pub fn reconcile_task(root: &Path, task: &mut Task, reference: &str) -> Result<String> {
-    reconcile_task_from(root, task, reference, None, |_| Ok(()))
+    reconcile_task_from(root, task, reference, None, None, |_| Ok(()))
 }
 
 pub(super) fn reconcile_task_from(
@@ -43,11 +43,19 @@ pub(super) fn reconcile_task_from(
     task: &mut Task,
     reference: &str,
     expected_head: Option<&str>,
+    published_prd: Option<&super::decisions::PublishedPrd>,
     before_checkout: impl FnOnce(&str) -> Result<()>,
 ) -> Result<String> {
     let _locks = super::worktree_roles::retained_locks(root, task)?;
     super::worktree_recovery::recover_reserved(root, task)?;
-    reconcile_inner(root, task, reference, expected_head, before_checkout)
+    reconcile_inner(
+        root,
+        task,
+        reference,
+        expected_head,
+        published_prd,
+        before_checkout,
+    )
 }
 
 fn reconcile_inner(
@@ -55,6 +63,7 @@ fn reconcile_inner(
     task: &Task,
     reference: &str,
     expected_head: Option<&str>,
+    published_prd: Option<&super::decisions::PublishedPrd>,
     before_checkout: impl FnOnce(&str) -> Result<()>,
 ) -> Result<String> {
     let path = task.worktree_path().map(Path::new).ok_or_else(|| {
@@ -110,6 +119,11 @@ fn reconcile_inner(
         root,
         &["rev-parse", "--verify", &format!("refs/heads/{reference}")],
     )?;
+    if let Some(prd) = published_prd {
+        if head != target && prd.is_only_reference_change(root, &head, &target)? {
+            return Ok(head);
+        }
+    }
     let tree = crate::git::worktree_content_tree(path)?;
     let index_tree = git(path, &["write-tree"])?;
     let snapshot = git(

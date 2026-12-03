@@ -1361,7 +1361,10 @@ impl Store {
             .into_iter()
             .filter(|p| selected_plan.is_none_or(|id| p.id == id))
         {
-            if plan.reference_branch == reference && !root.join(&plan.source).exists() {
+            if plan.reference_branch == reference
+                && !root.join(&plan.source).exists()
+                && super::projection_git::reference_source(root, &plan)?.is_none()
+            {
                 sql(self.db.execute("INSERT INTO outbox(plan_id,kind,payload) SELECT ?1,'graph',?2 WHERE NOT EXISTS(SELECT 1 FROM outbox WHERE plan_id=?1 AND applied=0)",rusqlite::params![plan.id,encode(&plan)?]))?;
             }
         }
@@ -1376,7 +1379,14 @@ impl Store {
             let tx = sql(self
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate))?;
-            let Some(intent) = super::projection_write::pending_intent(&tx, id)? else {
+            let Some(payload) = sql(tx
+                .query_row(
+                    "SELECT payload FROM outbox WHERE id=?1 AND applied=0",
+                    [id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional())?
+            else {
                 continue; // Another projector already acknowledged this item.
             };
             let mut plan: Plan = decode(&sql(tx.query_row(
@@ -1387,13 +1397,7 @@ impl Store {
             if plan.reference_branch != reference {
                 continue;
             }
-            let paths = ProjectPaths::from_root(root);
-            let target = super::graph::projection_path(root, &plan.source)?;
-            let bytes = match std::fs::read(&target) {
-                Ok(bytes) => Some(bytes),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(error(format!("Cannot read {}: {e}", target.display()))),
-            };
+            let bytes = super::projection_git::reference_source(root, &plan)?;
             let mut needs_write = true;
             if let Some(bytes) = bytes.as_deref() {
                 let disk: Value =
@@ -1416,29 +1420,43 @@ impl Store {
                     }
                 }
             }
-            let projected_bytes = match bytes {
-                Some(bytes) if !needs_write => bytes,
-                previous => {
-                    let bytes =
-                        serde_json::to_vec_pretty(&plan.graph).map_err(|e| error(e.to_string()))?;
-                    let write = super::projection_write::intent(
-                        &tx,
-                        root,
-                        &plan,
-                        previous.as_deref(),
-                        &bytes,
-                    )?;
-                    if intent != write {
-                        // Persist provenance before touching the file. Re-read the plan
-                        // and the previous file under the next transaction before writing.
-                        sql(tx.execute("UPDATE outbox SET payload=json_set(payload,'$.write_intent',json(?2)) WHERE id=?1", rusqlite::params![id, encode(&write)?]))?;
-                        sql(tx.commit())?;
-                        pending.push_front((id, plan_id));
-                        continue;
-                    }
-                    crate::atomic_write(&paths, &target, &bytes)?;
-                    bytes
+            let payload: Value = decode(&payload)?;
+            let mut publication: Option<super::projection_git::Publication> =
+                serde_json::from_value(payload["publication"].clone())
+                    .map_err(|e| error(e.to_string()))?;
+            if publication
+                .as_ref()
+                .is_some_and(|p| p.version() != plan.graph_version)
+            {
+                // A newer approved graph supersedes this attempt. Preserve the old
+                // editor and candidate SHA for inspection; never publish stale work.
+                event(
+                    &tx,
+                    &plan.id,
+                    "graph.publication.superseded",
+                    &payload["publication"],
+                )?;
+                sql(tx.execute(
+                    "UPDATE outbox SET payload=json_remove(payload,'$.publication') WHERE id=?1",
+                    [id],
+                ))?;
+                publication = None;
+            }
+            let (projected_bytes, git_commit) = match super::projection_git::advance(
+                root,
+                &plan,
+                bytes,
+                needs_write,
+                publication,
+            )? {
+                super::projection_git::Step::Pending(editor) => {
+                    sql(tx.execute("UPDATE outbox SET payload=json_set(payload,'$.publication',json(?2)) WHERE id=?1",
+                        rusqlite::params![id, encode(&editor)?]))?;
+                    sql(tx.commit())?;
+                    pending.push_front((id, plan_id));
+                    continue;
                 }
+                super::projection_git::Step::Published(bytes, commit) => (bytes, commit),
             };
             crate::prd_queue::plan_registry::project_registry(root, &plan, &projected_bytes)?;
             plan.projected_version = plan.graph_version;
@@ -1448,7 +1466,7 @@ impl Store {
                 &tx,
                 &plan.id,
                 "graph.projection.rebuilt",
-                &json!({"version":plan.graph_version, "write": intent}),
+                &json!({"version":plan.graph_version, "git_commit": git_commit, "write": payload["write_intent"]}),
             )?;
             sql(tx.commit())?;
         }

@@ -37,6 +37,8 @@ pub(super) fn fixture() -> (tempfile::TempDir, Store, Plan, TaskRegistry, Policy
     std::fs::write(root.join(".macc/macc.yaml"), cfg.to_yaml().unwrap()).unwrap();
     let graph = json!({"tasks":[{"id":"A","title":"Implementation","dependencies":[]},{"id":"B","dependencies":["A"]},{"id":"C","dependencies":[]}]});
     std::fs::write(root.join("prd.json"), serde_json::to_vec(&graph).unwrap()).unwrap();
+    git(root, &["add", "prd.json"]);
+    git(root, &["commit", "-qm", "Initial PRD"]);
     let reg = TaskRegistry::from_value(&json!({"tasks":graph["tasks"]})).unwrap();
     let mut store = Store::open(root).unwrap();
     let plan = store
@@ -352,8 +354,6 @@ fn out_of_band_prd_is_not_overwritten_by_recovery() {
 #[test]
 fn linked_worktrees_share_authority_but_distinct_plan_scopes() {
     let (tmp, mut store, plan, reg, _) = fixture();
-    git(tmp.path(), &["add", "prd.json"]);
-    git(tmp.path(), &["commit", "-m", "baseline"]);
     let other = tmp.path().join("linked");
     git(
         tmp.path(),
@@ -649,6 +649,17 @@ fn operator_reconciliation_requires_the_inspected_disk_digest_and_preserves_orig
     let next = store
         .reconcile_projection(tmp.path(), &p, &digest(&disk), "Human")
         .unwrap();
+    // The operator's competing edit is recorded by the journal and stays on
+    // disk until the operator explicitly releases it for Git publication.
+    assert!(store.project(tmp.path()).is_err());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(tmp.path().join("prd.json")).unwrap()
+        )
+        .unwrap(),
+        disk
+    );
+    git(tmp.path(), &["restore", "--", "prd.json"]);
     store.project(tmp.path()).unwrap();
     assert_eq!(next.graph["tasks"][0]["title"], "Accepted title");
     assert!(store
@@ -1444,8 +1455,7 @@ fn signed_transport_enrolls_empty_clone_and_rejects_tampering_or_rollback() {
 #[test]
 fn signature_verifier_checks_exact_payload_principal_and_namespace() {
     let (tmp, s, _, _, _) = fixture();
-    git(tmp.path(), &["add", "prd.json"]);
-    git(tmp.path(), &["commit", "-m", "subject"]);
+
     let keys = tempfile::tempdir().unwrap();
     let (key, signers) = signing_key(keys.path());
     let bundle = s.sign_archive(&key, "operator@example.test").unwrap();

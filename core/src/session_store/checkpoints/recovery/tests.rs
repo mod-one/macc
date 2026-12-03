@@ -22,6 +22,8 @@ pub(crate) fn setup() -> (tempfile::TempDir, String, ContextRequest) {
     let root = tmp.path();
     let prd = root.join("prd.json");
     std::fs::copy(root.join("worktree.prd.json"), &prd).unwrap();
+    git(root, &["add", "prd.json"]);
+    git(root, &["commit", "-qm", "Initial PRD"]);
     crate::save_canonical_config(
         &crate::ProjectPaths::from_root(root),
         &crate::config::CanonicalConfig::default(),

@@ -146,6 +146,7 @@ fn check_task(
                 &mut next,
                 &branch,
                 Some(&original),
+                None,
                 |base| {
                     // Persist every successor before Git moves the retained branch.
                     for (packet, reference) in packets.iter_mut().zip(refs.iter()) {

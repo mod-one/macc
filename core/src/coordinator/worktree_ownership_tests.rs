@@ -246,7 +246,9 @@ fn unsupported_collision_is_task_local_and_never_resets_or_requeues_implementati
     git(&path, &["add", "different.txt"]).unwrap();
     git(&path, &["commit", "-qm", "unrelated detached change"]).unwrap();
     let before = snapshot(&path);
-    assert!(super::super::retained_reconciliation::reconcile(root, &mut task, "main").is_none());
+    assert!(
+        super::super::retained_reconciliation::reconcile(root, &mut task, "main", None).is_none()
+    );
     assert_eq!(task.state, "blocked");
     assert_eq!(task.task_runtime.current_phase.as_deref(), Some("merge"));
     assert_eq!(task.task_runtime.last_error_code.as_deref(), Some("E901"));

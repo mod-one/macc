@@ -69,6 +69,7 @@ pub fn sync(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Result<()> 
     store.reevaluate_pending(&plan, &p)?;
     plan = store.plan(&plan.id)?;
     store.project(root)?;
+    let published_prd = PublishedPrd::for_plan(&store, &plan)?;
     let decisions = store.applicable_decisions(&plan)?;
     registry
         .extra
@@ -125,7 +126,10 @@ pub fn sync(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Result<()> 
                         && task.has_worktree_attached()
                     {
                         let Some(base) = crate::coordinator::retained_reconciliation::reconcile(
-                            root, task, &reference,
+                            root,
+                            task,
+                            &reference,
+                            published_prd.as_ref(),
                         ) else {
                             continue;
                         };
@@ -231,9 +235,12 @@ pub fn sync(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Result<()> 
                 .extra
                 .insert("context_refresh_revision".into(), revision);
             if task.has_worktree_attached() {
-                let Some(base) =
-                    crate::coordinator::retained_reconciliation::reconcile(root, task, &reference)
-                else {
+                let Some(base) = crate::coordinator::retained_reconciliation::reconcile(
+                    root,
+                    task,
+                    &reference,
+                    published_prd.as_ref(),
+                ) else {
                     continue;
                 };
                 task.task_runtime.extra.insert(crate::coordinator::repair_handoff::RESUME_KEY.into(),json!({"base":base,"evidence":"Durable decision resolved; resume with current context"}));

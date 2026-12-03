@@ -188,7 +188,9 @@ pub fn project_registry(root: &Path, plan: &Plan, projected_bytes: &[u8]) -> Res
     let source = source_path(root, &plan.source)?;
     let graph: Value =
         serde_json::from_slice(projected_bytes).map_err(|e| invalid(e.to_string()))?;
-    if dm::digest(&graph) != plan.source_digest || super::read(&source)? != projected_bytes {
+    if dm::digest(&graph) != plan.source_digest
+        || dm::reference_source(root, plan)?.as_deref() != Some(projected_bytes)
+    {
         return Err(invalid(
             "Plan projection changed before its runtime could be updated",
         ));

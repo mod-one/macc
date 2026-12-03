@@ -79,6 +79,15 @@ fn fixture() -> (tempfile::TempDir, Store, Plan, Plan) {
         plans.push(plan);
         registries.push(registry);
     }
+    for args in [
+        vec!["add", "a.json", "b.json"],
+        vec!["commit", "-qm", "Initial PRDs"],
+    ] {
+        assert!(crate::git::run_git_output_mapped(root, &args, "fixture")
+            .unwrap()
+            .status
+            .success());
+    }
     let mut progress = Progress {
         entries,
         next: 1,

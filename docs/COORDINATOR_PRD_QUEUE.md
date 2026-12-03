@@ -45,6 +45,10 @@ For manually integrated work with an outstanding external qualification, `sync` 
 
 After confirmation, run `macc coordinator sync`. The revision preserves the edited file's formatting. Existing delivery and task-state guards still apply. Use `prds reset` for queue progress and fresh task IDs for new contracts.
 
+### PRD changes written by an approved decision
+
+MACC commits the approved PRD in a dedicated editor worktree and integrates that commit into the configured local reference branch. The decision journal records the editor commit SHA. When a local edit prevents publication, preserve the edit and resolve the conflict, then run `macc decisions recover`. Recovery reuses the recorded commit and verifies the PRD contents before acknowledging the revision.
+
 ## History and diagnostics
 
 Before automatic transitions and explicit resets, MACC writes a UUID generation under `.macc/state/prd-queue-history/`: previous progress, current registry, available per-PRD completion/transition registries and transition metadata. Completed-index files can then be reused by the next series without overwriting the archived proofs. Existing external delivery dependencies are preserved. Referenced commit identities and worktree metadata remain in the snapshots; this operation never resets files, deletes branches or performs a merge.

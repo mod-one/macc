@@ -5,8 +5,16 @@ pub(crate) fn reconcile(
     root: &std::path::Path,
     task: &mut Task,
     reference: &str,
+    published_prd: Option<&super::decisions::PublishedPrd>,
 ) -> Option<String> {
-    match super::repair_handoff::reconcile_task(root, task, reference) {
+    match super::repair_handoff::reconcile_task_from(
+        root,
+        task,
+        reference,
+        None,
+        published_prd,
+        |_| Ok(()),
+    ) {
         Ok(base) => {
             task.task_runtime
                 .extra

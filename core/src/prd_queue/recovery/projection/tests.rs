@@ -39,6 +39,7 @@ fn fixture() -> (tempfile::TempDir, Store, Plan, decisions::Decision) {
     let graph = json!({"tasks":[{"id":"A","title":"Implement feasible work"}]});
     let bytes = serde_json::to_vec_pretty(&graph).unwrap();
     std::fs::write(root.join("a.json"), &bytes).unwrap();
+    commit_base(root, &["a.json"]);
     let mut registry = TaskRegistry::from_value(&graph).unwrap();
     registry.tasks[0].state = "blocked".into();
     let mut store = Store::open(root).unwrap();
@@ -389,14 +390,13 @@ fn decision_projection_passes_git_preflight_and_user_edits_keep_the_wake() {
     };
     let (temp, mut store, plan, decision) = fixture();
     let root = temp.path();
-    commit_base(root, &["a.json"]);
     let inspect = || inspect_reference_branch_preflight(root, "main", &Default::default()).unwrap();
     approve(root, &mut store, &decision);
     store.project_selected(root, Some(&plan.id)).unwrap();
     let file = root.join("a.json");
     let bytes = std::fs::read(&file).unwrap();
     assert_eq!(inspect().status, ReferencePreflightStatus::Clean);
-    assert!(!crate::git::status_porcelain_v1(root, true)
+    assert!(crate::git::status_porcelain_v1(root, true)
         .unwrap()
         .is_empty());
     assert!(super::super::wake::eligible_wake(root).unwrap().is_some());
@@ -417,8 +417,8 @@ fn decision_projection_passes_git_preflight_and_user_edits_keep_the_wake() {
     edited.push(b'\n');
     std::fs::write(&file, edited).unwrap();
     assert_eq!(inspect().status, ReferencePreflightStatus::Dirty);
-    std::fs::write(&file, bytes).unwrap();
     git(root, &["add", "--", "a.json"]);
+    std::fs::write(&file, bytes).unwrap();
     assert_eq!(inspect().status, ReferencePreflightStatus::Dirty);
     git(root, &["reset", "-q", "HEAD", "--", "a.json"]);
     assert_eq!(inspect().status, ReferencePreflightStatus::Clean);
@@ -437,7 +437,6 @@ fn approving_a_graph_already_on_disk_does_not_claim_a_user_edit() {
     };
     let (temp, mut store, plan, decision) = fixture();
     let root = temp.path();
-    commit_base(root, &["a.json"]);
     let revised = approve(root, &mut store, &decision);
     std::fs::write(
         root.join("a.json"),
@@ -454,21 +453,133 @@ fn approving_a_graph_already_on_disk_does_not_claim_a_user_edit() {
 }
 
 #[test]
-fn projection_only_claims_untracked_prds_it_created() {
-    use crate::coordinator::preflight::{
-        inspect_reference_branch_preflight, ReferencePreflightStatus,
-    };
+fn projection_preserves_an_existing_untracked_prd_and_publishes_a_new_file() {
     for created in [false, true] {
         let (temp, mut store, plan, decision) = fixture();
         let root = temp.path();
-        commit_base(root, &[]);
+        git(root, &["rm", "--cached", "a.json"]);
+        git(root, &["commit", "-qm", "Stop tracking PRD"]);
         if created {
             std::fs::remove_file(root.join("a.json")).unwrap();
             store.project_selected(root, Some(&plan.id)).unwrap();
         }
-        approve(root, &mut store, &decision);
+        let revised = approve(root, &mut store, &decision);
+        let projected = store.project_selected(root, Some(&plan.id));
+        if created {
+            projected.unwrap();
+            let content =
+                crate::git::run_git_output_mapped(root, &["show", "main:a.json"], "test").unwrap();
+            assert_eq!(
+                content.stdout,
+                serde_json::to_vec_pretty(&revised.graph).unwrap()
+            );
+        } else {
+            assert!(projected.unwrap_err().to_string().contains("Git baseline"));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(
+                    &std::fs::read(root.join("a.json")).unwrap()
+                )
+                .unwrap(),
+                plan.graph
+            );
+        }
+    }
+}
+
+#[test]
+fn editor_commit_survives_blocked_merge_and_replay_on_an_advanced_reference() {
+    let (temp, mut store, plan, decision) = fixture();
+    let root = temp.path();
+    let file = root.join("a.json");
+    let original = std::fs::read(&file).unwrap();
+    let base = crate::git::head_commit(root).unwrap();
+    let revised = approve(root, &mut store, &decision);
+
+    // Independent index change blocks publication while the source still
+    // matches the accepted graph. Neither index entry may enter the PRD commit.
+    std::fs::write(&file, b"staged operator version").unwrap();
+    std::fs::write(root.join("notes"), "operator work").unwrap();
+    git(root, &["add", "notes", "a.json"]);
+    std::fs::write(&file, &original).unwrap();
+    let failed = store.project_selected(root, Some(&plan.id)).unwrap_err();
+    assert!(failed.to_string().contains("retained"), "{failed}");
+    assert_eq!(crate::git::head_commit(root).unwrap(), base);
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    assert!(store.plan(&plan.id).unwrap().projected_version < revised.graph_version);
+
+    let refs = crate::git::run_git_output_mapped(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads/macc/prd/",
+        ],
+        "editor branch",
+    )
+    .unwrap();
+    let branch = std::str::from_utf8(&refs.stdout).unwrap().trim();
+    let editors = crate::git::worktrees_for_branch(root, branch).unwrap();
+    assert_eq!(editors.len(), 1);
+    assert!(editors[0].starts_with(root.join(".macc/worktree")));
+    let sha = crate::git::head_commit(&editors[0]).unwrap();
+    let diff = crate::git::run_git_output_mapped(
+        root,
+        &["diff", "--name-only", &base, &sha],
+        "check editor commit",
+    )
+    .unwrap();
+    assert_eq!(diff.stdout, b"a.json\n");
+    git(root, &["reset", "-q", "HEAD", "--", "a.json"]);
+    git(root, &["commit", "-qm", "Independent work on reference"]);
+    drop(store);
+    let mut store = Store::open(root).unwrap();
+    // A task can already own integration scratch when it checks its decision receipt.
+    let _task_merge =
+        crate::coordinator::integration::IntegrationWorktree::acquire(root, "main").unwrap();
+    store.project_selected(root, Some(&plan.id)).unwrap();
+    let published = crate::git::head_commit(root).unwrap();
+    assert!(crate::git::merge_base_is_ancestor(root, &sha, &published).unwrap());
+    assert_eq!(
+        std::fs::read(file).unwrap(),
+        serde_json::to_vec_pretty(&revised.graph).unwrap()
+    );
+    assert_eq!(std::fs::read(root.join("notes")).unwrap(), b"operator work");
+    assert!(store
+        .events(&plan.id)
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "graph.projection.rebuilt" && e["payload"]["git_commit"] == sha));
+    store.project_selected(root, Some(&plan.id)).unwrap();
+    assert_eq!(crate::git::head_commit(root).unwrap(), published);
+}
+
+#[test]
+fn publication_updates_the_reference_and_preserves_a_different_primary_branch() {
+    for linked in [false, true] {
+        let (temp, mut store, plan, decision) = fixture();
+        let root = temp.path();
+        let revised = approve(root, &mut store, &decision);
+        git(root, &["switch", "-qc", "operator"]);
+        let holder = root.join(".macc/worktree/reference");
+        if linked {
+            git(root, &["worktree", "add", holder.to_str().unwrap(), "main"]);
+        }
+        let base = crate::git::head_commit(root).unwrap();
+        std::fs::write(root.join("a.json"), b"operator's unfinished edit").unwrap();
         store.project_selected(root, Some(&plan.id)).unwrap();
-        let report = inspect_reference_branch_preflight(root, "main", &Default::default()).unwrap();
-        assert_eq!(report.status == ReferencePreflightStatus::Clean, created);
+
+        assert_eq!(crate::git::head_commit(root).unwrap(), base);
+        assert_eq!(
+            std::fs::read(root.join("a.json")).unwrap(),
+            b"operator's unfinished edit"
+        );
+        let expected = serde_json::to_vec_pretty(&revised.graph).unwrap();
+        let published =
+            crate::git::run_git_output_mapped(root, &["show", "main:a.json"], "reference PRD")
+                .unwrap();
+        assert_eq!(published.stdout, expected);
+        if linked {
+            assert_eq!(std::fs::read(holder.join("a.json")).unwrap(), expected);
+        }
     }
 }

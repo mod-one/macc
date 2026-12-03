@@ -1,16 +1,9 @@
 //! Evidence for native PRD writes. Importing or acknowledging a file that
 //! already agrees with a plan does not establish that MACC wrote its bytes.
 use super::{graph::projection_path, store::*, *};
-use rusqlite::{Connection, OptionalExtension};
-use serde_json::{json, Value};
+use rusqlite::OptionalExtension;
+use serde_json::Value;
 use std::path::Path;
-
-pub(super) fn pending_intent(db: &Connection, id: i64) -> crate::Result<Option<Value>> {
-    sql(db.query_row(
-        "SELECT coalesce(json_extract(payload,'$.write_intent'),'null') FROM outbox WHERE id=?1 AND applied=0",
-        [id], |r| r.get::<_, String>(0),
-    ).optional())?.map(|text| decode(&text)).transpose()
-}
 
 // Bind the exception to the unmodified index entry (mode and blob). A later
 // checkout of a different version of this same PRD must get its own review.
@@ -39,36 +32,6 @@ fn index_entry(root: &Path, path: &str) -> Option<String> {
         .strip_suffix('\0')?;
     let (entry, name) = record.split_once('\t')?;
     (Path::new(name) == Path::new(path) && entry.ends_with(" 0")).then(|| entry.to_owned())
-}
-
-pub(super) fn intent(
-    db: &Connection,
-    root: &Path,
-    plan: &Plan,
-    previous: Option<&[u8]>,
-    bytes: &[u8],
-) -> crate::Result<Value> {
-    let directory = root.canonicalize().map_err(|e| error(e.to_string()))?;
-    let index = index_entry(root, &plan.source);
-    let created = match previous {
-        None => true,
-        Some(before) if index.as_deref() == Some("") => {
-            // Carry ownership across revisions only while the previous bytes
-            // still match a file that MACC originally created in this checkout.
-            sql(db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM events WHERE plan_id=?1 AND kind='graph.projection.rebuilt'
-                    AND json_extract(payload,'$.write.root')=?2 AND json_extract(payload,'$.write.created')=1
-                    AND json_extract(payload,'$.write.index')='' AND json_extract(payload,'$.write.sha256')=?3)",
-                rusqlite::params![plan.id, directory.to_str(), evidence_digest(before)], |r| r.get(0),
-            ))?
-        }
-        Some(_) => false,
-    };
-    Ok(json!({
-        "root": directory, "source": plan.source, "reference": plan.reference_branch,
-        "version": plan.graph_version, "sha256": evidence_digest(bytes),
-        "index": index, "created": created
-    }))
 }
 
 impl Store {
