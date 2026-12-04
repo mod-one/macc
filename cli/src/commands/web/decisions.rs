@@ -33,6 +33,8 @@ pub(super) enum Mutation {
         #[serde(default)]
         response_mode: Option<dm::AnswerMode>,
         #[serde(default)]
+        instruction_scope: dm::InstructionScope,
+        #[serde(default)]
         advisory: bool,
         #[serde(default)]
         apply_patch: bool,
@@ -57,6 +59,8 @@ pub(super) enum Mutation {
     UnblockInstruction {
         task_id: String,
         instruction: String,
+        #[serde(default)]
+        instruction_scope: dm::InstructionScope,
         #[serde(default)]
         evidence: String,
     },
@@ -147,6 +151,7 @@ pub(super) async fn mutate(
         if let Mutation::UnblockInstruction {
             task_id,
             instruction,
+            instruction_scope,
             evidence,
         } = action
         {
@@ -163,7 +168,7 @@ pub(super) async fn mutate(
                     "This task ID also exists in another PRD. Unblock instructions currently support only unambiguous active-plan tasks; a retained-plan selector is not available. Open the plan-scoped decision in Inbox instead. No instruction was recorded or task unblocked.",
                 ));
             }
-            return dm::submit_unblock_instruction(root, &task_id, &instruction, &evidence)
+            return dm::submit_unblock_instruction_scoped(root, &task_id, &instruction, &evidence, instruction_scope)
                 .map(|decision| Json(crate::commands::decisions::answer_result(&decision)))
                 .map_err(ApiError::from);
         }
@@ -183,6 +188,10 @@ pub(super) async fn mutate(
         let p = dm::policy(root)?;
         let (mut store, plan) = if let Mutation::Answer { id, .. } = &action {
             macc_core::prd_queue::answer_plan(root, id)?
+        } else if let Mutation::Revoke { id, .. } = &action {
+            macc_core::prd_queue::revocation_plan(root, id)?
+        } else if let Mutation::Operator { intent: dm::OperatorIntent::Revoke { id, .. }, .. } = &action {
+            macc_core::prd_queue::revocation_plan(root, id)?
         } else if let Mutation::Operator {
             intent: dm::OperatorIntent::Answer { id, .. } | dm::OperatorIntent::Revise { id, .. },
             ..
@@ -254,6 +263,7 @@ pub(super) async fn mutate(
                 text,
                 option,
                 response_mode,
+                instruction_scope,
                 advisory,
                 apply_patch,
                 fields,
@@ -266,6 +276,7 @@ pub(super) async fn mutate(
                 challenge,
             } => {
                 let input = dm::AnswerInput {
+                    instruction_scope,
                     response_mode: Some(response_mode.unwrap_or(dm::AnswerMode::Custom)),
                     conditions,
                     artifacts,

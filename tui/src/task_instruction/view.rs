@@ -16,7 +16,7 @@ impl Panel {
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(4),
+                Constraint::Length(6),
                 Constraint::Min(4),
                 Constraint::Length(5),
                 Constraint::Length(4),
@@ -24,7 +24,7 @@ impl Panel {
             ])
             .split(inner);
         f.render_widget(Paragraph::new(format!(
-            "Send your exact instruction to the supervisor. This does not claim that a prerequisite is satisfied, approve a change, or restart the task.\nCurrent blocker: {}", target.reason
+            "Send your exact instruction to the supervisor. This does not claim that a prerequisite is satisfied, approve a change, or restart the task.\nScope: {}. Project scope examines all queued PRDs now and future PRDs until revoked; no other project is affected.\nCurrent blocker: {}", draft.scope.as_str(), target.reason
         )).wrap(Wrap { trim: false }), rows[0]);
         editor(
             f,
@@ -71,6 +71,11 @@ impl Panel {
                     ),
                     Span::raw("  "),
                     Span::styled("[Later]", button(self.field == 3)),
+                    Span::raw("  "),
+                    Span::styled(
+                        format!("[Scope: {}]", draft.scope.as_str()),
+                        button(self.field == 4),
+                    ),
                 ]),
                 Line::from(
                     "Ctrl+S Send | Tab Fields/buttons | Enter New line | Esc Later (draft kept)",

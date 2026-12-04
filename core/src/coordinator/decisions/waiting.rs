@@ -109,6 +109,7 @@ fn find_pending_in_plan(
                 | "waiting_dependency"
                 | "investigating"
         ) && store.decision_applies(plan, &d, task)?
+            && !store.project_instruction_reconciled_for_plan(&d, plan)?
         {
             return Ok(Some(PendingDecision {
                 id: d.id,

@@ -76,6 +76,23 @@ adapter. Ignored build outputs are outside the implementation digest.
    outcome before lease release. Signal cleanup stops the provider, captures an
    interrupted checkpoint where possible, and retires the transcript.
 
+A decision submitted during execution must not prevent this final capture or
+the recording of the provider session ID. Both use the current lease and fencing
+generation. The checkpoint retains the decision binding actually used by that
+invocation; `validation.capture` separately records whether fresh authority is
+needed and the precise refusal (for example `DM_PENDING`). Saving evidence is
+not permission to continue or acceptance of the result. Acquire, heartbeat and
+resume still enforce current decisions. A clean provider exit with a verified
+acknowledgement can release its transcript without inventing a session failure;
+an interrupted or unverified provider remains ineligible.
+
+An approved native plan revision and changed worker bytes are separate checks.
+The recorded supervisor proposal may authorize the exact contract transition,
+but it cannot authorize unrelated file changes. Missing final capture or changed
+retained content requires an explicit current-digest-bound worktree review;
+the original checkpoint and source history remain intact. A successful preview
+does not publish the reconciliation or start a worker.
+
 `SIGKILL`, machine loss or a failed checkpoint write cannot produce a trustworthy
 post-invocation record. Existing lease quarantine remains mandatory. Once the
 retained worktree is idle, preparation deterministically reconciles changed Git

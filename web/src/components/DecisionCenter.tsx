@@ -81,18 +81,18 @@ export function DecisionCenter() {
     && ((!current.resolution && (current.status === 'pending_human' || current.status === 'blocked_external' && current.request.kind === 'intervention'))
       || canReplace && replacementKey===keyOf(current));
   const draftKey = current ? keyOf(current) : '';
-  const draft = drafts[draftKey] ?? { text: current?.request.response_draft ?? '', option: '', advisory: false, responseMode: 'custom' as const };
+  const draft = drafts[draftKey] ?? { text: current?.request.response_draft ?? '', instructionScope:current?.request.response_draft_scope??'task', option: '', advisory: false, responseMode: 'custom' as const };
   const updateDraft = (change: Partial<Draft>) => setDrafts(old => ({ ...old, [draftKey]: { ...draft, ...change } }));
   const replaceResponse = () => {
     if(!current?.resolution || !canReplace) return;
     const key=keyOf(current), recorded=current.resolution;
-    setDrafts(old=>({...old,[key]:old[key]??{text:recorded.text,option:'',advisory:false,responseMode:'custom',applyPatch:false,fields:{},effects:recorded.effects||'auto',artifacts:recorded.artifacts??[]}}));
+    setDrafts(old=>({...old,[key]:old[key]??{text:recorded.text,instructionScope:recorded.instruction_scope??'task',option:'',advisory:false,responseMode:'custom',applyPatch:false,fields:{},effects:recorded.effects||'auto',artifacts:recorded.artifacts??[]}}));
     setReplacementKey(key);
     setMessage('Editing a new response version. The previous text remains in history. Nothing is sent until Send answer.');
   };
   const intentFor=(body:Record<string,unknown>):Record<string,unknown>|null=>{
     const planId=snapshot?.plan?.id;
-    switch(body.action){case 'operator':return body.intent as Record<string,unknown>;case 'answer':return {action:'answer',id:body.id,version:body.version,input:{response_mode:body.response_mode,text:body.text,option:body.option,advisory:body.advisory,apply_patch:body.apply_patch,fields:body.fields,outcome:body.outcome,effects:body.effects??'auto',conditions:body.conditions??[],artifacts:body.artifacts??[]}};case 'configure':return {action:'configure',policy:body.policy};case 'feedback':return {action:'feedback',plan_id:planId,task:body.task??'*',text:body.text,advisory:body.advisory??false};case 'operation_reconcile':return {action:'reconcile',plan_id:planId,operation:body.operation,version:body.version,state:body.state,evidence:body.evidence};case 'patch_apply':case 'patch_reconcile':return {action:'graph',patch:body.patch,source_digest:body.source_digest??null};default:return null;}
+    switch(body.action){case 'operator':return body.intent as Record<string,unknown>;case 'answer':return {action:'answer',id:body.id,version:body.version,input:{response_mode:body.response_mode,...(body.instruction_scope==='project'?{instruction_scope:'project'}:{}),text:body.text,option:body.option,advisory:body.advisory,apply_patch:body.apply_patch,fields:body.fields,outcome:body.outcome,effects:body.effects??'auto',conditions:body.conditions??[],artifacts:body.artifacts??[]}};case 'configure':return {action:'configure',policy:body.policy};case 'feedback':return {action:'feedback',plan_id:planId,task:body.task??'*',text:body.text,advisory:body.advisory??false};case 'operation_reconcile':return {action:'reconcile',plan_id:planId,operation:body.operation,version:body.version,state:body.state,evidence:body.evidence};case 'patch_apply':case 'patch_reconcile':return {action:'graph',patch:body.patch,source_digest:body.source_digest??null};default:return null;}
   };
   const submit = async (body: Record<string, unknown>, success: string) => {
     setBusy(true); setError('');

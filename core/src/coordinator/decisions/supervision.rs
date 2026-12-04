@@ -11,6 +11,11 @@ mod instruction_wait;
 mod processing;
 mod proposals;
 mod recovery;
+mod resume;
+pub use resume::{
+    check_applied_response_launch, check_supervised_resume, refresh_supervised_resume,
+    ResponseResume,
+};
 #[cfg(test)]
 mod tests;
 
@@ -41,6 +46,8 @@ pub struct SupervisedResponse {
     pub proposal: Option<SupervisorResponseProposal>,
     #[serde(default)]
     pub configuration_applied: bool,
+    #[serde(default)]
+    pub resume: Vec<ResponseResume>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,7 +113,7 @@ pub(super) fn enqueue(
         detail: "Response recorded. Waiting for the supervisor; no prerequisite is satisfied by this message.".into(),
         proposal_decision_id: None, original: d.clone(), policy_digest: digest(policy),
         context_digest: None, prompt_digest: None, owner: None, lease_until: 0,
-        attempts: 0, legacy, proposal: None, configuration_applied: false,
+        attempts: 0, legacy, proposal: None, configuration_applied: false, resume: Vec::new(),
     };
     let inserted = sql(tx.execute(
         "INSERT OR IGNORE INTO metadata(key,value) VALUES(?1,?2)",
@@ -160,6 +167,17 @@ impl Store {
         Ok(job)
     }
     fn check_supervised_revision(&self, job: &SupervisedResponse) -> crate::Result<()> {
+        if self.check_project_instruction_response(job)? {
+            return Ok(());
+        }
+        self.check_task_supervised_revision(job)?;
+        self.project_instruction_ancestry(job)?;
+        Ok(())
+    }
+    pub(in crate::coordinator::decisions) fn check_task_supervised_revision(
+        &self,
+        job: &SupervisedResponse,
+    ) -> crate::Result<()> {
         let d = self.decision(&job.decision_id)?;
         let current_policy = policy(&self.root)?;
         if d.version != job.answer_version
@@ -235,6 +253,16 @@ pub fn submit_unblock_instruction(
     instruction: &str,
     evidence: &str,
 ) -> crate::Result<Decision> {
+    submit_unblock_instruction_scoped(root, task_id, instruction, evidence, InstructionScope::Task)
+}
+
+pub fn submit_unblock_instruction_scoped(
+    root: &std::path::Path,
+    task_id: &str,
+    instruction: &str,
+    evidence: &str,
+    scope: InstructionScope,
+) -> crate::Result<Decision> {
     let p = policy(root)?;
     if !p.enabled {
         return Err(error(
@@ -245,18 +273,6 @@ pub fn submit_unblock_instruction(
         return Err(error("An exact nonempty instruction is required"));
     }
     let (mut store, plan) = active_plan(root)?;
-    if store.plans()?.iter().any(|other| {
-        other.id != plan.id
-            && other.project_id == plan.project_id
-            && other.reference_branch == plan.reference_branch
-            && other.graph["tasks"].as_array().is_some_and(|tasks| {
-                tasks
-                    .iter()
-                    .any(|task| task["id"].as_str() == Some(task_id))
-            })
-    }) {
-        return Err(error("This task ID belongs to multiple PRDs. Open its plan-scoped decision in Inbox instead; no instruction was assigned to an ambiguous task."));
-    }
     let registry = registry_for_plan(root, &plan)?;
     let task = registry
         .find_task(task_id)
@@ -266,8 +282,8 @@ pub fn submit_unblock_instruction(
     }
     let actor = crate::service::coordinator_workflow::operator_identity(root);
     let request: Request = serde_json::from_value(json!({
-        "idempotency_key":format!("unblock-instruction:{}",digest(&(task_id,instruction,evidence,&task.task_runtime.claim_id))),
-        "kind":"intervention", "task_id":task_id, "scope":"task", "response_draft":instruction,
+        "idempotency_key":format!("unblock-instruction:{}",digest(&(&plan.id,task_id,instruction,evidence,scope,&task.task_runtime.claim_id))),
+        "kind":"intervention", "task_id":task_id, "scope":"task", "response_draft":instruction,"response_draft_scope":scope,
         "question":"Reconcile the operator instruction before resuming retained work",
         "context":format!("Blocked task: {}\nOperator supplied evidence (not a passed check): {evidence}", task.task_runtime.last_error_message.as_deref().unwrap_or("unknown")),
         "investigated":["Read the current blocked task and exact operator instruction"],
@@ -288,6 +304,7 @@ pub fn submit_unblock_instruction(
         &d.id,
         d.version,
         &AnswerInput {
+            instruction_scope: scope,
             response_mode: Some(AnswerMode::Custom),
             text: instruction.into(),
             ..Default::default()

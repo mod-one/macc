@@ -82,6 +82,19 @@ pub(super) fn draw(f: &mut Frame, state: &AppState, body_area: Rect) {
         combined.spans.extend(counts.spans);
         vec![combined]
     };
+    if state
+        .coordinator_snapshot
+        .as_ref()
+        .is_some_and(|s| s.blocked > 0)
+    {
+        if let Some(registry) = state.coordinator_registry_for_render() {
+            let blocks = macc_core::runtime::blocked::BlockedBreakdown::from_registry(&registry);
+            lines.push(Line::styled(
+                blocks.label(),
+                Style::default().fg(theme.warn),
+            ));
+        }
+    }
     if !state.coordinator_throttled_tools.is_empty() {
         lines.push(Line::styled(
             tool_cooldowns::label(&state.coordinator_throttled_tools),

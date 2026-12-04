@@ -6,7 +6,7 @@ mod intent;
 #[path = "coordinator_protocol_recovery.rs"]
 mod protocol_recovery;
 pub(super) use intent::parse_args;
-pub use intent::{submit_intent, UnblockOutcome};
+pub use intent::{submit_intent, submit_intent_scoped, UnblockOutcome};
 pub(super) fn execute(
     paths: &ProjectPaths,
     coordinator_cfg: Option<&CoordinatorConfig>,

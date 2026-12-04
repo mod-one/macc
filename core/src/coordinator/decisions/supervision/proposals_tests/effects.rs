@@ -12,7 +12,7 @@ fn deferred_verification_preserves_exact_criteria_and_cannot_claim_delivery() {
         criteria: vec!["Validate Windows 24H2 on an interactive desktop".into()],
     }];
     response.patch.as_mut().unwrap().operations.push(Operation::AddTask {
-        task:json!({"id":"VERIFY-WINDOWS", "category":"verification", "acceptance_criteria":["Validate Windows 24H2 on an interactive desktop"]}),
+        task:json!({"id":"VERIFY-WINDOWS", "category":"verification", "acceptance_criteria":["Validate Windows 24H2 on an interactive desktop"], "blocked_on_external":{"reason":"No supported desktop available", "clears_when":"Windows 24H2 interactive desktop is available"}}),
     });
     assert!(validate_proposal(&store, &plan, &context.job.original, &response).is_ok());
     let Operation::AddTask { task } = response

@@ -59,6 +59,7 @@ pub enum CoordinatorCommand {
         task_id: String,
         evidence: String,
         instruction: Option<String>,
+        instruction_scope: crate::coordinator::decisions::InstructionScope,
     },
     /// Record a human decision on a `human_approval` gate
     /// (`approve`, `reject`, `request-changes`).
@@ -443,6 +444,7 @@ pub fn coordinator_command_invocation(
             task_id,
             evidence,
             instruction,
+            instruction_scope,
         } => {
             let mut args = vec!["--task".to_string(), task_id.clone()];
             if !evidence.is_empty() {
@@ -450,6 +452,12 @@ pub fn coordinator_command_invocation(
             }
             if let Some(instruction) = instruction {
                 args.extend(["--instruction".to_string(), instruction.clone()]);
+                if !instruction_scope.is_task() {
+                    args.extend([
+                        "--instruction-scope".into(),
+                        instruction_scope.as_str().into(),
+                    ]);
+                }
             }
             CoordinatorCommandInvocation {
                 action: "unblock-task",
@@ -905,14 +913,16 @@ pub fn coordinator_execute_command<E: crate::engine::Engine + ?Sized>(
             task_id,
             evidence,
             instruction,
+            instruction_scope,
         } => {
-            result.unblock = Some(coordinator_submit_unblock(
+            result.unblock = Some(unblocking::submit_intent_scoped(
                 paths,
                 request.coordinator_cfg,
                 request.env_cfg,
                 &task_id,
                 &evidence,
                 instruction.as_deref(),
+                instruction_scope,
             )?);
         }
         CoordinatorCommand::GateDecision {
@@ -3185,6 +3195,7 @@ mod tests {
                 task_id: "TASK-1".into(),
                 evidence: "report.md".into(),
                 instruction: None,
+                instruction_scope: Default::default(),
             }
         );
         assert!(coordinator_command_from_name(

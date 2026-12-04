@@ -19,6 +19,22 @@ fn panel() -> Panel {
 }
 
 #[test]
+fn scope_is_explicit_and_never_derived_from_instruction_text() {
+    let mut panel = panel();
+    panel.paste("For all projects, use current configuration");
+    assert_eq!(panel.draft().unwrap().scope, dm::InstructionScope::Task);
+    panel.field = 4;
+    assert!(!panel.key(KeyCode::Char(' ')));
+    assert_eq!(panel.draft().unwrap().scope, dm::InstructionScope::Project);
+    assert_eq!(
+        panel.draft().unwrap().instruction.text,
+        "For all projects, use current configuration"
+    );
+    panel.key(KeyCode::Esc);
+    assert_eq!(panel.draft().unwrap().scope, dm::InstructionScope::Project);
+}
+
+#[test]
 fn exact_multiline_instruction_needs_no_proof_or_classification() {
     let mut panel = panel();
     let exact = "  Use the current config.\nDefer checks; report what is unverified.  ";

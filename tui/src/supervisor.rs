@@ -1,15 +1,15 @@
 //! Read-only supervisor status strip for the coordinator client.
-use macc_core::supervisor::live::SupervisorLive;
+use macc_core::supervisor::live::{SupervisorLive, SupervisorWorkKind};
 use macc_core::ProjectPaths;
 use serde_json::Value;
 pub fn status_strip(paths: &ProjectPaths) -> Option<String> {
+    if let Some(live) = macc_core::supervisor::live::load(paths) {
+        return Some(format!("Supervisor: {} | {}", live.status, live.subject()));
+    }
     let raw =
         std::fs::read_to_string(paths.root.join(".macc/state/supervisor-health.json")).ok()?;
     let value: Value = serde_json::from_str(&raw).ok()?;
-    let alive = macc_core::supervisor::instance::Instance::running(&paths.root)
-        .ok()
-        .flatten()
-        .is_some();
+    let alive = macc_core::supervisor::live::process_running(paths);
     let status = if alive {
         value
             .pointer("/health/status")
@@ -70,7 +70,14 @@ pub fn row_cells(live: &SupervisorLive, now: chrono::DateTime<chrono::Utc>) -> [
         live.model.clone().unwrap_or_else(|| "-".into()),
         live.effort.clone().unwrap_or_else(|| "-".into()),
         elapsed_label(live.started_at.as_deref(), now),
-        elapsed_label(live.phase_started_at.as_deref(), now),
+        elapsed_label(
+            if live.kind == SupervisorWorkKind::Response {
+                live.last_heartbeat.as_deref()
+            } else {
+                live.phase_started_at.as_deref()
+            },
+            now,
+        ),
     ]
 }
 
@@ -89,18 +96,26 @@ pub fn detail(
 ) -> Vec<(&'static str, String, DetailKind)> {
     let mut lines = vec![(
         "Supervisor: ",
-        format!(
-            "{} — attempt {} on incident {} (not a coordinator task)",
-            if live.active {
-                "intervention in progress"
-            } else if live.status == "recovered" {
-                "intervention complete"
-            } else {
-                "intervention needs attention"
-            },
-            live.attempt,
-            live.incident_id
-        ),
+        if live.kind == SupervisorWorkKind::Response {
+            format!(
+                "response {} - attempt {} (not a coordinator task)",
+                live.job_id.as_deref().unwrap_or("pending"),
+                live.attempt
+            )
+        } else {
+            format!(
+                "{} — attempt {} on incident {} (not a coordinator task)",
+                if live.active {
+                    "intervention in progress"
+                } else if live.status == "recovered" {
+                    "intervention complete"
+                } else {
+                    "intervention needs attention"
+                },
+                live.attempt,
+                live.incident_id
+            )
+        },
         DetailKind::Info,
     )];
     if let Some(notice) = &live.cleanup_notice {
@@ -117,7 +132,15 @@ pub fn detail(
     if let Some(branch) = &live.target_branch {
         scope.push_str(&format!("   Publishes to: {branch}"));
     }
-    lines.push(("Repairing:  ", scope, DetailKind::Info));
+    lines.push((
+        if live.kind == SupervisorWorkKind::Response {
+            "Responding: "
+        } else {
+            "Repairing:  "
+        },
+        scope,
+        DetailKind::Info,
+    ));
     lines.push((
         "Phase:      ",
         format!(
@@ -130,6 +153,22 @@ pub fn detail(
     ));
     if let Some(activity) = &live.activity {
         lines.push(("Doing:      ", activity.clone(), DetailKind::Info));
+    }
+    if live.kind == SupervisorWorkKind::Response {
+        for (label, timestamp) in [
+            ("AI started: ", live.spawned_at.as_ref()),
+            ("Prompt sent:", live.prompt_delivered_at.as_ref()),
+            ("Heartbeat:  ", live.last_heartbeat.as_ref()),
+        ] {
+            if let Some(timestamp) = timestamp {
+                lines.push((label, timestamp.clone(), DetailKind::Info));
+            }
+        }
+        lines.push((
+            "Notice:     ",
+            "Heartbeat is process liveness, not proof of progress or success".into(),
+            DetailKind::Info,
+        ));
     }
     if let Some(reason) = &live.reason {
         lines.push(("Reason:     ", reason.clone(), DetailKind::Problem));
@@ -162,6 +201,12 @@ mod tests {
 
     fn sample(active: bool) -> SupervisorLive {
         SupervisorLive {
+            kind: SupervisorWorkKind::Repair,
+            job_id: None,
+            plan_id: None,
+            spawned_at: None,
+            prompt_delivered_at: None,
+            last_heartbeat: None,
             running: true,
             active,
             status: if active { "validating" } else { "escalated" }.into(),
@@ -244,6 +289,27 @@ mod tests {
         assert!(lines
             .iter()
             .any(|(_, text, _)| text.starts_with("2 finding(s)") && text.ends_with("Improve X")));
+    }
+
+    #[test]
+    fn response_row_exposes_delivery_and_observed_heartbeat_without_claiming_repair() {
+        let mut live = sample(true);
+        live.kind = SupervisorWorkKind::Response;
+        live.job_id = Some("job-1".into());
+        live.status = "analyzing".into();
+        live.last_heartbeat = Some("2026-10-12T02:21:25Z".into());
+        live.spawned_at = Some("2026-10-12T02:17:00Z".into());
+        live.prompt_delivered_at = Some("2026-10-12T02:17:01Z".into());
+        let cells = row_cells(&live, now());
+        assert_eq!(cells[2], "response WEB-BFF-002");
+        assert_eq!(cells[8], "5s");
+        let lines = detail(&live, now());
+        assert!(lines[0].1.contains("response job-1"));
+        assert!(lines.iter().any(|(label, _, _)| *label == "Prompt sent:"));
+        assert!(lines
+            .iter()
+            .any(|(_, text, _)| text.contains("not proof of progress")));
+        assert!(!lines.iter().any(|(label, _, _)| *label == "Repairing:  "));
     }
 
     #[test]

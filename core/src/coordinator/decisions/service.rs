@@ -221,6 +221,24 @@ fn snapshot_for_plan(
             }
         }
     }
+    for directive in store
+        .project_instructions()?
+        .into_iter()
+        .filter(|d| d.status == "active")
+    {
+        if !visible.iter().any(|d| d.id == directive.original.id) {
+            visible.push(store.decision(&directive.original.id)?);
+        }
+    }
+    for job in store.supervisor_responses()? {
+        if let Some(id) = job.proposal_decision_id {
+            if !visible.iter().any(|d| d.id == id)
+                && store.is_project_instruction_decision(&id).unwrap_or(false)
+            {
+                visible.push(store.decision(&id)?);
+            }
+        }
+    }
     Ok(json!({
         "enabled": true,
         "policy": p,
@@ -231,6 +249,8 @@ fn snapshot_for_plan(
         "operations": store.operations(&plan.id)?,
         "delivery": store.delivery_status(plan, p)?,
         "supervisor_responses": store.supervisor_responses()?.into_iter().filter(|r| r.plan_id == plan.id || visible.iter().any(|d| d.id == r.decision_id)).collect::<Vec<_>>(),
+        "project_instructions": store.project_instructions()?,
+        "project_instruction_plans": store.project_instruction_plans()?,
         "approval_broker_available": super::secure::broker_available(p),
         "approval_tickets": store.approval_tickets()?.into_iter()
             .filter(|ticket| store.operator_in_scope(plan, &ticket.intent).is_ok())
@@ -695,6 +715,7 @@ impl Store {
             && (triage.standing.is_none()
                 || selected.is_some() && selected == request.recommended_option_id);
         let resolution = automatic.then(|| Resolution {
+            instruction_scope: InstructionScope::Task,
             response_mode: None,
             conditions: Vec::new(),
             artifacts: Vec::new(),
@@ -906,6 +927,17 @@ impl Store {
         let option = input.option.clone();
         let advisory = input.advisory;
         let custom = input.is_custom();
+        if input.instruction_scope == InstructionScope::Project && !custom {
+            return Err(error("Project scope requires a custom instruction, not evidence, an approval or an advisory answer"));
+        }
+        if input.instruction_scope == InstructionScope::Project
+            && input
+                .attestation
+                .as_ref()
+                .is_some_and(|proof| proof.body.action != "decision.answer")
+        {
+            return Err(error("Project scope requires an answer attestation binding the explicit scope; feedback or other approvals cannot be broadened"));
+        }
         if custom && !policy.enabled {
             return Err(error("Enable versioned decisions before sending a custom response; no policy was changed"));
         }
@@ -940,6 +972,7 @@ impl Store {
                         && r.advisory == advisory
                         && r.fields == input.fields
                         && r.response_mode == input.response_mode
+                        && r.instruction_scope == input.instruction_scope
                         && r.conditions == input.conditions
                         && r.artifacts == input.artifacts
                         && (if r.outcome.is_empty() {
@@ -1112,7 +1145,10 @@ impl Store {
         let proposed_graph = if input.apply_patch {
             let plan = self.plan(&pending.plan_id)?;
             let progress = crate::prd_queue::load(&self.root)?;
-            let runtime = if crate::prd_queue::displays_plan(&self.root, &progress, &plan) {
+            let runtime = if self.is_project_instruction_decision(&pending.id)? {
+                crate::prd_queue::plan_registry::validate_source(&self.root, &plan, false)?;
+                crate::prd_queue::plan_registry::for_graph(&self.root, &plan, &Default::default())?
+            } else if crate::prd_queue::displays_plan(&self.root, &progress, &plan) {
                 // Retained approvals need the exact plan/source/reference runtime,
                 // never task-ID matches or execution credit from the active PRD.
                 registry_for_plan(&self.root, &plan)?
@@ -1179,6 +1215,7 @@ impl Store {
         }
         .into();
         decision.resolution = Some(Resolution {
+            instruction_scope: input.instruction_scope,
             response_mode: input.response_mode,
             conditions: input.conditions.clone(),
             artifacts: input.artifacts.clone(),
@@ -1219,10 +1256,17 @@ impl Store {
         save_plan(&tx, &plan)?;
         event(&tx, &plan.id, "decision.resolved", &decision)?;
         if custom {
-            super::supervision::enqueue(&tx, &decision, policy, false)?;
+            if input.instruction_scope == InstructionScope::Project {
+                super::project_instructions::record(&tx, &plan, &decision, policy)?;
+            } else {
+                super::supervision::enqueue(&tx, &decision, policy, false)?;
+            }
         }
         sql(tx.commit())?;
         drop(_fence);
+        if input.instruction_scope == InstructionScope::Project {
+            self.refresh_project_instructions()?;
+        }
         if let Err(error) = crate::prd_queue::recovery::wake_after_answer(&self.root, id) {
             tracing::warn!(%error,"Decision recorded; coordinator wake deferred");
         }

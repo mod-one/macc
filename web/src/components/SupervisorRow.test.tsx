@@ -26,6 +26,28 @@ const base: ApiSupervisorLive = {
 };
 
 describe('SupervisorRow', () => {
+  it('keeps an applied plan with blocked resume visible without calling it a repair', () => {
+    render(<ul><SupervisorRow supervisor={{ ...base, kind: 'response', active: false, status: 'resume_needs_review', activity: 'Plan effects applied; worker restart blocked', reason: 'CORE: Review preserved worker changes', next_action: 'Review the retained-work diff' }} /></ul>);
+    expect(screen.getByText('Doing: Plan effects applied; worker restart blocked')).toBeInTheDocument();
+    expect(screen.getByText('Reason: CORE: Review preserved worker changes')).toBeInTheDocument();
+  });
+
+  it('shows a queued custom response without fabricating a process or prompt receipt', () => {
+    render(<ul><SupervisorRow supervisor={{ ...base, kind: 'response', job_id: 'job-1', active: false, status: 'queued', activity: 'Response queued', tool: null }} now={now} /></ul>);
+    expect(screen.getByText('response WEB-BFF-002')).toBeInTheDocument();
+    expect(screen.getByTestId('supervisor-row')).toHaveAttribute('data-job-id', 'job-1');
+    expect(screen.getByText('AI started: not observed | Prompt sent: not confirmed')).toBeInTheDocument();
+    expect(screen.getByText('Heartbeat is process liveness, not proof of progress or success.')).toBeInTheDocument();
+    expect(screen.queryByText(/^repair WEB/)).not.toBeInTheDocument();
+  });
+
+  it('shows real response execution metadata independently of repair reports', () => {
+    render(<ul><SupervisorRow supervisor={{ ...base, kind: 'response', status: 'analyzing', spawned_at: '2026-10-12T02:17:00Z', prompt_delivered_at: '2026-10-12T02:17:01Z', last_heartbeat: '2026-10-12T02:21:25Z', model: 'test-model', effort: 'high' }} now={now} /></ul>);
+    expect(screen.getByText('Model: test-model / high')).toBeInTheDocument();
+    expect(screen.getByText('Heartbeat: 5s ago')).toBeInTheDocument();
+    expect(screen.getByText(/Prompt sent: 2026-10-12T02:17:01Z/)).toBeInTheDocument();
+  });
+
   it('labels the row as supervisor work and shows the current step', () => {
     render(<ul><SupervisorRow supervisor={base} now={now} /></ul>);
 

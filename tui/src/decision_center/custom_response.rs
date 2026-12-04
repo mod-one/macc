@@ -4,6 +4,13 @@ use super::{interaction::Control, *};
 const DEFER_TEXT: &str = "Use the current configuration. Defer the checks that cannot be performed, keep them as future verification obligations, produce a report and continue the implementation work that is possible. Do not mark deferred checks as passed.";
 
 impl Draft {
+    pub(super) fn effective_instruction_scope(&self) -> dm::InstructionScope {
+        if self.answer_mode() == dm::AnswerMode::Custom {
+            self.instruction_scope
+        } else {
+            dm::InstructionScope::Task
+        }
+    }
     pub(super) fn answer_mode(&self) -> dm::AnswerMode {
         self.response_mode.unwrap_or_else(|| {
             if self.option > 0

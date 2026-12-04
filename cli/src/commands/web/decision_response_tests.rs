@@ -50,11 +50,13 @@ fn instruction_is_distinct_from_evidence_and_preserves_both() {
         task_id,
         instruction: actual,
         evidence: actual_evidence,
+        instruction_scope,
     } = action
     else {
         panic!("expected instruction")
     };
     assert_eq!(task_id, "T");
+    assert_eq!(instruction_scope, dm::InstructionScope::Task);
     assert_eq!(actual, instruction);
     assert_eq!(actual_evidence, evidence);
     assert!(serde_json::from_value::<Mutation>(

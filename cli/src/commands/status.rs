@@ -66,6 +66,11 @@ fn print_status_human(snapshot: &RuntimeSnapshot, events_count: usize, verbose: 
     println!("  reviewing:         {}", q.reviewing);
     println!("  changes_requested: {}", q.changes_requested);
     println!("  blocked:           {}", q.blocked);
+    if q.blocked > 0 {
+        if let Some(blocks) = &q.blocked_breakdown {
+            println!("                     {}", blocks.label());
+        }
+    }
     println!("  merged:            {}", q.merged);
     if q.waiting_approval + q.approved + q.rejected > 0 {
         println!("  waiting_approval:  {}", q.waiting_approval);

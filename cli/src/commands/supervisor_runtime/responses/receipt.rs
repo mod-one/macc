@@ -13,8 +13,10 @@ pub(super) fn invoked(dir: &Path, prompt: &str) -> Result<bool> {
     })?;
     Ok(status["phase"] == "response"
         && status["pid"].as_u64().is_some_and(|pid| pid > 0)
+        && status["spawned_at"].as_str().is_some()
+        && status["prompt_delivered_at"].as_str().is_some()
         && matches!(
             status["state"].as_str(),
-            Some("running" | "exited" | "failed" | "timed_out")
+            Some("prompt_delivered" | "running" | "exited" | "failed" | "timed_out")
         ))
 }

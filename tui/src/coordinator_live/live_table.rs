@@ -112,6 +112,9 @@ pub(super) fn draw(
 ) {
     let theme = theme();
     let title = match live {
+        Some(s) if s.kind == macc_core::supervisor::live::SupervisorWorkKind::Response => {
+            "LIVE TASKS · supervisor response"
+        }
         Some(s) if s.active => "LIVE TASKS · supervisor intervention running",
         Some(s) if s.status == "recovered" => "LIVE TASKS · supervisor intervention complete",
         Some(_) => "LIVE TASKS · supervisor needs attention",

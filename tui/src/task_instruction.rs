@@ -48,6 +48,7 @@ impl Editor {
 
 #[derive(Default)]
 struct Draft {
+    scope: dm::InstructionScope,
     instruction: Editor,
     evidence: Editor,
     receipt: Option<String>,
@@ -111,8 +112,23 @@ impl Panel {
     pub fn key(&mut self, key: KeyCode) -> bool {
         match key {
             KeyCode::Esc => self.open = false,
-            KeyCode::Tab => self.field = (self.field + 1) % 4,
-            KeyCode::BackTab => self.field = (self.field + 3) % 4,
+            KeyCode::Tab => self.field = (self.field + 1) % 5,
+            KeyCode::BackTab => self.field = (self.field + 4) % 5,
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
+                if self.field == 4
+                    && self.pending.is_none()
+                    && self.draft().is_some_and(|d| d.receipt.is_none()) =>
+            {
+                let draft = self
+                    .drafts
+                    .get_mut(&self.target.as_ref().unwrap().key())
+                    .unwrap();
+                draft.scope = if draft.scope == dm::InstructionScope::Task {
+                    dm::InstructionScope::Project
+                } else {
+                    dm::InstructionScope::Task
+                };
+            }
             KeyCode::Enter
                 if self.field == 2 && self.draft().is_some_and(|d| d.receipt.is_some()) =>
             {
@@ -223,6 +239,7 @@ impl AppState {
         draft.error = None;
         let instruction = draft.instruction.text.clone();
         let evidence = draft.evidence.text.clone();
+        let scope = draft.scope;
         let root = target.root.clone();
         let task = target.task.clone();
         let plan_id = target.plan_id.clone();
@@ -247,7 +264,7 @@ impl AppState {
                 }) {
                     return Err(dm::error("This task ID also exists in another PRD. Instructions currently support only unambiguous active-plan tasks. A retained-plan selector is not available; open the plan-scoped decision in Inbox instead. Your draft is kept."));
                 }
-                let decision = dm::submit_unblock_instruction(&root, &task, &instruction, &evidence)?;
+                let decision = dm::submit_unblock_instruction_scoped(&root, &task, &instruction, &evidence, scope)?;
                 if decision.resolution.is_none() {
                     return Ok(format!("Instruction draft saved: {} v{}. Open Inbox to approve the exact response with the configured broker or an independent signature. No response was transmitted; the task remains blocked.", decision.id, decision.version));
                 }

@@ -208,6 +208,8 @@ impl Store {
         ))?;
         event(&tx, &plan.id, "plan.imported", &plan)?;
         sql(tx.commit())?;
+        drop(_fence);
+        self.inherit_project_instructions(&plan)?;
         Ok(plan)
     }
     pub fn preview_patch(

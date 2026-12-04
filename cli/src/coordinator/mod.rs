@@ -1,4 +1,5 @@
 pub mod approval_prompt;
+mod checkpoint_review;
 pub mod command;
 pub mod delayed_run;
 pub mod legacy_helpers;

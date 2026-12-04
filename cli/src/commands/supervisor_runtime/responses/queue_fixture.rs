@@ -112,6 +112,10 @@ sed "s/__ACK__/$ack/g" '{}' > .macc/supervisor-response.json
     }
 
     pub fn enqueue(&self) -> dm::SupervisedResponse {
+        self.enqueue_scope(dm::InstructionScope::Task)
+    }
+
+    pub fn enqueue_scope(&self, instruction_scope: dm::InstructionScope) -> dm::SupervisedResponse {
         let mut store = Store::open(&self.paths.root).unwrap();
         let policy = dm::policy(&self.paths.root).unwrap();
         let request = serde_json::from_value(json!({"idempotency_key":"instruction","task_id":"A","question":"Which environment should be used?","risk":"high","investigated":["Read the environment requirement"],"recommendation":"Retain independent verification"})).unwrap();
@@ -123,6 +127,7 @@ sed "s/__ACK__/$ack/g" '{}' > .macc/supervisor-response.json
                 &d.id,
                 d.version,
                 &dm::AnswerInput {
+                    instruction_scope,
                     text: MESSAGE.into(),
                     ..Default::default()
                 },

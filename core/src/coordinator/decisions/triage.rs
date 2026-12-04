@@ -13,7 +13,7 @@ pub(super) struct Triage {
     pub standing: Option<(String, Option<String>)>,
     pub report: InvestigationReport,
 }
-fn overlap(a: &str, b: &str) -> bool {
+pub(super) fn overlap(a: &str, b: &str) -> bool {
     let a = a
         .split(['*', '?', '['])
         .next()
@@ -39,6 +39,7 @@ impl Store {
         request: &mut Request,
         policy: &Policy,
     ) -> crate::Result<Triage> {
+        let inherited_governance = self.project_instruction_governance(request)?;
         let node = super::graph::task(&plan.graph, &request.task_id).ok();
         let paths = node
             .and_then(|n| n.pointer("/change_scope/allowed_paths"))
@@ -113,6 +114,9 @@ impl Store {
                         .requirement_refs
                         .iter()
                         .any(|r| request.requirement_refs.contains(r)))
+                || inherited_governance
+                    .iter()
+                    .any(|source| source.matches(rule))
                 || (rule.task_prefixes.is_empty()
                     && rule.affected_paths.is_empty()
                     && rule.requirement_refs.is_empty());
@@ -121,7 +125,7 @@ impl Store {
             }
             risk = risk.max(rule.minimum_risk);
             mandatory |= rule.mandatory_human;
-            if rule.project_wide {
+            if rule.project_wide && inherited_governance.is_empty() {
                 request.scope = "project".into();
             }
             if let Some(domain) = rule
@@ -175,7 +179,7 @@ impl Store {
                     report.missing_sources.push(source.clone());
                 }
             }
-            if complete {
+            if complete && inherited_governance.is_empty() {
                 if let Some(text) = &rule.standing_answer {
                     let candidate = (text.clone(), rule.standing_choice.clone());
                     if standing.as_ref().is_some_and(|old| old != &candidate) {
@@ -247,10 +251,11 @@ impl Store {
             }
         }
         let reuse = if let Some(domain) = domain.as_ref().filter(|_| {
-            !matches!(
-                request.kind.as_str(),
-                "approval" | "authorization" | "intervention"
-            )
+            inherited_governance.is_empty()
+                && !matches!(
+                    request.kind.as_str(),
+                    "approval" | "authorization" | "intervention"
+                )
         }) {
             candidates
                 .into_iter()

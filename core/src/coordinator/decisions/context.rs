@@ -162,6 +162,7 @@ impl Store {
             }
         }
         let mut bindings = Vec::new();
+        let mut plan_reconciliations = Vec::new();
         let mut planning_requests = Vec::new();
         let mut purpose = String::new();
         for decision in self.applicable_decisions(plan)? {
@@ -198,26 +199,31 @@ impl Store {
                 bindings.push(decision);
                 continue;
             }
-            if matches!(
-                decision.status.as_str(),
-                "pending_human"
-                    | "rejected"
-                    | "conflict"
-                    | "investigating"
-                    | "expired"
-                    | "awaiting_effects"
-                    | "awaiting_supervisor"
-                    | "conditional"
-                    | "investigating_requested"
-                    | "blocked_external"
-                    | "waiting_dependency"
-            ) {
+            let reconciliation = self.project_instruction_reconciliation(&decision, plan)?;
+            let reconciled_here = reconciliation.is_some();
+            plan_reconciliations.extend(reconciliation);
+            if !reconciled_here
+                && matches!(
+                    decision.status.as_str(),
+                    "pending_human"
+                        | "rejected"
+                        | "conflict"
+                        | "investigating"
+                        | "expired"
+                        | "awaiting_effects"
+                        | "awaiting_supervisor"
+                        | "conditional"
+                        | "investigating_requested"
+                        | "blocked_external"
+                        | "waiting_dependency"
+                )
+            {
                 return Err(error(format!(
                     "DM_PENDING: task {task} waits for decision {}",
                     decision.id
                 )));
             }
-            if decision.status == "resolved" {
+            if decision.status == "resolved" || reconciled_here {
                 self.verify_artifacts(&decision.plan_id, &decision.request.artifacts)?;
                 if let Some(r) = &decision.resolution {
                     self.verify_artifacts(&decision.plan_id, &r.artifacts)?;
@@ -306,6 +312,7 @@ impl Store {
             dependency_contracts,
             policy: policy.clone(),
             bindings,
+            plan_reconciliations,
             context_digest: String::new(),
             plan_context: {
                 let mut value = plan.graph.clone();

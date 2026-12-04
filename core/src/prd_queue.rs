@@ -2,7 +2,7 @@
 mod budget;
 mod continuity;
 pub use continuity::Continuity;
-pub use continuity::{answer_plan, decision_plan};
+pub use continuity::{answer_plan, decision_plan, revocation_plan};
 pub(crate) use continuity::{displays_plan, retained_tasks, sync_dependencies};
 mod identity;
 mod logging;

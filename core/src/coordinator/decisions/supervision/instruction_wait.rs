@@ -164,8 +164,14 @@ impl Store {
                 return Ok(None);
             }
             let decision = self.decision(&job.decision_id)?;
-            if decision.status != "resolved"
-                || Some(decision.version) != job.answer_version.checked_add(1)
+            let reconciled_here = self.check_project_instruction_response(&job)?
+                && self.project_instruction_reconciled_for_plan(
+                    &decision,
+                    &self.plan(&job.plan_id)?,
+                )?;
+            if (!reconciled_here
+                && (decision.status != "resolved"
+                    || Some(decision.version) != job.answer_version.checked_add(1)))
                 || decision.request != job.original.request
                 || decision.resolution != job.original.resolution
             {

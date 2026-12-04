@@ -20,11 +20,11 @@ pub(super) fn authorization(
         || before.worktree != after.worktree
         || before.branch != after.branch
         || before.source_revision != after.source_revision
-        || before.worktree_dirty_digest != after.worktree_dirty_digest
-        || before.worktree_content_digest != after.worktree_content_digest
     {
         return Ok(None);
     }
+    // Contract authority and retained bytes are independent checks. The caller
+    // must review changed bytes even when this exact plan transition is authorized.
     let (Some(old), Some(new)) = (&before.decision_context, &after.decision_context) else {
         return Ok(None);
     };

@@ -62,14 +62,19 @@ pub(crate) fn reviewed_checkpoint_transition(
             || patch.base_graph_version != version
             || !patch.metadata_changes.is_empty()
             || job.context_digest.as_deref() != Some(proposal.acknowledgement.as_str())
-            || !store.decision_applies(&plan, &job.original, task)?
+            || !store.decision_applies(&plan, &store.supervisor_response_subject(&job)?, task)?
         {
             continue;
         }
         let parent = store.decision(&job.decision_id)?;
-        if parent.status != "resolved"
-            || parent.version != job.answer_version + 1
-            || parent.resolution != job.original.resolution
+        // A project directive's aggregate may still be waiting on another PRD.
+        // This plan's exact approved publication is independent of that aggregate.
+        let project_response = store.check_project_instruction_response(&job)?;
+        if matches!(parent.request.kind.as_str(), "approval" | "authorization")
+            || (!project_response
+                && (parent.status != "resolved"
+                    || parent.version != job.answer_version + 1
+                    || parent.resolution != job.original.resolution))
         {
             continue;
         }

@@ -148,11 +148,7 @@ pub(super) fn widget_input(state: &mut AppState, key: KeyCode) {
                 }
             }
         }
-        Layer::CheckpointReview => match key {
-            KeyCode::Char('c') => state.confirm_checkpoint_resume(),
-            KeyCode::Esc | KeyCode::Enter => state.checkpoint_review = None,
-            _ => {}
-        },
+        Layer::CheckpointReview => crate::checkpoint_review::key(state, key),
         Layer::Finished => match key {
             KeyCode::Enter | KeyCode::Esc => state.dismiss_coordinator_finished(),
             _ => {}

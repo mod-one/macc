@@ -77,6 +77,34 @@ pub(super) fn validate_proposal(
         {
             return Err(error("Deferred verification must retain the source's exact criteria as unverified acceptance criteria"));
         }
+        // A dependency on the implementation is not evidence that an unavailable
+        // environment is now available. The scheduler needs a separate gate.
+        let block = new.get("blocked_on_external").ok_or_else(|| {
+            error(format!(
+                "Deferred verification '{}' has no structured resumption condition. Propose a reviewed repair adding blocked_on_external with the actual reason and clears_when; do not infer availability or mark the obligation delivered",
+                deferred.task_id
+            ))
+        })?;
+        let parsed: crate::coordinator::model::ExternalTaskBlock =
+            serde_json::from_value(block.clone()).map_err(|e| {
+                error(format!(
+                    "Deferred verification '{}' has an invalid external condition: {e}",
+                    deferred.task_id
+                ))
+            })?;
+        parsed.validate()?;
+        if parsed.source != crate::coordinator::model::ExternalBlockSource::Prd
+            || block.as_object().is_none_or(|o| {
+                o.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "reason" | "clears_when" | "tracking_id" | "source"
+                    )
+                })
+            })
+        {
+            return Err(error("Deferred verification must declare a PRD prerequisite, not fabricated evidence, clearance or operator authority"));
+        }
     }
     for op in &patch.operations {
         let target = match op {

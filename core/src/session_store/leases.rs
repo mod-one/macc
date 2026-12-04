@@ -281,7 +281,8 @@ pub fn bind(root: &Path, key: &LeaseKey, provider: &str) -> Result<()> {
     if provider.is_empty() || provider.len() > 512 {
         return Err(error("Invalid provider session ID"));
     }
-    mutate(root, key, |tx| {
+    // Recording the provider identity is bookkeeping, not permission to execute.
+    with_verified_lease(root, key, |tx| {
         let current: Option<String> = sql(tx.query_row(
             "SELECT provider_session_id FROM logical_sessions WHERE id=?1",
             [&key.session_id],
@@ -446,13 +447,24 @@ pub(super) fn verify_decision_pin(
         [id],
         |r| r.get(0),
     ))?;
-    let stored:Option<String>=sql(db.query_row("SELECT payload_json FROM session_events WHERE logical_session_id=?1 AND event_type='decision_context_pinned' AND json_extract(payload_json,'$.generation')=?2 ORDER BY rowid DESC LIMIT 1",params![id,generation],|r|r.get(0)).optional())?;
-    let old = stored
-        .map(|s| json::<Value>(s.as_bytes()).map(|v| v["binding"].clone()))
-        .transpose()?;
+    let old = decision_pin(db, id, generation)?;
     let current = crate::coordinator::decisions::checkpoint_binding(root, &task)?;
     if !crate::coordinator::decisions::compatible_checkpoint_binding(&old, &current) {
         return Err(error("DM_STALE: provider lease has obsolete binding decisions; preserve work and acquire a fresh invocation"));
     }
     Ok(())
+}
+
+pub(super) fn decision_pin(
+    db: &rusqlite::Connection,
+    id: &str,
+    generation: i64,
+) -> Result<Option<Value>> {
+    let stored: Option<String> = sql(db.query_row(
+        "SELECT payload_json FROM session_events WHERE logical_session_id=?1 AND event_type='decision_context_pinned' AND json_extract(payload_json,'$.generation')=?2 ORDER BY rowid DESC LIMIT 1",
+        params![id, generation], |r| r.get(0),
+    ).optional())?;
+    stored
+        .map(|s| json::<Value>(s.as_bytes()).map(|v| v["binding"].clone()))
+        .transpose()
 }

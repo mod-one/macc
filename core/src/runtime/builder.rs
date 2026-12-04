@@ -97,7 +97,10 @@ fn build_from_registry(
     Vec<ToolThrottleStatus>,
     CoordinatorStatus,
 ) {
-    let mut queue = QueueSummary::default();
+    let mut queue = QueueSummary {
+        blocked_breakdown: Some(super::blocked::BlockedBreakdown::from_registry(registry)),
+        ..Default::default()
+    };
     let mut workers = Vec::new();
     let mut tasks = Vec::new();
     let mut throttle_map: std::collections::BTreeMap<String, ToolThrottleStatus> =

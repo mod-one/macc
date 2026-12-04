@@ -114,6 +114,23 @@ progress (`activity`, for example `Validation 3/5: pnpm run test`) and the phase
 start time. The entry disappears once the intervention recovers. An unrecovered
 one stays visible until a coordinator runs again.
 
+Custom responses use the same row with `kind: response`, `job_id` and `plan_id`.
+They are read from the durable response queue, independently of repair reports:
+queued, preparing, analyzing, validating, applying and waiting-for-approval work
+remains visible even when the coordinator is running. Applied effects with pending
+or blocked resume checks stay visible until the recorded worker-context receipt
+or another terminal resume outcome. This does not claim that the task is accepted.
+
+Response execution details live under `.macc/state/supervisor-response-activity/`,
+correlated to the job, attempt and owner. `agent-status.json` records `spawned_at`
+only after spawn and `prompt_delivered_at` only after successful prompt transport.
+`last_heartbeat` describes liveness, never acknowledgement, progress or success.
+The LIVE read path neither reconciles responses nor acquires a supervisor lock.
+
+The shared queue snapshot also exposes `blocked_breakdown`: disjoint `roots`,
+`external_waits` and `dependents` counts whose sum is the blocked task count.
+CLI, TUI and Web show these separately; the supervisor never increases task totals.
+
 ## Repair rounds
 
 A repair the independent verification rejects is not abandoned at once. The

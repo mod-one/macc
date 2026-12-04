@@ -264,6 +264,10 @@ impl Center {
             }
             summary.push_str(&self.delivery_overview());
             match focus {
+                Control::Scope => {
+                    caption = "Instruction scope - choose explicitly".into();
+                    editor = format!("Scope: {}\nLeft/Right or Space changes scope. Enter continues.\nTask: this task and its dependent work.\nProject: examine every queued PRD now; future PRDs inherit the directive until revocation.\nCurrent project ONLY. No test, prerequisite or consequential change is approved by this choice.", draft.instruction_scope.as_str());
+                }
                 Control::Proposal => {
                     caption = "Review supervisor proposal".into();
                     editor = self.supervisor_proposal().map(|(_, proposal)| {
@@ -524,6 +528,14 @@ impl Center {
         let mut buttons = Vec::new();
         for (control, label) in [
             (Control::Send, "Send"),
+            (
+                Control::Scope,
+                if draft.instruction_scope == dm::InstructionScope::Project {
+                    "Scope: current project"
+                } else {
+                    "Scope: task"
+                },
+            ),
             (Control::Replace, "Replace recorded response"),
             (Control::Proposal, "Review proposal"),
             (Control::Attach, "Attach evidence"),

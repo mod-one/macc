@@ -7,6 +7,17 @@ use crate::ProjectPaths;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod response_activity;
+mod responses;
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SupervisorWorkKind {
+    #[default]
+    Repair,
+    Response,
+}
+
 /// Phases during which the supervisor is working on an incident.
 const ACTIVE: &[&str] = &[
     "detected",
@@ -22,6 +33,18 @@ const ACTIVE: &[&str] = &[
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SupervisorLive {
+    #[serde(default)]
+    pub kind: SupervisorWorkKind,
+    #[serde(default)]
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub plan_id: Option<String>,
+    #[serde(default)]
+    pub spawned_at: Option<String>,
+    #[serde(default)]
+    pub prompt_delivered_at: Option<String>,
+    #[serde(default)]
+    pub last_heartbeat: Option<String>,
     /// The supervisor process is alive.
     pub running: bool,
     /// An intervention is in progress right now.
@@ -54,11 +77,21 @@ pub struct SupervisorLive {
 impl SupervisorLive {
     /// Active interventions and cleanup notices remain visible across coordinator restarts.
     pub fn visible(&self, coordinator_running: bool) -> bool {
-        self.active || self.cleanup_notice.is_some() || !coordinator_running
+        self.kind == SupervisorWorkKind::Response
+            || self.active
+            || self.cleanup_notice.is_some()
+            || !coordinator_running
     }
 
     /// Short label for the row's task column.
     pub fn subject(&self) -> String {
+        if self.kind == SupervisorWorkKind::Response {
+            return if self.task_ids.is_empty() {
+                format!("response {}", self.job_id.as_deref().unwrap_or("pending"))
+            } else {
+                format!("response {}", self.task_ids.join(", "))
+            };
+        }
         if self.task_ids.is_empty() {
             format!("incident {}", self.incident_id)
         } else {
@@ -69,13 +102,42 @@ impl SupervisorLive {
 
 /// Keep a completed intervention visible when its last cleanup needs explaining.
 pub fn load(paths: &ProjectPaths) -> Option<SupervisorLive> {
-    let raw = std::fs::read_to_string(paths.root.join(".macc/log/supervisor/latest.json")).ok()?;
-    let report: Value = serde_json::from_str(&raw).ok()?;
-    let running = super::instance::Instance::running(&paths.root)
+    let running = process_running(paths);
+    let repair = std::fs::read(paths.root.join(".macc/log/supervisor/latest.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .and_then(|report| from_report(&report, running));
+    let response = match responses::load(paths) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(%error, "Cannot read supervisor response activity");
+            None
+        }
+    };
+    select(response, repair)
+}
+
+/// Observe the registered process identity without acquiring a control lock.
+pub fn process_running(paths: &ProjectPaths) -> bool {
+    super::instance::Instance::observed_running(&paths.root)
         .ok()
         .flatten()
-        .is_some();
-    from_report(&report, running)
+        .is_some()
+}
+
+fn select(
+    response: Option<SupervisorLive>,
+    repair: Option<SupervisorLive>,
+) -> Option<SupervisorLive> {
+    // A repair in progress takes precedence over waiting responses, not over
+    // a response currently being processed. Completed repairs are not a gate.
+    if response.as_ref().is_some_and(|r| r.active) {
+        response
+    } else if repair.as_ref().is_some_and(|r| r.active) {
+        repair
+    } else {
+        response.or(repair)
+    }
 }
 
 fn from_report(report: &Value, running: bool) -> Option<SupervisorLive> {
@@ -126,6 +188,21 @@ fn from_report(report: &Value, running: bool) -> Option<SupervisorLive> {
     // A phase recorded as in progress by a dead process is not progressing.
     let orphaned = in_progress && !running;
     Some(SupervisorLive {
+        kind: SupervisorWorkKind::Repair,
+        job_id: None,
+        plan_id: None,
+        spawned_at: report
+            .pointer("/agent_activity/spawned_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        prompt_delivered_at: report
+            .pointer("/agent_activity/prompt_delivered_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        last_heartbeat: report
+            .pointer("/agent_activity/observed_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         running,
         active: in_progress && running,
         cleanup_notice,

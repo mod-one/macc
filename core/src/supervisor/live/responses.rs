@@ -1,0 +1,161 @@
+//! Read durable response jobs without reconciling, locking or creating a store.
+use super::{response_activity::ResponseActivity, SupervisorLive, SupervisorWorkKind};
+use crate::{
+    coordinator::decisions::{Store, SupervisedResponse},
+    ProjectPaths, Result,
+};
+use serde_json::Value;
+
+mod liveness;
+mod resume;
+
+pub(super) fn load(paths: &ProjectPaths) -> Result<Option<SupervisorLive>> {
+    let current = crate::supervisor::instance::Instance::observed_running(&paths.root)?;
+    let Some(store) = Store::inspect_registered(&paths.root)? else {
+        return Ok(None);
+    };
+    let jobs = store.supervisor_responses()?;
+    let selected = jobs.iter().filter(|job| visible(job)).max_by_key(|job| {
+        (
+            matches!(job.status.as_str(), "processing" | "applying"),
+            job.recorded_at.as_str(),
+        )
+    });
+    selected
+        .map(|job| {
+            let (activity, notice) = match ResponseActivity::read(&paths.root, job) {
+                Ok(activity) => (activity, None),
+                Err(error) => {
+                    tracing::warn!(job_id=%job.id, %error, "Cannot read response execution details");
+                    (None, Some(format!("Execution details unavailable: {error}")))
+                }
+            };
+            let agent = activity
+                .as_ref()
+                .and_then(|a| std::fs::read(a.log_dir.join("agent-status.json")).ok())
+                .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
+            let mut live = from_job(job, activity.as_ref(), agent.as_ref(), current.as_ref());
+            if let Some(notice) = notice {
+                live.reason = Some(match live.reason { Some(reason) => format!("{reason}; {notice}"), None => notice });
+            }
+            Ok(live)
+        })
+        .transpose()
+}
+
+fn visible(job: &SupervisedResponse) -> bool {
+    resume::pending(job).is_some()
+        || (!matches!(job.status.as_str(), "applied" | "superseded")
+            && (job.status != "no_change"
+                || job.proposal.as_ref().is_some_and(|proposal| {
+                    matches!(
+                        proposal.action,
+                        crate::coordinator::decisions::SupervisorResponseAction::KeepBlocked
+                            | crate::coordinator::decisions::SupervisorResponseAction::Clarify
+                    )
+                })))
+}
+
+fn from_job(
+    job: &SupervisedResponse,
+    activity: Option<&ResponseActivity>,
+    agent: Option<&Value>,
+    current: Option<&crate::supervisor::instance::Instance>,
+) -> SupervisorLive {
+    let running = current.is_some();
+    let observation = liveness::observe(job, activity, agent, current, chrono::Utc::now());
+    let active = observation == liveness::Observation::Active;
+    let agent_text = |field: &str| {
+        agent
+            .and_then(|v| v.get(field))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let resume = resume::pending(job);
+    let status = if let Some(resume) = resume {
+        resume::status(resume)
+    } else if let Some(status) = observation.status() {
+        status
+    } else if job.status == "processing"
+        && (activity.is_some_and(|a| a.phase == "validating")
+            || agent_text("state").as_deref() == Some("exited"))
+    {
+        "validating"
+    } else if job.status == "processing"
+        && agent_text("prompt_delivered_at").is_some()
+        && matches!(
+            agent_text("state").as_deref(),
+            Some("running" | "prompt_delivered")
+        )
+    {
+        "analyzing"
+    } else if job.status == "no_change" {
+        "blocked"
+    } else {
+        job.status.as_str()
+    };
+    let mut task_ids = job.original.request.affected_tasks.clone();
+    task_ids.push(job.original.request.task_id.clone());
+    task_ids.retain(|id| !id.is_empty());
+    task_ids.sort();
+    task_ids.dedup();
+    let activity_label = match status {
+        "queued" => "Response queued; no effects applied",
+        "processing" => "Preparing response analysis; provider delivery not yet confirmed",
+        "analyzing" => {
+            "Analyzing the operator response; result pending (heartbeat is not proof of progress)"
+        }
+        "validating" => "Checking the proposed response effects; no worker restart confirmed",
+        "applying" => "Applying authorized response effects; worker restart not confirmed",
+        "awaiting_approval" => "Waiting for approval of the proposed effects",
+        "waiting_observation" => "Response retained; current execution is not verified",
+        "interrupted" => "Response execution interrupted; waiting for native recovery",
+        "resume_blocked" | "resume_needs_review" => "Plan effects applied; worker restart blocked",
+        "resume_pending" => "Plan effects applied; resume checks not yet complete",
+        "resume_ready" => "Plan effects applied; resume checks passed, worker start not observed",
+        "worker_started" => "Worker started; revised context acknowledgement not yet observed",
+        "waiting_external" | "waiting_dependency" | "waiting_turn" => {
+            "Plan effects applied; affected work is waiting, not completed"
+        }
+        _ => "Response retained; inspect its recorded cause",
+    };
+    SupervisorLive {
+        kind: SupervisorWorkKind::Response,
+        job_id: Some(job.id.clone()),
+        plan_id: Some(job.plan_id.clone()),
+        spawned_at: agent_text("spawned_at"),
+        prompt_delivered_at: agent_text("prompt_delivered_at"),
+        last_heartbeat: agent_text("observed_at"),
+        running, active, status: status.into(), attempt: u64::from(job.attempts),
+        incident_id: String::new(), task_ids,
+        tool: activity.map(|a| a.tool.clone()), model: activity.map(|a| a.model.clone()), effort: activity.map(|a| a.effort.clone()),
+        activity: Some(if job.status == "no_change" {
+            activity_label.replace("Plan effects applied", "Response context retained")
+        } else { activity_label.into() }),
+        started_at: Some(activity.map_or(&job.recorded_at, |a| &a.started_at).clone()),
+        phase_started_at: if status == "analyzing" { agent_text("prompt_delivered_at") }
+            else if let Some(resume) = resume { resume.checked_at.clone() }
+            else if status == "applying" { job.acknowledged_at.clone() }
+            else { activity.map(|a| a.phase_started_at.clone()) },
+        diagnosis: (!job.interpretation.is_empty()).then(|| job.interpretation.clone()),
+        reason: if let Some(resume) = resume { resume.reason.as_ref().map(|reason| format!("{}: {reason}", resume.task_id)) }
+            else if let Some(reason) = observation.reason() { Some(reason.into()) }
+            else { (!active && !job.detail.is_empty()).then(|| job.detail.clone()) },
+        next_action: Some(match status {
+            "queued" if !running => "Start the supervisor to process the recorded response",
+            "queued" | "processing" | "analyzing" | "validating" | "applying" => "Follow the response activity; do not resend the same instruction",
+            "awaiting_approval" => "Open Inbox and review the proposed effects",
+            "resume_needs_review" => "Open the response delivery details and review the retained-work diff; the plan decision does not need to be repeated",
+            "resume_blocked" => "Open the response delivery details and resolve the recorded resume cause before retrying",
+            "resume_pending" | "resume_ready" | "worker_started" => "Follow the response delivery details; applied effects are not proof of worker completion",
+            "interrupted" | "waiting_observation" if running => "Inspect the retained response logs; a new supervisor has not yet verified or reclaimed this invocation",
+            "interrupted" | "waiting_observation" => "Inspect the response logs, then start the supervisor; the response and retained work are preserved",
+            _ => "Open Inbox and inspect the response outcome before retrying",
+        }.into()),
+        target_branch: None, worktree: activity.and_then(|a| a.worktree.as_ref()).map(|p| p.display().to_string()),
+        cleanup_notice: None, log_dir: activity.map(|a| a.log_dir.display().to_string()), findings: vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests;

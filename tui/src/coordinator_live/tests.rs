@@ -63,6 +63,60 @@ fn state_with_worker_and_intervention() -> (tempfile::TempDir, AppState) {
 }
 
 #[test]
+fn live_response_row_is_pinned_without_inflating_task_counts() {
+    let (_project, mut state) = state_with_worker_and_intervention();
+    let live = state
+        .observations
+        .latest
+        .as_mut()
+        .unwrap()
+        .intervention
+        .as_mut()
+        .unwrap();
+    live.kind = macc_core::supervisor::live::SupervisorWorkKind::Response;
+    live.job_id = Some("response-42".into());
+    live.status = "resume_needs_review".into();
+    live.activity = Some("Plan effects applied; worker restart blocked".into());
+    handle_key(&mut state, KeyCode::Up);
+    let screen = text(&render(&state, 180, 48));
+    assert!(
+        screen.contains("LIVE TASKS · supervisor response"),
+        "{screen}"
+    );
+    assert!(screen.contains("response BOOT-VERIFY"), "{screen}");
+    assert!(
+        screen.contains("Plan effects applied; worker restart blocked"),
+        "{screen}"
+    );
+    assert!(screen.contains("tasks 2 · todo 0"), "{screen}");
+    assert!(state.selected_live_task().is_none());
+}
+
+#[test]
+fn live_breakdown_uses_shared_backend_attribution() {
+    let (project, mut state) = state_with_worker_and_intervention();
+    macc_core::coordinator::state::coordinator_state_registry_save(
+        project.path(),
+        &Default::default(),
+        &serde_json::json!({"tasks":[
+            {"id":"ROOT", "state":"blocked", "task_runtime":{"last_error_code":"E903"}},
+            {"id":"CHILD", "state":"blocked", "task_runtime":{"last_error_code":"E905"}},
+            {"id":"EXTERNAL", "state":"blocked", "task_runtime":{"last_error_code":"E904"}},
+            {"id":"BOOT-DOC", "state":"in_progress"}
+        ]}),
+    )
+    .unwrap();
+    state.coordinator_snapshot.as_mut().unwrap().blocked = 3;
+    state.coordinator_snapshot.as_mut().unwrap().total = 4;
+    let screen = text(&render(&state, 180, 48));
+    assert!(
+        screen.contains("1 root block(s), 1 external wait(s), 1 dependent task(s)"),
+        "{screen}"
+    );
+    assert!(screen.contains("blocked 3"), "{screen}");
+}
+
+#[test]
 fn supervisor_diagnosis_stays_visible_in_last_result_after_closing_the_popup() {
     let (_project, mut state) = state_with_worker_and_intervention();
     let summary = state.coordinator_run_summary.as_mut().unwrap();

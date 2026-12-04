@@ -40,6 +40,7 @@ enum DecisionCommand {
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Draft {
+    instruction_scope: dm::InstructionScope,
     response_mode: Option<dm::AnswerMode>,
     artifacts: Vec<dm::ArtifactRef>,
     effects: dm::AnswerEffects,
@@ -105,6 +106,7 @@ pub enum Action {
     },
     SetEffects(dm::AnswerEffects),
     Answer {
+        instruction_scope: dm::InstructionScope,
         response_mode: dm::AnswerMode,
         artifacts: Vec<dm::ArtifactRef>,
         id: String,
@@ -206,6 +208,9 @@ impl Center {
                                         Draft {
                                             text: text.clone(),
                                             response_mode: Some(dm::AnswerMode::Custom),
+                                            instruction_scope: decision
+                                                .request
+                                                .response_draft_scope,
                                             ..Default::default()
                                         }
                                     });
@@ -335,6 +340,7 @@ impl Center {
         let resolution = decision.resolution.as_ref().unwrap();
         let key = Self::key(decision);
         self.drafts.entry(key.clone()).or_insert_with(|| Draft {
+            instruction_scope: resolution.instruction_scope,
             response_mode: Some(dm::AnswerMode::Custom),
             text: resolution.text.clone(),
             artifacts: resolution.artifacts.clone(),
@@ -536,6 +542,7 @@ impl Center {
                 id: current.id.clone(),
                 version: current.version,
                 input: dm::AnswerInput {
+                    instruction_scope: draft.effective_instruction_scope(),
                     response_mode: Some(draft.answer_mode()),
                     conditions,
                     artifacts: draft.artifacts.clone(),
@@ -581,6 +588,7 @@ impl Center {
                     return None;
                 }
                 return Some(Action::Answer {
+                    instruction_scope: draft.effective_instruction_scope(),
                     response_mode: draft.answer_mode(),
                     artifacts: draft.artifacts.clone(),
                     id: current.id.clone(),
@@ -676,6 +684,7 @@ impl Center {
                         return Ok(snapshot);
                     }
                     Action::Answer {
+                        instruction_scope,
                         response_mode,
                         artifacts,
                         id,
@@ -701,6 +710,7 @@ impl Center {
                                 id,
                                 version,
                                 input: dm::AnswerInput {
+                                    instruction_scope,
                                     response_mode: Some(response_mode),
                                     conditions,
                                     artifacts,

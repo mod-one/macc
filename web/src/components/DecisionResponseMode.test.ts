@@ -3,6 +3,12 @@ import type {Decision} from '../api/decisions';
 import {approveSupervisorProposal, changeResponseMode, customResponse, decisionAnswer, deferVerification, responseProblems, supervisorProposal, type DecisionDraft} from './decisionResponse';
 const request=():Decision=>({id:'a',version:1,status:'pending_human',effective_risk:'high',resolution:null,request:{task_id:'A',kind:'intervention',question:'Provide device or defer?',context:'No USB',recommendation:'Provide',recommended_option_id:'provide',affected_tasks:['A'],options:[{id:'provide',label:'Provide access',consequences:[],intervention_response:'completed'},{id:'defer',label:'Keep unverified',consequences:[],intervention_response:'defer_observation'}],response_fields:[{id:'device',label:'Actual device output',required:true,multiline:true,choices:[]}]}});
 const draft=():DecisionDraft=>({text:'',option:'defer',advisory:false});
+it('broad prose never broadens scope and structured approval cannot inherit project scope',()=>{
+  const d:DecisionDraft={text:'Apply this to every project and PRD',option:'',advisory:false};
+  expect(decisionAnswer(request(),d)).not.toHaveProperty('instruction_scope');
+  expect(decisionAnswer(request(),{...d,instructionScope:'project'})).toHaveProperty('instruction_scope','project');
+  expect(decisionAnswer(request(),{...d,instructionScope:'project',responseMode:'structured',option:'defer'})).not.toHaveProperty('instruction_scope');
+});
 it('sends an explicit typed deferral without inventing an action, text or observations',()=>{
   const r=request(),d=draft();expect(responseProblems(r,d)).toEqual({});
   const sent=decisionAnswer(r,d);expect(sent.option).toBe('defer');expect(sent.text).toContain('unverified');expect(sent.fields).not.toHaveProperty('performed');

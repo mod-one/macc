@@ -7,9 +7,10 @@ pub(super) fn proposal_request(
     proposal: &SupervisorResponseProposal,
 ) -> crate::Result<Request> {
     let clarify = proposal.action == SupervisorResponseAction::Clarify;
-    let mut affected = job.original.request.affected_tasks.clone();
-    if !affected.contains(&job.original.request.task_id) {
-        affected.push(job.original.request.task_id.clone());
+    let subject = store.supervisor_response_subject(job)?;
+    let mut affected = subject.request.affected_tasks.clone();
+    if !affected.contains(&subject.request.task_id) {
+        affected.push(subject.request.task_id.clone());
     }
     // Targets become published scope only after the native proposal guard validates them.
     for operation in proposal.patch.iter().flat_map(|patch| &patch.operations) {
@@ -36,9 +37,9 @@ pub(super) fn proposal_request(
     };
     let mut request = serde_json::from_value(json!({
         "idempotency_key":format!("{PREFIX}{}", job.id), "topic":format!("{PREFIX}{}", job.id),
-        "task_id":job.original.request.task_id, "affected_tasks":affected,
-        "scope":job.original.request.scope, "requirement_refs":job.original.request.requirement_refs,
-        "affected_paths":job.original.request.affected_paths, "impact":job.original.request.impact,
+        "task_id":subject.request.task_id, "affected_tasks":affected,
+        "scope":subject.request.scope, "requirement_refs":subject.request.requirement_refs,
+        "affected_paths":subject.request.affected_paths, "impact":subject.request.impact,
         "kind":if clarify { "clarification" } else { "decision" },
         "question":if clarify { proposal.clarification.clone().unwrap_or_default() } else { "Apply these proposed changes?".into() },
         "context":encode(&json!({"source_decision":{"id":job.original.id,"version":job.original.version},"original_request":job.original.request,"original_response":job.original.resolution,"proposal":proposal}))?,

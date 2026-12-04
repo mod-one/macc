@@ -218,6 +218,8 @@ pub struct Request {
     /// An editable message to review, never a resolution or an authorization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_draft: Option<String>,
+    #[serde(default, skip_serializing_if = "super::InstructionScope::is_task")]
+    pub response_draft_scope: super::InstructionScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intervention: Option<UserIntervention>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -281,6 +283,8 @@ fn default_scope() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Resolution {
+    #[serde(default, skip_serializing_if = "super::InstructionScope::is_task")]
+    pub instruction_scope: super::InstructionScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_mode: Option<AnswerMode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -424,6 +428,9 @@ pub struct ContextPackage {
     pub dependency_contracts: BTreeMap<String, Value>,
     pub policy: Policy,
     pub bindings: Vec<Decision>,
+    /// Native per-plan completion facts; the original decision status stays unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan_reconciliations: Vec<Value>,
     pub context_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_context: Option<Value>,
@@ -473,6 +480,8 @@ pub struct ResponseField {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AnswerInput {
+    #[serde(default, skip_serializing_if = "super::InstructionScope::is_task")]
+    pub instruction_scope: super::InstructionScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_mode: Option<AnswerMode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

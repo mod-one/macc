@@ -41,6 +41,10 @@ finish_checkpoint() {
     return 1
   fi
   checkpoint_finished=true
+  if [[ "$(jq -r '.validation.capture.resume_required // false' <<<"$response")" == true ]]; then
+    checkpoint_precondition "$(jq -r '.validation.capture.resume_reason' <<<"$response")"
+    return 2
+  fi
 }
 
 checkpoint_acknowledged() {

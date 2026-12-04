@@ -22,6 +22,14 @@ fn instruction_and_evidence_round_trip_without_rewriting() {
             "Please reconcile.",
         ],
         vec!["--task", "T", "--evidence", "  checked\n"],
+        vec![
+            "--task",
+            "T",
+            "--instruction",
+            "Use current configuration",
+            "--instruction-scope",
+            "project",
+        ],
     ] {
         let command = parse_args(&args(&values)).unwrap();
         let invocation = coordinator_command_invocation(&command).unwrap();
@@ -38,6 +46,22 @@ fn unblock_requires_meaningful_evidence_or_instruction() {
         vec!["--instruction", "Use current configuration"],
         vec!["--task", "T", "--instruction"],
         vec!["--task", "T", "--unknown", "value"],
+        vec![
+            "--task",
+            "T",
+            "--evidence",
+            "checked",
+            "--instruction-scope",
+            "project",
+        ],
+        vec![
+            "--task",
+            "T",
+            "--instruction",
+            "continue",
+            "--instruction-scope",
+            "global",
+        ],
     ] {
         assert!(parse_args(&args(&values)).is_err(), "{values:?}");
     }

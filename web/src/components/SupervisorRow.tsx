@@ -11,15 +11,17 @@ export interface SupervisorRowProps {
  * coordinator task, so it carries its own badge, tint and wording.
  */
 export function SupervisorRow({ supervisor, now }: SupervisorRowProps) {
+  const response = supervisor.kind === 'response';
   const tone = supervisor.active || supervisor.status === 'recovered' ? 'var(--info)' : 'var(--warning)';
   const subject =
     supervisor.task_ids.length > 0
-      ? `repair ${supervisor.task_ids.join(', ')}`
-      : `incident ${supervisor.incident_id}`;
+      ? `${response ? 'response' : 'repair'} ${supervisor.task_ids.join(', ')}`
+      : response ? `response ${supervisor.job_id ?? 'pending'}` : `incident ${supervisor.incident_id}`;
 
   return (
     <li
       data-testid="supervisor-row"
+      data-job-id={supervisor.job_id ?? undefined}
       className="border-l-2 px-4 py-2.5"
       style={{ borderLeftColor: tone, backgroundColor: 'var(--bg-elevated)' }}
     >
@@ -27,7 +29,7 @@ export function SupervisorRow({ supervisor, now }: SupervisorRowProps) {
         <span
           className="shrink-0 rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
           style={{ color: tone, border: `1px solid ${tone}` }}
-          title="Supervisor intervention, not a coordinator task"
+          title="Supervisor activity, not a coordinator task"
         >
           Supervisor
         </span>
@@ -51,6 +53,14 @@ export function SupervisorRow({ supervisor, now }: SupervisorRowProps) {
         <p className="mt-1 truncate text-xs text-[var(--text-secondary)]">
           Doing: {supervisor.activity}
         </p>
+      )}
+      {response && (
+        <div className="mt-1 text-xs text-[var(--text-muted)]">
+          {supervisor.model && <p>Model: {supervisor.model}{supervisor.effort ? ` / ${supervisor.effort}` : ''}</p>}
+          <p>AI started: {supervisor.spawned_at ?? 'not observed'} | Prompt sent: {supervisor.prompt_delivered_at ?? 'not confirmed'}</p>
+          {supervisor.last_heartbeat && <p>Heartbeat: {elapsedLabel(supervisor.last_heartbeat, now)} ago</p>}
+          <p>Heartbeat is process liveness, not proof of progress or success.</p>
+        </div>
       )}
       {supervisor.reason && (
         <p className="mt-1 text-xs" style={{ color: 'var(--error)' }}>

@@ -390,6 +390,7 @@ fn coordinator_start_command_process_with_pid(
 ) -> Result<(CoordinatorProcessHandle, LaunchedGroup)> {
     let root = &paths.root;
     if command == "run" {
+        crate::coordinator::decisions::check_applied_response_launch(root)?;
         if crate::git::git_common_dir(root).is_ok() {
             crate::persistent::prepare(root)?;
         }

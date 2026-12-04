@@ -56,6 +56,9 @@ pub struct QueueSummary {
     pub reviewing: usize,
     pub changes_requested: usize,
     pub blocked: usize,
+    /// Disjoint categories; their sum is `blocked`. Older snapshots omit this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_breakdown: Option<super::blocked::BlockedBreakdown>,
     pub merged: usize,
     pub failed: usize,
     pub total: usize,

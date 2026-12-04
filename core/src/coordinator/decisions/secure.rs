@@ -278,6 +278,7 @@ impl Store {
             .answered_version
             .unwrap_or(previous.version.saturating_sub(1));
         let input = AnswerInput {
+            instruction_scope: r.instruction_scope,
             response_mode: r.response_mode,
             conditions: r.conditions.clone(),
             artifacts: r.artifacts.clone(),

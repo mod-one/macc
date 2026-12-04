@@ -10,6 +10,7 @@ mod model;
 pub mod recovery;
 #[cfg(test)]
 mod resume_tests;
+pub mod review;
 mod schema;
 mod slot_reassignment;
 #[cfg(test)]
@@ -28,6 +29,19 @@ pub(super) fn make(
     a: &Authority,
     request: &ContextRequest,
     reason: &str,
+) -> Result<Checkpoint> {
+    let task = request.identity["task_id"].as_str().unwrap_or_default();
+    let binding = crate::coordinator::decisions::checkpoint_binding(root, task)?;
+    make_with_binding(root, a, request, reason, binding)
+}
+
+/// Capture evidence under an already authenticated invocation, not a new execution grant.
+pub(super) fn make_with_binding(
+    root: &Path,
+    a: &Authority,
+    request: &ContextRequest,
+    reason: &str,
+    binding: Option<Value>,
 ) -> Result<Checkpoint> {
     super::leases::validate_import_identity(root, &request.identity)?;
     if !matches!(
@@ -74,7 +88,7 @@ pub(super) fn make(
         })
         .unwrap_or_default();
     let mut c = Checkpoint {
-        decision_context: crate::coordinator::decisions::checkpoint_binding(root, task_id)?,
+        decision_context: binding,
         schema_version: 1,
         id: uuid::Uuid::new_v4().to_string(),
         project_id: a.project_id.clone(),

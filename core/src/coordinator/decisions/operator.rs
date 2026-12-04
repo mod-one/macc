@@ -86,7 +86,21 @@ impl Store {
     /// selected reference branch or borrows a colliding task identity.
     pub fn operator_in_scope(&self, plan: &Plan, intent: &OperatorIntent) -> crate::Result<()> {
         if let Some(id) = intent.decision_id() {
-            self.decision_in_scope(plan, id)?;
+            if let Err(scope_error) = self.decision_in_scope(plan, id) {
+                let target = self.plan(&self.decision(id)?.plan_id)?;
+                if matches!(intent, OperatorIntent::Revoke { .. })
+                    && plan.project_id == target.project_id
+                    && self.is_project_instruction_root(id)?
+                {
+                    return Ok(());
+                }
+                if plan.project_id != target.project_id
+                    || plan.reference_branch != target.reference_branch
+                    || !self.is_project_instruction_decision(id)?
+                {
+                    return Err(scope_error);
+                }
+            }
         }
         let requested = match intent {
             OperatorIntent::EvidencePermission { plan_id, .. }
@@ -455,6 +469,7 @@ impl Store {
                     r.answered_version == Some(*version)
                         && r.text == input.text
                         && r.fields == input.fields
+                        && r.instruction_scope == input.instruction_scope
                         && r.attestation.as_ref() == Some(proof)
                 }) {
                     return Ok(Some(json!(d)));

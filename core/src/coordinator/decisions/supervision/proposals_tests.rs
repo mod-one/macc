@@ -90,6 +90,8 @@ fn approve(store: &mut Store, context: &SupervisorResponseContext, apply_patch: 
 mod authority;
 #[path = "proposals_tests/effects.rs"]
 mod effects;
+#[path = "proposals_tests/external_deferrals.rs"]
+mod external_deferrals;
 #[path = "proposals_tests/governance.rs"]
 mod governance;
 #[path = "proposals_tests/lifecycle.rs"]

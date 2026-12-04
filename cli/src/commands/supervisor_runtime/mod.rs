@@ -92,8 +92,17 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
     let response_owner = responses::owner();
     loop {
         // Response reconciliation precedes wake/replay and does not require an incident.
-        if let Err(error) = responses::process_one(&paths, &response_owner).await {
-            tracing::warn!(%error, "Supervisor response processing failed; watchdog continues");
+        let response_processed = match responses::process_one(&paths, &response_owner).await {
+            Ok(processed) => processed,
+            Err(error) => {
+                tracing::warn!(%error, "Supervisor response processing failed; watchdog continues");
+                false
+            }
+        };
+        if let Err(error) =
+            macc_core::coordinator::decisions::refresh_supervised_resume(&paths.root)
+        {
+            tracing::warn!(%error, "Supervisor effects applied; execution tracking requires inspection");
         }
         let canonical = macc_core::load_canonical_config(&paths.config_path)?;
         let config = canonical.automation.supervisor.clone().unwrap_or_default();
@@ -364,7 +373,11 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
                 }
             }
         }
-        tokio::time::sleep(Duration::from_secs(config.watchdog_interval_seconds.max(1))).await;
+        if response_processed {
+            tokio::task::yield_now().await;
+        } else {
+            tokio::time::sleep(Duration::from_secs(config.watchdog_interval_seconds.max(1))).await;
+        }
     }
 }
 fn io(path: &Path, source: std::io::Error) -> MaccError {

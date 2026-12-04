@@ -45,6 +45,8 @@ pub(super) async fn process_one(paths: &ProjectPaths, owner: &str) -> Result<boo
             "Legacy operator responses queued for supervised reconciliation"
         );
     }
+    // Discover repaired/new configured sources even when no response job is queued.
+    store.refresh_project_instructions()?;
     store.reconcile_supervisor_responses()?;
     let now = chrono::Utc::now().timestamp();
     if !store
@@ -117,6 +119,24 @@ async fn process_claimed(
     owner: &str,
     dir: &Path,
 ) -> Result<()> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut activity = macc_core::supervisor::live::response_activity::ResponseActivity {
+        job_id: context.job.id.clone(),
+        attempt: context.job.attempts,
+        owner: owner.to_owned(),
+        supervisor: macc_core::supervisor::live::response_activity::SupervisorObservation::current(
+            &paths.root,
+        )?,
+        phase: "preparing".into(),
+        started_at: now.clone(),
+        phase_started_at: now,
+        tool: agent.id.clone(),
+        model: agent.model.clone(),
+        effort: agent.effort.clone(),
+        log_dir: dir.to_owned(),
+        worktree: None,
+    };
+    activity.write(&paths.root)?;
     write_json(
         &dir.join("context.json"),
         &serde_json::to_value(context).map_err(|e| MaccError::Validation(e.to_string()))?,
@@ -134,6 +154,8 @@ async fn process_claimed(
         &target,
         config.retain_repair_branches,
     )?;
+    activity.worktree = Some(cwd.clone());
+    activity.write(&paths.root)?;
     let result = async {
         agent.prepare_settings(&cwd)?;
         // A previous interrupted proposal is not the result of this invocation.
@@ -181,6 +203,9 @@ async fn process_claimed(
             return Err(error);
         }
     };
+    activity.phase = "validating".into();
+    activity.phase_started_at = chrono::Utc::now().to_rfc3339();
+    activity.write(&paths.root)?;
     let cleanup = workspace::finish(
         &paths.root,
         &workspace_id,

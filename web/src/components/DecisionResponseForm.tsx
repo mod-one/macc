@@ -65,6 +65,13 @@ export function DecisionResponseForm({current, snapshot, draft, update, busy, st
     <label className="block text-sm font-medium" htmlFor={idFor('text')}>{custom ? 'Your response' : intervention && answering || !!draft.option || !!choiceText(current,draft) ? 'Additional note (optional)' : 'Answer / conditions / remarks'}</label>
     <textarea {...a11y('text')} autoFocus rows={custom ? 5 : 3} value={draft.text} onChange={e => {update({text: e.target.value}); setErrors(old => {const next = {...old}; delete next.text; return next;});}} className={fieldClass} />{issue('text')}
     {custom && <p className="text-sm text-[var(--text-secondary)]">Your exact words are recorded for the supervisor. This does not claim an action was performed, approve an operation or pass a check. If the supervisor is stopped, the response waits; sending does not start it.</p>}
+    {custom && <label className="block text-sm font-medium">Instruction scope
+      <select value={draft.instructionScope??'task'} disabled={busy || stale} onChange={e=>update({instructionScope:e.target.value as 'task'|'project'})} className={fieldClass}>
+        <option value="task">This task and its dependent work</option>
+        <option value="project">Entire current project: all queued and future PRDs</option>
+      </select>
+      {draft.instructionScope==='project' && <span className="block text-sm font-normal text-[var(--text-secondary)]">Every queued PRD will be examined now, separately. Future PRDs inherit this directive until it is revoked. No other project is affected; consequential changes still require MACC authorization.</span>}
+    </label>}
     <div className="flex flex-wrap gap-2">
       {!custom && <button type="button" className="rounded border px-3 py-2" onClick={()=>{update(customResponse(draft));setErrors({});}}>Write a custom answer</button>}
       <button type="button" className="rounded border px-3 py-2" onClick={()=>{update(deferVerification(draft));setErrors({});}}>Defer verification and continue implementation</button>

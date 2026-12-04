@@ -39,6 +39,26 @@ pub fn submit_intent(
     evidence: &str,
     instruction: Option<&str>,
 ) -> Result<UnblockOutcome> {
+    submit_intent_scoped(
+        paths,
+        coordinator_cfg,
+        env_cfg,
+        task_id,
+        evidence,
+        instruction,
+        dm::InstructionScope::Task,
+    )
+}
+
+pub fn submit_intent_scoped(
+    paths: &ProjectPaths,
+    coordinator_cfg: Option<&CoordinatorConfig>,
+    env_cfg: &CoordinatorEnvConfig,
+    task_id: &str,
+    evidence: &str,
+    instruction: Option<&str>,
+    instruction_scope: dm::InstructionScope,
+) -> Result<UnblockOutcome> {
     if let Some(instruction) = instruction {
         if instruction.trim().is_empty() {
             return Err(MaccError::Validation(
@@ -50,13 +70,22 @@ pub fn submit_intent(
                 "Decision management is disabled. Review and explicitly enable it with `macc decisions config --enabled true` before submitting an instruction; the task was not unblocked.".into(),
             ));
         }
-        let decision = dm::submit_unblock_instruction(&paths.root, task_id, instruction, evidence)?;
+        let decision = dm::submit_unblock_instruction_scoped(
+            &paths.root,
+            task_id,
+            instruction,
+            evidence,
+            instruction_scope,
+        )?;
         return Ok(UnblockOutcome::Recorded {
             task_id: task_id.into(),
             decision_id: decision.id,
             version: decision.version,
             status: decision.status,
         });
+    }
+    if instruction_scope != dm::InstructionScope::Task {
+        return Err(MaccError::Validation("--instruction-scope project requires --instruction; evidence cannot authorize project changes".into()));
     }
     super::execute(paths, coordinator_cfg, env_cfg, task_id, evidence)?;
     Ok(UnblockOutcome::Applied {
@@ -65,12 +94,30 @@ pub fn submit_intent(
 }
 
 pub(crate) fn parse_args(args: &[String]) -> Result<CoordinatorCommand> {
-    let values = parse_named_args(args, &["--task", "--evidence", "--instruction"])?;
+    let values = parse_named_args(
+        args,
+        &[
+            "--task",
+            "--evidence",
+            "--instruction",
+            "--instruction-scope",
+        ],
+    )?;
     let task_id = values
         .get("--task")
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| MaccError::Validation("unblock-task requires --task <id>".into()))?;
     let instruction = values.get("--instruction").cloned();
+    let instruction_scope = values
+        .get("--instruction-scope")
+        .map(|v| v.parse())
+        .transpose()?
+        .unwrap_or_default();
+    if instruction_scope == dm::InstructionScope::Project && instruction.is_none() {
+        return Err(MaccError::Validation(
+            "--instruction-scope project requires --instruction".into(),
+        ));
+    }
     let evidence = values.get("--evidence").cloned().unwrap_or_default();
     if instruction.as_ref().is_some_and(|s| s.trim().is_empty()) {
         return Err(MaccError::Validation(
@@ -86,6 +133,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CoordinatorCommand> {
         task_id: task_id.clone(),
         evidence,
         instruction,
+        instruction_scope,
     })
 }
 

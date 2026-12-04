@@ -242,7 +242,9 @@ pub fn finish(root: &Path, request: &FinishRequest) -> Result<Checkpoint> {
         | "changes_requested" => request.result.as_str(),
         _ => return Err(error("Unknown checkpoint result")),
     };
-    let mut c = make(
+    let executed_binding =
+        super::super::leases::decision_pin(&tx, &request.key.session_id, request.key.generation)?;
+    let mut c = make_with_binding(
         root,
         &a,
         &ContextRequest {
@@ -250,7 +252,21 @@ pub fn finish(root: &Path, request: &FinishRequest) -> Result<Checkpoint> {
             phase: request.phase.clone(),
         },
         "invocation_finished",
+        executed_binding,
     )?;
+    let current_binding = crate::coordinator::decisions::checkpoint_binding(root, &c.task_id);
+    let resume_reason = match &current_binding {
+        Ok(binding) if crate::coordinator::decisions::compatible_checkpoint_binding(&c.decision_context, binding) => None,
+        Ok(_) => Some("DM_STALE: native decision binding changed; preserve work and resume the retained phase with fresh context".to_string()),
+        Err(error) => Some(error.to_string()),
+    };
+    c.validation["capture"] = json!({
+        "session_id":request.key.session_id,"generation":request.key.generation,
+        "phase":request.phase,"result":result,"executed_context":c.decision_context,
+        "current_context":current_binding.as_ref().ok(),
+        "resume_required":resume_reason.is_some(),"resume_reason":resume_reason,
+        "notice":"Evidence captured; no execution or completion authorization inferred"
+    });
     c.blocking_issues.push(format!(
         "Provider outcome: {result}; acceptance tests and delivery remain coordinator-owned"
     ));
@@ -296,13 +312,13 @@ pub fn finish(root: &Path, request: &FinishRequest) -> Result<Checkpoint> {
         "checkpoint_saved",
         json!({"checkpoint":c.id,"task":c.task_id,"phase":c.phase,"outcome":result,"acknowledged":request.acknowledged}),
     )?;
-    if sources_changed {
+    if sources_changed || resume_reason.is_some() {
         sql(tx.execute(
             "UPDATE task_checkpoints SET validation_state='needs_reconciliation' WHERE id=?1",
             [&c.id],
         ))?;
     }
-    if !sources_changed {
+    if !sources_changed && resume_reason.is_none() {
         crate::o2::extraction::phase_in(&tx, root, &c, result)?;
     }
     sql(tx.commit())?;

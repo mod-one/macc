@@ -895,9 +895,17 @@ export interface ApiQueueSummary {
   reviewing: number;
   changes_requested: number;
   blocked: number;
+  blocked_breakdown?: ApiBlockedBreakdown | null;
   merged: number;
   failed: number;
   total: number;
+}
+
+/** Disjoint groups of blocked registry tasks; excludes supervisor activity. */
+export interface ApiBlockedBreakdown {
+  roots: number;
+  external_waits: number;
+  dependents: number;
 }
 
 export interface ApiWorkerRuntime {
@@ -934,6 +942,14 @@ export interface ApiRuntimeEvent {
 
 /** The supervisor's intervention. Not a worker or a coordinator task. */
 export interface ApiSupervisorLive {
+  kind?: 'repair' | 'response';
+  job_id?: string | null;
+  plan_id?: string | null;
+  spawned_at?: string | null;
+  prompt_delivered_at?: string | null;
+  last_heartbeat?: string | null;
+  model?: string | null;
+  effort?: string | null;
   running: boolean;
   active: boolean;
   status: string;

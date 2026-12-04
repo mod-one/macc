@@ -13,6 +13,7 @@ export function TaskInstructionAction({ task }: { task: Task }) {
   const isOwner = useIsOwner();
   const [open, setOpen] = useState(false);
   const [instruction, setInstruction] = useState('');
+  const [instructionScope, setInstructionScope] = useState<'task'|'project'>('task');
   const [evidence, setEvidence] = useState('');
   const [pending, setPending] = useState(false);
   const inFlight = useRef(false);
@@ -29,6 +30,7 @@ export function TaskInstructionAction({ task }: { task: Task }) {
     try {
       const result = await mutateDecisions({
         action: 'unblock_instruction', task_id: task.id, instruction, evidence,
+        ...(instructionScope==='project'?{instruction_scope:'project'}:{}),
       });
       if (!result || typeof result !== 'object'
         || !('id' in result) || typeof result.id !== 'string'
@@ -83,6 +85,14 @@ export function TaskInstructionAction({ task }: { task: Task }) {
               placeholder="Use the current configuration. Defer the unavailable checks, report what remains unverified, and continue feasible work."
             />
           </div>
+          <div>
+            <label htmlFor={`${id}-scope`} className="mt-3 block text-sm">Instruction scope</label>
+            <select id={`${id}-scope`} value={instructionScope} disabled={pending || !!receipt} onChange={e=>setInstructionScope(e.target.value as 'task'|'project')} className="w-full rounded border border-[var(--border)] bg-[var(--bg-secondary)] p-2">
+              <option value="task">This task and its dependent work</option>
+              <option value="project">Entire current project: all queued and future PRDs</option>
+            </select>
+            {instructionScope==='project' && <p className="text-sm">All queued PRDs will be examined now. Future PRDs inherit this directive until revocation. No other project is affected; no check or change is approved by this message.</p>}
+          </div>
           <details>
             <summary className="cursor-pointer text-[var(--accent)]">Attach evidence or observation (optional)</summary>
             <label htmlFor={`${id}-evidence`} className="mt-3 block text-sm">Evidence / observation, not an instruction or a passed check</label>
@@ -93,8 +103,8 @@ export function TaskInstructionAction({ task }: { task: Task }) {
             />
           </details>
           <p className="text-sm text-[var(--text-secondary)]">
-            This action targets the active PRD only. For retained work, open its plan-scoped decision in Inbox;
-            this form does not select or restore a retained plan.
+            The originating task is in the active PRD. Task scope keeps its existing boundary;
+            explicit project scope reconciles the whole queue without selecting or restoring a retained plan.
           </p>
           <p className="text-sm text-[var(--text-secondary)]">
             The supervisor will prepare any necessary changes. Important effects require their own authorization.

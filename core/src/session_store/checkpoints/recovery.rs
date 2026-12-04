@@ -90,6 +90,11 @@ fn reconcile_mode(
     } = context::resolve(root, &previous)?;
     super::lifecycle::idle(&db, &current.worktree)?;
     let reviewed = if mode == ReconcileMode::Supervised {
+        if previous.worktree_dirty_digest != current.worktree_dirty_digest
+            || previous.worktree_content_digest != current.worktree_content_digest
+        {
+            return Err(error("Retained worker bytes changed; preview and confirm the exact diff before supervised reconciliation"));
+        }
         Some(
             reviewed_contract::authorization(root, &previous, &current)?.ok_or_else(|| {
                 error(
@@ -544,11 +549,16 @@ fn decision_context_ready(
             let sha = preview["current_sha256"]
                 .as_str()
                 .ok_or_else(|| error("Checkpoint preview has no confirmation digest"))?;
+            let capture_notice = if before["reason"] == "invocation_started" {
+                "No final checkpoint was captured for this invocation; its starting snapshot cannot establish the provenance of the retained changes."
+            } else {
+                "The retained work differs from the last saved checkpoint."
+            };
             return Err(crate::MaccError::CheckpointWorktreeReview {
                 id: id.clone(),
                 sha: sha.into(),
                 message: format!(
-                    "{task} · {phase} phase\nLocal work changed since checkpoint {id}.\nWorker: {worker}\nCurrent changed paths ({count}): {sample}\nKeeping these changes refreshes the checkpoint. Qualification remains open.\n{CODE} · {WORKTREE_DRIFT} · phase={phase} role={role} · inspect late or external writes (worktree_dirty_digest or content)."
+                    "{task} · {phase} phase\n{capture_notice}\nWorker: {worker}\nCurrent changed paths ({count}): {sample}\nContract revision authorized: {reviewed}. Keeping these changes refreshes the checkpoint, not acceptance. Review the diff before confirming; qualification remains open.\n{CODE} · {WORKTREE_DRIFT} · phase={phase} role={role} · inspect retained or external writes (worktree_dirty_digest or content)."
                 ),
             });
         }

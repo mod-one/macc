@@ -453,39 +453,12 @@ Performers cannot commit without it. Fix this first:\n\
                     ref id, ref sha, ..
                 },
             ) if interactive_recovery && recovery_action == CoordinatorCommand::ResumePausedRun => {
-                eprintln!("{err}");
-                eprintln!("[d] Inspect Git changes   [c] Keep changes and resume   [Enter] Later");
-                let mut answer = String::new();
-                std::io::stdin()
-                    .read_line(&mut answer)
-                    .map_err(|e| MaccError::Validation(e.to_string()))?;
-                match answer.trim() {
-                    "d" => {
-                        let preview = macc_core::session_store::checkpoints::reconcile(
-                            &paths.root,
-                            id,
-                            None,
-                        )?;
-                        if let Some(worker) = preview["current"]["worktree"].as_str() {
-                            println!(
-                                "{}",
-                                macc_core::git::status_porcelain(std::path::Path::new(worker))?
-                            );
-                        }
-                    }
-                    "c" => {
-                        crate::commands::gate_cli_mutation(&paths.root)?;
-                        macc_core::session_store::checkpoints::reconcile(
-                            &paths.root,
-                            id,
-                            Some(sha),
-                        )?;
-                    }
-                    _ => {
-                        println!("Resume deferred. Work preserved.");
-                        return Ok(());
-                    }
+                if !super::checkpoint_review::confirm(&paths.root, id, sha, &err.to_string())? {
+                    println!("Resume deferred. Work preserved.");
+                    return Ok(());
                 }
+                crate::commands::gate_cli_mutation(&paths.root)?;
+                macc_core::session_store::checkpoints::reconcile(&paths.root, id, Some(sha))?;
                 attempt = execute(recovery_action.clone());
             }
             Err(MaccError::PrdPlanDrift { plan_id, message })

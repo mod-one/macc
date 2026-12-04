@@ -52,7 +52,8 @@ impl Wake {
             if matches!(
                 decision.status.as_str(),
                 "resolved" | "superseded" | "investigating_requested"
-            ) || (decision.status == "awaiting_effects" && !continuity::unavailable(&decision))
+            ) || store.project_instruction_reconciled_for_plan(&decision, &plan)?
+                || (decision.status == "awaiting_effects" && !continuity::unavailable(&decision))
                 || (continuity::unavailable(&decision) && {
                     let paths = ProjectPaths::from_root(root);
                     let canonical = crate::load_canonical_config(&paths.config_path)?;
@@ -180,6 +181,9 @@ pub(super) fn eligible_wake(root: &Path) -> Result<Option<Wake>> {
     }
     if !super::projection::projection_acknowledged(root, &ticket)? {
         return Ok(None);
+    }
+    if let Ok((_, plan)) = decisions::read_active_plan(root) {
+        decisions::check_supervised_resume(root, &plan.id)?;
     }
     if !ticket.operator_requested
         && ticket.resolved_decisions(root)?.is_empty()

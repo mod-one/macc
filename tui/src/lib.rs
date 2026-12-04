@@ -23,6 +23,7 @@ use std::{collections::BTreeMap, io, time::Duration};
 
 pub mod approval;
 mod automation_view;
+mod checkpoint_review;
 mod command_catalog;
 mod command_footer;
 mod command_palette;
@@ -763,15 +764,7 @@ fn draw_overlays(f: &mut Frame, state: &AppState) {
     state.draw_apply_confirmation(f);
     state.draw_launch_dialog(f);
     if let Some(review) = &state.checkpoint_review {
-        let area = ui::centered_rect(80, 60, ui::content_area(f.size()));
-        f.render_widget(Clear, area);
-        f.render_widget(
-            wrapped_paragraph(
-                &review.message,
-                "Keep local work? · [c] Keep and resume · [Esc] Later",
-            ),
-            area,
-        );
+        review.draw(f);
     }
     if state.command_palette_open {
         render_command_palette_overlay(f, state);

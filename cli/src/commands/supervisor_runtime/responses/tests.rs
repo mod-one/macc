@@ -182,14 +182,15 @@ fn written_prompt_alone_is_not_delivery_and_receipt_must_match_phase_and_prompt(
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("response-prompt.txt"), "Exact prompt").unwrap();
     assert!(!receipt::invoked(dir.path(), "Exact prompt").unwrap());
-    for (phase, pid, valid) in [
-        ("response", 42, true),
-        ("repair", 42, false),
-        ("response", 0, false),
+    for (phase, pid, delivered, valid) in [
+        ("response", 42, Some("2026-12-03T21:00:01Z"), true),
+        ("repair", 42, Some("2026-12-03T21:00:01Z"), false),
+        ("response", 0, Some("2026-12-03T21:00:01Z"), false),
+        ("response", 42, None, false),
     ] {
         write_json(
             &dir.path().join("agent-status.json"),
-            &json!({"phase":phase,"pid":pid,"state":"failed"}),
+            &json!({"phase":phase,"pid":pid,"state":"failed","spawned_at":"2026-12-03T21:00:00Z", "prompt_delivered_at":delivered}),
         )
         .unwrap();
         assert_eq!(receipt::invoked(dir.path(), "Exact prompt").unwrap(), valid);

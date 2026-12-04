@@ -1,3 +1,4 @@
+pub mod blocked;
 pub mod builder;
 pub mod snapshot;
 

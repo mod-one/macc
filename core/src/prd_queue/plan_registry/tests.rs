@@ -4,6 +4,7 @@ use crate::prd_queue::save;
 use std::collections::BTreeMap;
 
 mod approval;
+mod future_dependencies;
 
 #[test]
 fn queue_preparation_without_git_or_decisions_preserves_ordinary_progress() {

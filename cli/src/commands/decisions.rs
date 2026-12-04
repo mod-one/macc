@@ -64,6 +64,9 @@ pub enum Action {
         /// Text alone is custom; explicit options or fields use structured mode.
         #[arg(long, value_parser = ["custom", "structured"])]
         response_mode: Option<String>,
+        /// Explicit instruction scope; project means every PRD in this project only.
+        #[arg(long, default_value = "task", value_parser = ["task", "project"])]
+        instruction_scope: String,
         /// Explicit intervention semantics; deferral never proves compliance.
         #[arg(long, value_parser=["completed","confirm_fact","defer_observation","unable"])]
         response_type: Option<String>,
@@ -506,6 +509,8 @@ fn execute(root: &Path, action: &Action) -> Result<Value> {
     }
     let (mut store, plan) = if let Action::Answer { id, .. } = action {
         macc_core::prd_queue::answer_plan(root, id)?
+    } else if let Action::Revoke { id, .. } = action {
+        macc_core::prd_queue::revocation_plan(root, id)?
     } else if let Action::Show { id } | Action::Revise { id, .. } = action {
         macc_core::prd_queue::decision_plan(root, id)?
     } else if matches!(
@@ -1002,6 +1007,7 @@ fn execute(root: &Path, action: &Action) -> Result<Value> {
             apply_patch,
             fields_file,
             response_mode: requested_mode,
+            instruction_scope,
             response_type,
             conditions_file,
             artifacts_file,
@@ -1055,6 +1061,7 @@ fn execute(root: &Path, action: &Action) -> Result<Value> {
                 text.clone()
             };
             let input = dm::AnswerInput {
+                instruction_scope: instruction_scope.parse()?,
                 response_mode: Some(response_mode(
                     requested_mode.as_deref(),
                     option.is_some() || fields_file.is_some() || response_type.is_some(),

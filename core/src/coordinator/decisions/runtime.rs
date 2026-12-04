@@ -71,6 +71,17 @@ pub fn sync(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Result<()> 
     store.project(root)?;
     let published_prd = PublishedPrd::for_plan(&store, &plan)?;
     let decisions = store.applicable_decisions(&plan)?;
+    let reconciled_here: std::collections::BTreeSet<_> = decisions
+        .iter()
+        .map(|d| {
+            store
+                .project_instruction_reconciled_for_plan(d, &plan)
+                .map(|ready| (d.id.clone(), ready))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .filter_map(|(id, ready)| ready.then_some(id))
+        .collect();
     registry
         .extra
         .entry("decision_execution_id".into())
@@ -99,7 +110,9 @@ pub fn sync(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Result<()> 
             continue;
         }
         let pending = decisions.iter().find(|d| {
-            blocks_task(&d.status) && store.decision_applies(&plan, d, &task.id).unwrap_or(false)
+            blocks_task(&d.status)
+                && !reconciled_here.contains(&d.id)
+                && store.decision_applies(&plan, d, &task.id).unwrap_or(false)
         });
         if let Some(decision) = pending.filter(|d| {
             matches!(
@@ -426,7 +439,10 @@ pub(crate) fn check_merge_receipt(
     }
     if review_skipped_at_limit {
         for d in store.applicable_decisions(&plan)? {
-            if blocks_task(&d.status) && store.decision_applies(&plan, &d, task_id)? {
+            if blocks_task(&d.status)
+                && !store.project_instruction_reconciled_for_plan(&d, &plan)?
+                && store.decision_applies(&plan, &d, task_id)?
+            {
                 return Err(error(format!(
                     "DM_PENDING: Decision {} is {}",
                     d.id, d.status
@@ -567,6 +583,7 @@ impl Store {
         });
         d.investigation = Some(triage.report);
         d.resolution = Some(Resolution {
+            instruction_scope: InstructionScope::Task,
             response_mode: None,
             conditions: Vec::new(),
             artifacts: Vec::new(),

@@ -6,6 +6,133 @@ mod fixture;
 use fixture::Queue;
 
 #[tokio::test]
+async fn repaired_project_source_is_discovered_with_no_queued_jobs() {
+    let mut q = Queue::new();
+    q.fixture
+        .canonical
+        .automation
+        .coordinator
+        .as_mut()
+        .unwrap()
+        .prd_files = vec!["prd.json".into(), "repaired.json".into()];
+    q.save_config();
+    let original = q.enqueue_scope(dm::InstructionScope::Project);
+    assert!(process_one(&q.paths, "supervisor-test").await.unwrap());
+    let mut store = Store::open(&q.paths.root).unwrap();
+    let job = q.job();
+    assert_eq!(job.status, "awaiting_approval", "{}", job.detail);
+    let child = store
+        .decision(job.proposal_decision_id.as_deref().unwrap())
+        .unwrap();
+    store
+        .answer_details(
+            &child.id,
+            child.version,
+            &dm::AnswerInput {
+                response_mode: Some(dm::AnswerMode::Structured),
+                option: Some("apply".into()),
+                text: "Retain this exact plan context".into(),
+                ..Default::default()
+            },
+            "Human",
+            &dm::policy(&q.paths.root).unwrap(),
+        )
+        .unwrap();
+    store.reconcile_supervisor_responses().unwrap();
+    assert!(store
+        .supervisor_responses()
+        .unwrap()
+        .iter()
+        .all(|job| job.status == "no_change"));
+    assert_eq!(
+        store.decision(&original.decision_id).unwrap().status,
+        "awaiting_supervisor"
+    );
+    fs::write(
+        q.paths.root.join("repaired.json"),
+        br#"{"tasks":[{"id":"FUTURE","dependencies":[]}]}"#,
+    )
+    .unwrap();
+    assert!(process_one(&q.paths, "supervisor-test").await.unwrap());
+    let jobs = store.supervisor_responses().unwrap();
+    assert_eq!(jobs.len(), 2);
+    let recovered = jobs.iter().find(|job| job.id != original.id).unwrap();
+    assert_eq!(
+        store.plan(&recovered.plan_id).unwrap().source,
+        "repaired.json"
+    );
+    assert!(recovered.delivered_at.is_some());
+    assert!(recovered.acknowledged_at.is_some());
+    assert_eq!(
+        recovered.status, "awaiting_approval",
+        "{}",
+        recovered.detail
+    );
+}
+
+#[tokio::test]
+async fn live_row_tracks_a_real_response_process_without_a_repair_report() {
+    let q = Queue::new();
+    let job = q.enqueue();
+    let _owner = macc_core::supervisor::instance::Owner::acquire(&q.paths.root).unwrap();
+    let release = q.paths.root.join(".macc/release-provider");
+    let script_path = q.paths.root.join(".macc/fake.sh");
+    let script = fs::read_to_string(&script_path).unwrap();
+    fs::write(
+        &script_path,
+        script.replace(
+            "ack=$(",
+            &format!(
+                "while [ ! -f '{}' ]; do sleep 0.01; done\nack=$(",
+                release.display()
+            ),
+        ),
+    )
+    .unwrap();
+    let queued = macc_core::supervisor::live::load(&q.paths).unwrap();
+    assert_eq!(queued.status, "queued");
+    assert!(queued.visible(true));
+    let observer = async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(live) = macc_core::supervisor::live::load(&q.paths) {
+                    if live.status == "analyzing" {
+                        assert_eq!(live.job_id.as_deref(), Some(job.id.as_str()));
+                        assert!(live.active);
+                        assert_eq!(live.tool.as_deref(), Some("fake"));
+                        assert!(live.spawned_at.is_some());
+                        assert!(live.prompt_delivered_at.is_some());
+                        assert!(live.last_heartbeat.is_some());
+                        assert!(!q
+                            .paths
+                            .root
+                            .join(".macc/log/supervisor/latest.json")
+                            .exists());
+                        let snapshot =
+                            macc_core::runtime::RuntimeSnapshotBuilder::build(&q.paths).unwrap();
+                        assert_eq!(
+                            (
+                                snapshot.queue.total,
+                                snapshot.workers.len(),
+                                snapshot.tasks.len()
+                            ),
+                            (1, 0, 1)
+                        );
+                        fs::write(&release, "continue").unwrap();
+                        return;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("response process should become visible");
+    };
+    let (result, ()) = tokio::join!(process_one(&q.paths, "supervisor-test"), observer);
+    assert!(result.unwrap());
+}
+
+#[tokio::test]
 async fn empty_queue_needs_no_enabled_tool_and_does_not_create_a_workspace() {
     let mut q = Queue::new();
     q.fixture.canonical.tools.enabled.clear();
@@ -56,7 +183,7 @@ async fn mock_custom_response_records_delivery_ack_and_native_approved_effects()
         "plan_id":q.plan.id,"base_graph_version":q.plan.graph_version,"idempotency_key":job.id,
         "reason":"Use current setup while retaining future checks","decision_refs":[],"metadata_changes":{},
         "operations":[
-            {"op":"add_task","task":{"id":"VERIFY","category":"verification","dependencies":["A"],"acceptance_criteria":[fixture::CRITERION]}},
+            {"op":"add_task","task":{"id":"VERIFY","category":"verification","dependencies":["A"],"acceptance_criteria":[fixture::CRITERION],"blocked_on_external":{"reason":"Supported Windows environment is unavailable","clears_when":"A supported Windows environment is provisioned for verification"}}},
             {"op":"update_task","task_id":"A","changes":{"acceptance_criteria":[],"notes":"Use current environment; supported environment remains unverified"}}
         ]
     });

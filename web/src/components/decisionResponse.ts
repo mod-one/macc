@@ -1,6 +1,7 @@
 import type {AnswerMode, ApprovalCondition, ArtifactRef, Decision, InterventionResponse} from '../api/decisions';
 
 export interface DecisionDraft {
+  instructionScope?: 'task' | 'project';
   responseMode?: AnswerMode;
   conditions?: ApprovalCondition[];
   artifacts?: ArtifactRef[];
@@ -147,6 +148,7 @@ export function responseProblems(current: Decision, draft: DecisionDraft): Recor
 export function decisionAnswer(current: Decision, draft: DecisionDraft) {
   if(answerMode(draft)==='custom') return {
     action:'answer', id:current.id, version:current.version, response_mode:'custom',
+    ...(draft.instructionScope==='project'?{instruction_scope:'project' as const}:{}),
     text:draft.text, option:null, advisory:false, apply_patch:false,
     effects:draft.effects??'auto', conditions:[], artifacts:draft.artifacts??[], fields:{}, outcome:'answer',
   };

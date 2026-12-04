@@ -171,7 +171,7 @@ fn decision_refresh_recovers_dirty_fix_without_rebinding_historical_review() {
             .unwrap()["status"],
         "waiting_decision"
     );
-    let finish_error = finish(
+    let captured = finish(
         root,
         &FinishRequest {
             key: lease.key.clone(),
@@ -180,9 +180,11 @@ fn decision_refresh_recovers_dirty_fix_without_rebinding_historical_review() {
             acknowledged: false,
         },
     )
-    .unwrap_err();
-    assert!(finish_error
-        .to_string()
+    .unwrap();
+    assert_eq!(captured.validation["capture"]["resume_required"], true);
+    assert!(captured.validation["capture"]["resume_reason"]
+        .as_str()
+        .unwrap()
         .contains("native decision binding changed"));
     let finished = latest(
         &db,
@@ -224,7 +226,7 @@ fn decision_refresh_recovers_dirty_fix_without_rebinding_historical_review() {
         .contains("preview again"));
     assert!(drift.contains("worktree_dirty_digest"));
     assert!(drift.contains(WORKTREE_DRIFT));
-    assert!(drift.contains("late or external writes"));
+    assert!(drift.contains("inspect retained or external writes"));
     std::fs::write(worker.join("proof.txt"), "untracked validation evidence").unwrap();
     let after: (String, String, String) = db
         .query_row(

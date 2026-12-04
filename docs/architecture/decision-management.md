@@ -636,6 +636,17 @@ recovery revisions. Clients prefer that original identity when available. Missin
 timestamps mean that milestone has not been recorded; a worker ACK is not
 evidence that the supervisor applied effects.
 
+Each applied response also exposes durable `resume` entries scoped by plan,
+task and graph version. `pending`, `ready`, `waiting_turn`, `waiting_external`,
+`waiting_dependency`, `blocked` and `needs_review` describe resume readiness, not
+execution. `worker_started` requires an observed matching live invocation;
+`context_acknowledged` requires a receipt for the fresh context issued after
+application. `not_required` identifies already delivered work; `superseded`
+identifies an older plan revision. Reasons and checkpoint review digests survive
+client restarts. The supervisor refreshes these receipts and queued automatic
+restart checks them before launch. No read-only client needs to launch a worker
+to discover a failed resume check, and none of these states proves acceptance.
+
 Recorded neutral answers are read-only by default. **Replace recorded response**
 explicitly opens the saved text as a draft for an eligible pending/externally
 blocked request. Editing does not send anything; **Send** creates a versioned

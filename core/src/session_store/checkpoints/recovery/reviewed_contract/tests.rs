@@ -4,6 +4,8 @@ use crate::coordinator_storage::{CoordinatorStorage, CoordinatorStoragePaths, Sq
 
 #[path = "lineage_tests.rs"]
 mod lineage_tests;
+#[path = "project_tests.rs"]
+mod project_tests;
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -26,6 +28,27 @@ impl Fixture {
     }
 
     fn prepared(instruction: bool) -> Self {
+        Self::prepared_order(instruction, false)
+    }
+
+    fn prepared_order(instruction: bool, ask_before_finish: bool) -> Self {
+        Self::prepared_scope(instruction, ask_before_finish, dm::InstructionScope::Task)
+    }
+
+    fn prepared_scope(
+        instruction: bool,
+        ask_before_finish: bool,
+        scope: dm::InstructionScope,
+    ) -> Self {
+        Self::prepared_queue(instruction, ask_before_finish, scope, false)
+    }
+
+    fn prepared_queue(
+        instruction: bool,
+        ask_before_finish: bool,
+        scope: dm::InstructionScope,
+        future: bool,
+    ) -> Self {
         let (root, id, _) = super::super::tests::setup();
         let paths = crate::ProjectPaths::from_root(root.path());
         let mut config = crate::load_canonical_config(&paths.config_path).unwrap();
@@ -39,6 +62,14 @@ impl Fixture {
         });
         cfg.reference_branch = Some("main".into());
         cfg.prd_file = Some("prd.json".into());
+        if future {
+            std::fs::write(
+                root.path().join("future.json"),
+                br#"{"tasks":[{"id":"FUTURE"}]}"#,
+            )
+            .unwrap();
+            cfg.prd_files = vec!["prd.json".into(), "future.json".into()];
+        }
         crate::save_canonical_config(&paths, &config).unwrap();
         let storage = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
         let mut snapshot = storage.load_snapshot().unwrap();
@@ -72,7 +103,22 @@ impl Fixture {
             phase: "fix".into(),
         };
         let prepared = prepare(root.path(), &request).unwrap();
-        let lease = super::super::super::tests::claim(root.path(), &request, &prepared);
+        let lease = if ask_before_finish {
+            acquire(
+                root.path(),
+                &AcquireRequest {
+                    identity: request.identity.clone(),
+                    request_id: "pending-invocation".into(),
+                    owner_pid: std::process::id().into(),
+                    preferred_provider_id: None,
+                    generate_provider_id: false,
+                    checkpoint_id: prepared.checkpoint_id.clone(),
+                },
+            )
+            .unwrap()
+        } else {
+            super::super::super::tests::claim(root.path(), &request, &prepared)
+        };
         std::fs::write(worker.join("code.txt"), "staged retained correction").unwrap();
         assert!(
             crate::git::run_git_output_mapped(&worker, &["add", "code.txt"], "fixture")
@@ -82,18 +128,59 @@ impl Fixture {
         );
         std::fs::write(worker.join("code.txt"), "unfinished retained correction").unwrap();
         std::fs::write(worker.join("evidence.txt"), "retained untracked evidence").unwrap();
+        let p = dm::policy(root.path()).unwrap();
+        let pending = ask_before_finish.then(|| store.submit(&plan, serde_json::from_value(json!({
+            "idempotency_key":"retained-contract", "task_id":"A","risk":"critical", "kind":"decision",
+            "question":"Which implementation contract should be used?", "investigated":["Read the retained correction"],
+            "recommendation":"Retain work while reconciling its contract"
+        })).unwrap(), "worker", "agent", &p).unwrap());
+        if pending.is_some() {
+            assert!(dm::checkpoint_binding(root.path(), "A")
+                .unwrap_err()
+                .to_string()
+                .contains("DM_PENDING"));
+            assert!(lease.provider_session_id.is_none());
+            bind(
+                root.path(),
+                &lease.key,
+                "provider-created-during-invocation",
+            )
+            .unwrap();
+            assert!(bind(root.path(), &lease.key, "different-provider").is_err());
+            let mut foreign = lease.key.clone();
+            foreign.generation += 1;
+            assert!(bind(root.path(), &foreign, "foreign").is_err());
+        }
         let checkpoint = finish(
             root.path(),
             &FinishRequest {
                 key: lease.key.clone(),
                 phase: "fix".into(),
                 result: "interrupted".into(),
-                acknowledged: false,
+                acknowledged: ask_before_finish,
             },
         )
         .unwrap();
-        release(root.path(), &lease.key, false).unwrap();
-        let p = dm::policy(root.path()).unwrap();
+        if ask_before_finish {
+            assert_eq!(checkpoint.validation["capture"]["resume_required"], true);
+            assert!(checkpoint.changed_files.iter().any(|p| p == "evidence.txt"));
+            assert!(checkpoint.validation["capture"]["resume_reason"]
+                .as_str()
+                .unwrap()
+                .contains("DM_PENDING"));
+        }
+        release(root.path(), &lease.key, ask_before_finish).unwrap();
+        if ask_before_finish {
+            let (db, _) = db::active(root.path()).unwrap();
+            let status: String = db
+                .query_row(
+                    "SELECT status FROM logical_sessions WHERE id=?1",
+                    [&lease.key.session_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "available");
+        }
         let task = &mut snapshot.registry.tasks[0];
         task.tool = Some("future-tool".into());
         task.task_runtime.current_phase = Some("fix".into());
@@ -106,29 +193,32 @@ impl Fixture {
             task.task_runtime.claim_id = Some("retained-invocation".into());
             assert!(!task.task_runtime.extra.contains_key("decision_wait"));
             storage.save_snapshot(&snapshot).unwrap();
-            let d = dm::submit_unblock_instruction(
+            let d = dm::submit_unblock_instruction_scoped(
                 root.path(),
                 "A",
                 "Revise the implementation notes; preserve the correction and revalidate it",
                 "Current environment observation",
+                scope,
             )
             .unwrap();
             assert_eq!(d.status, "awaiting_supervisor");
+            assert_eq!(d.resolution.as_ref().unwrap().instruction_scope, scope);
             assert!(!storage.load_snapshot().unwrap().registry.tasks[0]
                 .task_runtime
                 .extra
                 .contains_key("decision_wait"));
         } else {
-            let d = store.submit(&plan, serde_json::from_value(json!({
+            let d = pending.unwrap_or_else(|| store.submit(&plan, serde_json::from_value(json!({
             "idempotency_key":"retained-contract", "task_id":"A","risk":"high", "kind":"decision",
             "question":"Which implementation contract should be used?", "investigated":["Read the retained correction"],
             "recommendation":"Retain work while reconciling its contract"
-        })).unwrap(), "worker", "agent", &p).unwrap();
+        })).unwrap(), "worker", "agent", &p).unwrap());
             store
             .answer_details(
                 &d.id,
                 d.version,
                 &dm::AnswerInput {
+                    instruction_scope: scope,
                     text:
                         "Revise the implementation notes; preserve the correction and revalidate it"
                             .into(),
@@ -187,16 +277,14 @@ impl Fixture {
         self.store
             .complete_supervisor_response(&response.job.id, "supervisor", &proposal)
             .unwrap();
-        assert_eq!(
-            self.store
-                .supervisor_responses()
-                .unwrap()
-                .into_iter()
-                .find(|job| job.id == response.job.id)
-                .unwrap()
-                .status,
-            "awaiting_approval"
-        );
+        let job = self
+            .store
+            .supervisor_responses()
+            .unwrap()
+            .into_iter()
+            .find(|job| job.id == response.job.id)
+            .unwrap();
+        assert_eq!(job.status, "awaiting_approval", "{}", job.detail);
     }
 
     fn approve(&mut self) {
@@ -260,6 +348,110 @@ fn approved_supervised_contract_resumes_retained_fix_without_accepting_work() {
     assert_retained_fix_resumes(Fixture::new());
 }
 
+#[test]
+fn pending_decision_preserves_final_work_before_supervised_replan_and_resume() {
+    let mut fixture = Fixture::prepared_order(false, true);
+    fixture.propose_replan();
+    assert_retained_fix_resumes(fixture);
+}
+
+#[test]
+fn approved_project_instruction_preserves_the_pending_workers_final_checkpoint() {
+    let mut fixture = Fixture::prepared_scope(false, true, dm::InstructionScope::Project);
+    fixture.propose_replan();
+    assert_retained_fix_resumes(fixture);
+}
+
+#[test]
+fn applied_plan_needs_observed_worker_and_fresh_context_acknowledgement() {
+    let mut fixture = Fixture::prepared_order(false, true);
+    fixture.propose_replan();
+    fixture.approve();
+    let root = fixture.root.path();
+    let mut snapshot = fixture.storage().load_snapshot().unwrap();
+    dm::sync(root, &root.join("prd.json"), &mut snapshot.registry).unwrap();
+    fixture.storage().save_snapshot(&snapshot).unwrap();
+    let plan = fixture.store.plan(&fixture.plan.id).unwrap();
+    let policy = dm::policy(root).unwrap();
+    let (context, _) = fixture
+        .store
+        .issue(
+            &plan,
+            "A",
+            "resumed-worker",
+            "fix",
+            &fixture.worker,
+            &policy,
+        )
+        .unwrap();
+    fixture
+        .store
+        .issued(
+            &plan.id,
+            "resumed-worker",
+            "fix",
+            &context.render(),
+            &policy,
+        )
+        .unwrap();
+    dm::refresh_supervised_resume(root).unwrap();
+    let progress = || {
+        fixture
+            .store
+            .supervisor_responses()
+            .unwrap()
+            .into_iter()
+            .find(|job| job.id == fixture.response.job.id)
+            .unwrap()
+            .resume
+            .into_iter()
+            .find(|r| r.task_id == "A")
+            .unwrap()
+    };
+    assert_eq!(
+        progress().status,
+        "ready",
+        "issued prompt alone is not a running worker"
+    );
+    snapshot.registry.tasks[0].task_runtime.claim_id = Some("resumed-worker".into());
+    snapshot.registry.tasks[0].task_runtime.pid = Some(std::process::id().into());
+    snapshot.registry.tasks[0].task_runtime.started_at = Some(chrono::Utc::now().to_rfc3339());
+    fixture.storage().save_snapshot(&snapshot).unwrap();
+    dm::refresh_supervised_resume(root).unwrap();
+    assert_eq!(progress().status, "worker_started");
+    assert!(progress().worker_started_at.is_some());
+    assert!(progress().acknowledged_at.is_none());
+    let _ = progress;
+    fixture
+        .store
+        .complete(
+            &plan.id,
+            "resumed-worker",
+            "fix",
+            &format!("MACC_DECISION_ACK: {}", context.context_digest),
+            &policy,
+        )
+        .unwrap();
+    dm::refresh_supervised_resume(root).unwrap();
+    let progress = fixture
+        .store
+        .supervisor_responses()
+        .unwrap()
+        .into_iter()
+        .find(|job| job.id == fixture.response.job.id)
+        .unwrap()
+        .resume
+        .into_iter()
+        .find(|r| r.task_id == "A")
+        .unwrap();
+    assert_eq!(progress.status, "context_acknowledged");
+    assert!(progress.acknowledged_at.is_some());
+    assert_ne!(
+        fixture.storage().load_snapshot().unwrap().registry.tasks[0].state,
+        "merged"
+    );
+}
+
 fn assert_retained_fix_resumes(mut fixture: Fixture) {
     fixture.approve();
     assert_applied_retained_fix_resumes(fixture);
@@ -267,6 +459,22 @@ fn assert_retained_fix_resumes(mut fixture: Fixture) {
 
 fn assert_applied_retained_fix_resumes(fixture: Fixture) {
     let root = fixture.root.path();
+    dm::refresh_supervised_resume(root).unwrap();
+    let response = fixture
+        .store
+        .supervisor_responses()
+        .unwrap()
+        .into_iter()
+        .find(|job| job.id == fixture.response.job.id)
+        .unwrap();
+    let progress = response
+        .resume
+        .iter()
+        .find(|item| item.task_id == "A")
+        .unwrap();
+    assert_eq!(progress.status, "ready");
+    assert!(progress.worker_started_at.is_none());
+    assert!(progress.acknowledged_at.is_none());
     let before = git_state::snapshot_for(&fixture.worker, None).unwrap();
     let rows = fixture.rows();
     preview_decision_context(root, "A").unwrap();
@@ -417,7 +625,39 @@ fn authorized_contract_does_not_accept_post_checkpoint_worker_edits() {
     fixture.approve();
     std::fs::write(fixture.worker.join("evidence.txt"), "later operator edit").unwrap();
     let rows = fixture.rows();
-    assert!(ensure_decision_context_ready(fixture.root.path(), "A").is_err());
+    let error = ensure_decision_context_ready(fixture.root.path(), "A").unwrap_err();
+    assert!(
+        matches!(error, crate::MaccError::CheckpointWorktreeReview { .. }),
+        "{error}"
+    );
+    dm::refresh_supervised_resume(fixture.root.path()).unwrap();
+    let response = fixture
+        .store
+        .supervisor_responses()
+        .unwrap()
+        .into_iter()
+        .find(|job| job.id == fixture.response.job.id)
+        .unwrap();
+    let progress = response
+        .resume
+        .iter()
+        .find(|item| item.task_id == "A")
+        .unwrap();
+    assert_eq!(progress.status, "needs_review");
+    assert!(progress.blocks_launch);
+    assert!(progress
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("Contract revision authorized: true"));
+    assert!(matches!(
+        dm::check_supervised_resume(fixture.root.path(), &fixture.plan.id),
+        Err(crate::MaccError::CheckpointWorktreeReview { .. })
+    ));
+    assert!(matches!(
+        dm::check_applied_response_launch(fixture.root.path()),
+        Err(crate::MaccError::CheckpointWorktreeReview { .. })
+    ));
     assert_eq!(fixture.rows(), rows);
     assert_eq!(
         std::fs::read_to_string(fixture.worker.join("evidence.txt")).unwrap(),

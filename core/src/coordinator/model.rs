@@ -5,6 +5,9 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::str::FromStr;
 
+mod external_block;
+mod retained_resources;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum GateVerdict {
@@ -752,7 +755,11 @@ pub struct PrdTaskInput {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub exclusive_resources: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "external_block::deserialize",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub blocked_on_external: Option<ExternalTaskBlock>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<TaskGate>,
@@ -897,6 +904,7 @@ impl TaskRegistry {
                 );
             }
         }
+        retained_resources::restore(self, &previous, now_iso);
     }
 
     pub fn active_task_worktree_paths(&self) -> HashSet<String> {

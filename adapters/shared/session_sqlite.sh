@@ -112,16 +112,23 @@ MACC_TASK_RESULT: precondition_unmet
   fi
   new_sid="$(extract_session_id_from_output "$output_capture" "$session_extract_regex")" || return 1
   if [[ -n "$new_sid" ]]; then
-    if ! jq -nc --argjson key "$sqlite_lease_key" --arg sid "$new_sid" '$key+{provider_session_id:$sid}' |
-        session_service bind >/dev/null; then
-      runner_failure E901 "Ambiguous provider identity or stale lease"
+    local binding_error
+    if ! binding_error="$(jq -nc --argjson key "$sqlite_lease_key" --arg sid "$new_sid" '$key+{provider_session_id:$sid}' |
+        session_service bind 2>&1)"; then
+      if [[ "$binding_error" == *"DM_PENDING:"* || "$binding_error" == *"DM_STALE:"* || "$binding_error" == *"DM_COMPLIANCE:"* ]]; then
+        checkpoint_precondition "$binding_error"
+        return 0
+      fi
+      runner_failure E901 "Session provider binding failed: $binding_error"
       return 1
     fi
   fi
   local invocation_rc="$rc"
   rc="$(provider_exit_code "$rc")"
   local acknowledged=true result=success
-  if [[ "$checkpoint_enabled" == true && "$sid_is_new" == 1 ]] && { [[ "$rc" != 0 ]] || ! checkpoint_acknowledged; }; then
+  local answer_file="${final_protocol_file:-$output_capture}" precondition=false
+  if grep -Eq '^MACC_TASK_RESULT: *precondition_unmet' "$answer_file"; then precondition=true; fi
+  if [[ "$checkpoint_enabled" == true && "$sid_is_new" == 1 ]] && { [[ "$rc" != 0 && "$precondition" != true ]] || ! checkpoint_acknowledged; }; then
     acknowledged=false
     if [[ "$rc" == 0 ]]; then
       runner_failure E103 "Missing expected acknowledgement in assistant output for this invocation: $checkpoint_ack"
@@ -134,8 +141,7 @@ MACC_TASK_RESULT: precondition_unmet
     provider_inspection="$(runner_output_inspection "$output_capture" "$rc")" || return 1
     if [[ "$(jq -r '.error.error_code // empty' <<<"$provider_inspection")" == E602 ]]; then result=quota; fi
   fi
-  local answer_file="${final_protocol_file:-$output_capture}"
-  if grep -Eq '^MACC_TASK_RESULT: *precondition_unmet' "$answer_file"; then result=precondition_unmet; fi
+  if [[ "$precondition" == true ]]; then result=precondition_unmet; fi
   finish_usage "$result"
   # The shared review protocol is provider-neutral. This records an observation,
   # not a review postcheck, task transition or permission to deliver.
@@ -146,9 +152,9 @@ MACC_TASK_RESULT: precondition_unmet
   fi
   checkpoint_rc=0
   finish_checkpoint "$result" "$acknowledged" || checkpoint_rc=$?
-  if [[ "$checkpoint_rc" == 2 ]]; then return 0; elif [[ "$checkpoint_rc" != 0 ]]; then return 1; fi
+  if [[ "$checkpoint_rc" != 0 && "$checkpoint_rc" != 2 ]]; then return 1; fi
   sqlite_clean=true
-  if [[ "$session_enabled" != true || -z "$session_resume_command" || "$acknowledged" == false || "$invocation_rc" -ne 0 || ( "$sid_is_new" == 1 && "$rc" -ne 0 ) ]]; then
+  if [[ "$session_enabled" != true || -z "$session_resume_command" || "$acknowledged" == false || "$invocation_rc" -ne 0 || ( "$sid_is_new" == 1 && "$rc" -ne 0 && "$precondition" != true ) ]]; then
     sqlite_clean=false
   fi
   # Release explicitly so lease failure cannot be hidden behind a success marker.
@@ -159,5 +165,6 @@ MACC_TASK_RESULT: precondition_unmet
     return 1
   fi
   sqlite_lease_key=""
+  if [[ "$checkpoint_rc" == 2 ]]; then return 0; fi
   return "$rc"
 }

@@ -18,6 +18,17 @@ function show() {
   fireEvent.click(screen.getByRole('button', { name: 'Request a change' }));
 }
 
+it('uses task scope by default and sends project scope only after explicit selection',async()=>{
+  show();
+  expect(screen.getByLabelText('Instruction scope')).toHaveValue('task');
+  const exact='Use current environments for every task.';
+  fireEvent.change(screen.getByLabelText('Instruction to supervisor'),{target:{value:exact}});
+  fireEvent.change(screen.getByLabelText('Instruction scope'),{target:{value:'project'}});
+  expect(api.mutate).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button',{name:'Send instruction'}));
+  await waitFor(()=>expect(api.mutate).toHaveBeenCalledWith({action:'unblock_instruction',task_id:task.id,instruction:exact,evidence:'',instruction_scope:'project'}));
+});
+
 it('sends exact custom text without proof or structured assertions', async () => {
   show();
   expect(screen.getByRole('button', { name: 'Send instruction' })).toBeDisabled();

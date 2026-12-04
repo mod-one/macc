@@ -23,6 +23,15 @@ it('restores a secured instruction as an editable draft, never as an approved an
  await waitFor(()=>expect(api.mutate).toHaveBeenCalledWith(expect.objectContaining({action:'answer',challenge:true,response_mode:'custom',text:exact,option:null,apply_patch:false})));
 });
 beforeEach(()=>{sessionStorage.clear();api.get.mockReset();api.mutate.mockReset();api.get.mockResolvedValue(snapshot());api.mutate.mockResolvedValue({});});
+it('binds explicitly chosen project scope into the independent approval challenge',async()=>{
+ const data=snapshot();data.policy.trust_mode='secure_approval';data.approval_broker_available=false;api.get.mockResolvedValue(data);
+ render(<DecisionCenter/>);await screen.findByRole('dialog');
+ expect(screen.getByLabelText('Instruction scope')).toHaveValue('task');
+ fireEvent.change(screen.getByLabelText('Your response'),{target:{value:'  Keep my words exactly.  '}});
+ fireEvent.change(screen.getByLabelText(/Instruction scope/),{target:{value:'project'}});
+ fireEvent.click(screen.getByRole('button',{name:'Prepare approver challenge'}));
+ await waitFor(()=>expect(api.mutate).toHaveBeenCalledWith(expect.objectContaining({action:'answer',challenge:true,instruction_scope:'project',text:'  Keep my words exactly.  '})));
+});
 it.each(['awaiting_supervisor','blocked_external'])('replaces a neutral %s response only after reopening and sending explicitly',async status=>{
  const data=snapshot();const current=data.decisions[0];current.version=2;current.status=status;current.request.kind='intervention';
  current.resolution={response_mode:'custom',effects:'no_graph_change',answered_version:1,text:'Use the current setup.\nKeep verification pending.',selected_option_id:null,actor:'operator',origin:'human_local_trust',recorded_at:'2026-12-02T10:00:00Z',advisory:false};

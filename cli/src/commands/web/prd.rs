@@ -401,6 +401,28 @@ mod decision_editor_tests {
             r#"{"tasks":[{"id":"A","dependencies":[]}]}"#,
         )
         .unwrap();
+        for args in [
+            vec!["add", "--", "prd.json", ".macc/macc.yaml"],
+            vec![
+                "-c",
+                "user.name=MACC Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--no-gpg-sign",
+                "-qm",
+                "Initial PRD",
+            ],
+        ] {
+            assert!(macc_core::git::run_git_output_mapped(
+                root,
+                &args,
+                "commit initial editor fixture"
+            )
+            .unwrap()
+            .status
+            .success());
+        }
         let (mut store, plan) = dm::active_plan(root).unwrap();
         let patch:dm::Patch=serde_json::from_value(serde_json::json!({"plan_id":plan.id,"base_graph_version":1,"idempotency_key":"pending-export","reason":"Add dependent work","operations":[{"op":"add_task","task":{"id":"B","dependencies":["A"]}}]})).unwrap();
         store

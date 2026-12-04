@@ -82,6 +82,7 @@ impl Store {
         d.status = "resolved".into();
         d.version += 1;
         d.resolution = Some(Resolution {
+            instruction_scope: InstructionScope::Task,
             response_mode: None,
             text: format!("Prerequisite observed for retained phase: {detail}"),
             selected_option_id: None,

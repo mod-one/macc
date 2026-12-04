@@ -5,6 +5,7 @@ use crate::config::transaction;
 use crate::config::CanonicalConfig;
 
 mod configuration;
+mod continuations;
 mod request;
 mod retirement;
 mod validation;
@@ -144,7 +145,12 @@ impl Store {
             self.save_supervised_response(job)?;
             child
         } else {
-            validate_proposal(self, &plan, &job.original, &proposal)?;
+            validate_proposal(
+                self,
+                &plan,
+                &self.supervisor_response_subject(job)?,
+                &proposal,
+            )?;
             self.guard_supervisor_response_effects(&request, proposal.patch.as_ref())?;
             let target = proposal.configuration.as_ref().map(|effect| {
                 let config = crate::load_canonical_config(&crate::ProjectPaths::from_root(&self.root).config_path)?;
@@ -197,6 +203,7 @@ impl Store {
             [&key],
             |r| r.get::<_, String>(0),
         ))?)?;
+        let custom_continuation = self.has_supervisor_custom_continuation(job, &child)?;
         if digest(&child.request) != receipt.request_digest
             || digest(&proposal_request(self, job, &proposal)?) != receipt.request_digest
             || child.requester_origin != "supervisor_reconciliation"
@@ -204,12 +211,14 @@ impl Store {
             || child.request.topic.as_deref() != Some(format!("{PREFIX}{}", job.id).as_str())
             || child.version < receipt.version
             || proposal.action != SupervisorResponseAction::Clarify
+                && !custom_continuation
                 && child.version > receipt.version + 1
             || matches!(
                 child.status.as_str(),
                 "revoked" | "superseded" | "expired" | "rejected"
             )
             || proposal.action != SupervisorResponseAction::Clarify
+                && !custom_continuation
                 && child.status == "awaiting_supervisor"
         {
             job.status = "failed".into();
@@ -217,7 +226,7 @@ impl Store {
                 "Proposal decision changed or was withdrawn; original response remains pending",
             ));
         }
-        if proposal.action == SupervisorResponseAction::Clarify {
+        if proposal.action == SupervisorResponseAction::Clarify || custom_continuation {
             return self.reconcile_supervisor_clarification(job, child, &policy);
         }
         let authorized = child.status == "resolved"
@@ -333,6 +342,12 @@ impl Store {
                 "Supervisor effects cannot resolve approval or authorization",
             ));
         }
+        if status == "resolved" {
+            job.resume = resume::targets(self, &self.plan(&job.plan_id)?, job)?;
+        }
+        if self.finish_project_instruction_response(job, status, outcome)? {
+            return Ok(());
+        }
         let mut plan = self.plan(&job.plan_id)?;
         decision.version += 1;
         decision.status = status.into();
@@ -378,7 +393,12 @@ impl Store {
                 return Err(error("Supervisor response lineage contains a cycle"));
             }
             self.check_supervised_revision(&current)?;
-            validate_proposal(self, &plan, &current.original, proposal)?;
+            validate_proposal(
+                self,
+                &plan,
+                &self.supervisor_response_subject(&current)?,
+                proposal,
+            )?;
             let Some(id) = current
                 .original
                 .request

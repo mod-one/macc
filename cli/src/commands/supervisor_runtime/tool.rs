@@ -184,13 +184,34 @@ impl Agent {
         let _group = ProcessGroup(child.id());
         let started = std::time::Instant::now();
         let agent_pid = child.id();
+        super::activity::record(
+            &self.root,
+            &self.config,
+            log_dir,
+            phase,
+            agent_pid,
+            0,
+            "spawned",
+        )?;
         let execution = async {
             if let Some(mut stdin) = child.stdin.take() {
                 stdin
                     .write_all(prompt.as_bytes())
                     .await
                     .map_err(|e| io(cwd, e))?;
+                stdin.shutdown().await.map_err(|e| io(cwd, e))?;
             }
+            // Only a successful spawn with argv, or a completed stdin write,
+            // establishes delivery. It is not acknowledgement or successful work.
+            super::activity::record(
+                &self.root,
+                &self.config,
+                log_dir,
+                phase,
+                agent_pid,
+                started.elapsed().as_secs(),
+                "prompt_delivered",
+            )?;
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             let status = loop {
                 tokio::select! {
@@ -256,6 +277,16 @@ impl Agent {
                 agent_pid,
                 started.elapsed().as_secs(),
                 "timed_out",
+            )?;
+        } else if matches!(&outcome, Ok(Err(_))) {
+            super::activity::record(
+                &self.root,
+                &self.config,
+                log_dir,
+                phase,
+                agent_pid,
+                started.elapsed().as_secs(),
+                "failed",
             )?;
         }
         outcome.map_err(|_| MaccError::Coordinator {

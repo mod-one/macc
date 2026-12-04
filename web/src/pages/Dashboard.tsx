@@ -16,6 +16,7 @@ import { Button } from '../components/Button';
 import { StatusBadge, type StatusTone } from '../components/StatusBadge';
 import { OwnershipBadge } from '../components/OwnershipBadge';
 import { SupervisorRow } from '../components/SupervisorRow';
+import { BlockedSummary } from '../components/BlockedSummary';
 import { TakeoverNotificationToast } from '../components/TakeoverNotificationToast';
 import { AlertTriangleIcon, MinusIcon, RefreshIcon, XCircleIcon } from '../components/icons';
 import { cn } from '../components/styles';
@@ -634,6 +635,11 @@ const Dashboard: React.FC = () => {
             </div>
           ))}
           </div>
+          {snapshot && snapshot.queue.blocked > 0 && snapshot.queue.blocked_breakdown && (
+            <div className="border-t border-[var(--border)] px-4 py-2">
+              <BlockedSummary breakdown={snapshot.queue.blocked_breakdown} />
+            </div>
+          )}
         </div>
       )}
 

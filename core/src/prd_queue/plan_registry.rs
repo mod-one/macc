@@ -12,6 +12,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 
+mod dependencies;
+pub(crate) use dependencies::validation_dependencies;
+
 fn source_path(root: &Path, source: &str) -> Result<PathBuf> {
     let path = Path::new(source);
     let relative = path.strip_prefix(root).unwrap_or(path);
@@ -177,6 +180,23 @@ pub(crate) fn for_graph(root: &Path, plan: &Plan, supplied: &TaskRegistry) -> Re
             }
         }
     }
+    // Future PRDs have no runtime yet. Queue identities validate references but
+    // must never become merged credit or borrow another plan's execution state.
+    let mut waiting: std::collections::BTreeSet<String> = current
+        .queue_blocked_dependencies()
+        .map(str::to_owned)
+        .collect();
+    waiting.extend(validation_dependencies(root)?.into_iter().filter(|id| {
+        !current.external_merged_task_ids.contains(id)
+            && !plan.graph["tasks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|task| task["id"].as_str() == Some(id.as_str()))
+    }));
+    current
+        .extra
+        .insert("queue_blocked_dependencies".into(), json!(waiting));
     Ok(current)
 }
 

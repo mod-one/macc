@@ -12,6 +12,7 @@ impl Store {
         if !p.enabled {
             return Ok(None);
         }
+        self.refresh_project_instructions()?;
         let _lock = self.mutation_lock()?;
         let now_unix = chrono::Utc::now().timestamp();
         for mut job in self.supervisor_responses()? {
@@ -88,8 +89,16 @@ impl Store {
         if self.projection_diff(&self.root, &plan)?["changed"] == true {
             return Err(error("The PRD changed outside its versioned plan; reconcile its source before processing this response"));
         }
-        let registry = registry_for_plan(&self.root, &plan)?;
-        let task = &job.original.request.task_id;
+        let subject = self.supervisor_response_subject(job)?;
+        let project_directive = self
+            .project_instruction_ancestry(job)?
+            .map(|lineage| lineage.directive);
+        let registry = if project_directive.is_some() {
+            crate::prd_queue::plan_registry::for_graph(&self.root, &plan, &Default::default())?
+        } else {
+            registry_for_plan(&self.root, &plan)?
+        };
+        let task = &subject.request.task_id;
         let tasks = super::super::graph::tasks(&plan.graph)?;
         let mut wanted = std::collections::BTreeSet::new();
         wanted.insert(task.as_str());
@@ -104,7 +113,7 @@ impl Store {
         // prerequisites; otherwise the supervisor cannot preserve real blockers.
         for node in tasks {
             if let Some(id) = node["id"].as_str() {
-                if self.decision_applies(&plan, &job.original, id)? {
+                if self.decision_applies(&plan, &subject, id)? {
                     wanted.insert(id);
                 }
             }
@@ -180,6 +189,11 @@ impl Store {
         };
         Ok(json!({
             "purpose":"supervisor_response_reconciliation", "project":self.root,
+            "project_instruction":project_directive.as_ref().map(|directive| json!({
+                "id":directive.id,"version":directive.version,"project_id":directive.project_id,
+                "source_decision_id":directive.original.id,"original_digest":digest(&directive.original),
+                "scope":"current_project_only","instruction":"Apply this directive to this plan only; other queued PRDs have separate jobs. Preserve the exact original response from the job."
+            })),"instruction_scope":if project_directive.is_some() { "project" } else { "task" },
             "plan_id":plan.id,"graph_version":plan.graph_version,"source":plan.source,"reference_branch":plan.reference_branch,
             "contracts":contracts,"retained_work":registry.find_task(task),
             "configuration_revision":crate::config::transaction::revision(&config)?,

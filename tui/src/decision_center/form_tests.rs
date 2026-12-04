@@ -33,6 +33,27 @@ fn intervention() -> Center {
     c.snapshot.as_mut().unwrap()["decisions"] = json!([d.clone()]);
     c
 }
+
+#[test]
+fn project_scope_requires_explicit_selection_and_is_carried_by_custom_answer() {
+    let mut c = intervention();
+    let key = Center::key(c.current.as_ref().unwrap());
+    c.drafts.entry(key.clone()).or_default().text =
+        "All PRDs should use existing environments".into();
+    assert_eq!(c.drafts[&key].instruction_scope, dm::InstructionScope::Task);
+    focus(&mut c, Control::Scope);
+    assert!(c.key_event(KeyCode::Right).is_none());
+    let Some(Action::Answer {
+        instruction_scope,
+        text,
+        ..
+    }) = c.attempt_send(false)
+    else {
+        panic!("expected neutral answer");
+    };
+    assert_eq!(instruction_scope, dm::InstructionScope::Project);
+    assert_eq!(text, "All PRDs should use existing environments");
+}
 #[test]
 fn replacing_neutral_response_is_manual_versioned_and_keeps_original_text() {
     for status in ["awaiting_supervisor", "blocked_external"] {
@@ -640,6 +661,25 @@ fn supervisor_progress_matches_the_answer_not_later_graph_version() {
     record["answer_version"] = json!(6);
     c.current.as_mut().unwrap().version = 7;
     assert!(c.delivery_overview().contains("ACK: ack time"));
+    c.snapshot.as_mut().unwrap()["supervisor_responses"][1]["resume"] = json!([
+        {"plan_id":"p","task_id":"A","graph_version":2,"status":"needs_review","reason":"Review retained work","worker_started_at":null,"acknowledged_at":null}
+    ]);
+    let delivery = c.delivery_overview();
+    assert!(delivery.contains("Worker A / plan v2: needs_review"));
+    assert!(delivery.contains("Review retained work"));
+    assert!(delivery.contains("Worker started: not observed | Context ACK observed: pending"));
+    let original = serde_json::to_value(c.current.as_ref().unwrap()).unwrap();
+    c.snapshot.as_mut().unwrap()["project_instructions"] = json!([
+        {"id":"project-rule", "version":3, "original":original}
+    ]);
+    c.snapshot.as_mut().unwrap()["project_instruction_plans"] = json!([
+        {"directive_id":"project-rule","directive_version":3,"source":"future.json","status":"error","detail":"Source changed; review its diff","response_id":null},
+        {"directive_id":"obsolete","directive_version":1,"source":"old.json","status":"error","detail":"Old response"}
+    ]);
+    let delivery = c.delivery_overview();
+    assert!(delivery.contains("Project instruction: 1 PRD result(s)"));
+    assert!(delivery.contains("future.json: error | Source changed; review its diff"));
+    assert!(!delivery.contains("old.json"));
     c.current
         .as_mut()
         .unwrap()

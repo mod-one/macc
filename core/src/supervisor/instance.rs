@@ -93,6 +93,20 @@ impl Instance {
         Ok(Some(instance))
     }
 
+    /// Observability only: never acquire/create the supervisor lock from a UI read.
+    /// Control operations must continue to use `running` and its ownership checks.
+    pub(crate) fn observed_running(root: &Path) -> Result<Option<Self>> {
+        let Some(instance) = Self::registered(root)? else {
+            return Ok(None);
+        };
+        let identity = crate::process_ownership::process_identity(i64::from(instance.pid));
+        #[cfg(target_os = "linux")]
+        let alive = identity.as_ref() == Some(&instance.birth);
+        #[cfg(not(target_os = "linux"))]
+        let alive = identity.is_some();
+        Ok(alive.then_some(instance))
+    }
+
     fn request_path(&self) -> PathBuf {
         self.project
             .join(format!(".macc/state/supervisor-stop-{}", self.generation))

@@ -4,6 +4,7 @@ use super::*;
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Control {
     Note,
+    Scope,
     Option,
     Mode,
     Field(usize),
@@ -104,6 +105,7 @@ impl Center {
                     }
                     controls.extend([
                         Control::Send,
+                        Control::Scope,
                         Control::Attach,
                         Control::Later,
                         Control::Details,
@@ -472,6 +474,29 @@ impl Center {
             self.message.clear();
         }
         match controls[self.focus] {
+            Control::Scope => {
+                if key == KeyCode::Enter {
+                    self.next_control(Control::Scope);
+                } else if matches!(
+                    key,
+                    KeyCode::Char(' ')
+                        | KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Up
+                        | KeyCode::Down
+                ) {
+                    if let Some(current) = &self.current {
+                        let draft = self.drafts.entry(Self::key(current)).or_default();
+                        draft.instruction_scope =
+                            if draft.instruction_scope == dm::InstructionScope::Task {
+                                dm::InstructionScope::Project
+                            } else {
+                                dm::InstructionScope::Task
+                            };
+                    }
+                    self.save_drafts();
+                }
+            }
             Control::Replace if key == KeyCode::Enter => self.replace_response(),
             Control::Send if matches!(key, KeyCode::Enter | KeyCode::Char(' ')) => {
                 return self.attempt_send(false)

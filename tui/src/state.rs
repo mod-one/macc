@@ -10,6 +10,7 @@ mod launch;
 mod supervisor_commands;
 #[path = "supervisor_settings.rs"]
 mod supervisor_settings;
+use crate::checkpoint_review::CheckpointReview;
 use crate::screen::Screen;
 use chrono::{DateTime, Utc};
 use macc_adapter_shared::fetch::materialize_fetch_units;
@@ -121,12 +122,6 @@ pub struct ThrottledToolInfo {
     pub backoff_seconds: u64,
     pub consecutive_count: u32,
 }
-pub(crate) struct CheckpointReview {
-    id: String,
-    sha: String,
-    pub message: String,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CoordinatorPauseNextAction {
     RetryPhaseAndRun,
@@ -1783,7 +1778,9 @@ impl AppState {
                 }
             }
             Err(macc_core::MaccError::CheckpointWorktreeReview { id, sha, message }) => {
-                self.checkpoint_review = Some(CheckpointReview { id, sha, message });
+                let preview =
+                    macc_core::session_store::checkpoints::review::diff(&paths.root, &id, &sha);
+                self.checkpoint_review = Some(CheckpointReview::new(id, sha, message, preview));
             }
             Err(err) => {
                 self.set_status(
@@ -1800,6 +1797,13 @@ impl AppState {
     }
 
     pub(crate) fn confirm_checkpoint_resume(&mut self) {
+        if !self
+            .checkpoint_review
+            .as_ref()
+            .is_some_and(CheckpointReview::can_confirm)
+        {
+            return;
+        }
         let Some(review) = self.checkpoint_review.take() else {
             return;
         };
@@ -6654,11 +6658,12 @@ mod tests {
     fn checkpoint_resume_preview_shows_the_file_and_enter_defers() {
         use crate::workspace_tests::{fixture, render, text};
         let (_dir, mut state) = fixture();
-        state.checkpoint_review = Some(CheckpointReview {
-            id: "retained".into(),
-            sha: "preview".into(),
-            message: "worker-01: docs/sheet-viewer-verification.md".into(),
-        });
+        state.checkpoint_review = Some(CheckpointReview::new(
+            "retained".into(),
+            "preview".into(),
+            "worker-01: docs/sheet-viewer-verification.md".into(),
+            Ok("-old\n+retained".into()),
+        ));
         let screen = text(&render(&state, 120, 35));
         assert!(screen.contains("sheet-viewer-verification.md"));
         assert!(screen.contains("Keep and resume"));
