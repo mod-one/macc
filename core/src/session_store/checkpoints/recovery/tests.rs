@@ -85,11 +85,28 @@ fn phase_request(root: &Path, worker: &Path, phase: &str) -> ContextRequest {
 
 #[test]
 fn decision_refresh_recovers_dirty_fix_without_rebinding_historical_review() {
+    assert_dirty_fix_recovers(false);
+}
+
+#[test]
+fn published_worker_decision_resumes_retained_fix_in_coordinator_sync() {
+    assert_dirty_fix_recovers(true);
+}
+
+fn assert_dirty_fix_recovers(revise_contract: bool) {
     use crate::coordinator::{decisions as dm, engine};
     let (tmp, id, _) = setup();
     let root = tmp.path();
     let paths = crate::ProjectPaths::from_root(root);
     let worker = root.join(".macc/worktree/worker-01");
+    if revise_contract {
+        std::fs::write(worker.join("implementation.txt"), "retained implementation").unwrap();
+        git(&worker, &["add", "implementation.txt"]);
+        git(
+            &worker,
+            &["commit", "-qm", "Retained unmerged implementation"],
+        );
+    }
     let mut config = crate::load_canonical_config(&paths.config_path).unwrap();
     let p = dm::Policy {
         enabled: true,
@@ -158,14 +175,33 @@ fn decision_refresh_recovers_dirty_fix_without_rebinding_historical_review() {
     )
     .unwrap();
     std::fs::write(worker.join("proof.txt"), "untracked validation evidence").unwrap();
-    let question=serde_json::from_value(json!({"idempotency_key":"fix-clarification","task_id":"A","kind":"clarification","question":"Which equivalent internal label?","context":"Read existing conventions","investigated":["Checked existing code"],"recommendation":"Keep the existing label","risk":"low","impact":{"evidence":["Existing convention"]}})).unwrap();
-    assert_eq!(
-        store
-            .submit(&plan, question, "agent:A:fix", "agent", &p)
-            .unwrap()
-            .status,
-        "resolved"
-    );
+    let mut question = json!({"idempotency_key":"fix-clarification","task_id":"A","kind":"clarification","question":"Which equivalent internal label?","context":"Read existing conventions","investigated":["Checked existing code"],"recommendation":"Keep the existing label","risk":"low","impact":{"evidence":["Existing convention"]}});
+    if revise_contract {
+        question["kind"] = json!("decision");
+        question["options"] = json!([{"id":"align","label":"Align revision","consequences":["Retain the verification obligation"]}]);
+        question["recommended_option_id"] = json!("align");
+        question["proposed_patch"] = json!({
+            "plan_id":plan.id,"base_graph_version":plan.graph_version,"idempotency_key":"aligned-revision",
+            "reason":"Use the published revision, without accepting it as verified",
+            "operations":(["A","B"].map(|id| json!({"op":"update_task","task_id":id,
+                "changes":{"acceptance_criteria":[{"id":"AC1","text":"Validate the published revision"}]}})))
+        });
+    }
+    let d = store
+        .submit(
+            &plan,
+            serde_json::from_value(question).unwrap(),
+            "agent:A:fix",
+            "agent",
+            &p,
+        )
+        .unwrap();
+    assert_eq!(d.status, "resolved");
+    if revise_contract {
+        assert!(d.resolution.as_ref().unwrap().patch_applied);
+        assert!(store.supervisor_responses().unwrap().is_empty());
+        store.project(root).unwrap();
+    }
     assert_eq!(
         crate::session_store::decision_wait::heartbeat_state(root, &lease.key, "fix-source")
             .unwrap()["status"],
@@ -207,7 +243,68 @@ fn decision_refresh_recovers_dirty_fix_without_rebinding_historical_review() {
         .extra
         .insert("decision_wait".into(), json!("context_refresh"));
     storage.save_snapshot(&snapshot).unwrap();
-    ensure_decision_context_ready(root, "A").unwrap();
+    if revise_contract {
+        let scoped = worker.join("worktree.prd.json");
+        let old = std::fs::read(&scoped).unwrap();
+        let mut external: Value = serde_json::from_slice(&old).unwrap();
+        external["tasks"][0]["notes"] = json!("Independent local edit");
+        std::fs::write(&scoped, external.to_string()).unwrap();
+        assert!(ensure_decision_context_ready(root, "A")
+            .unwrap_err()
+            .to_string()
+            .contains("matches neither published contract"));
+        assert_eq!(
+            std::fs::read_to_string(&scoped).unwrap(),
+            external.to_string()
+        );
+        std::fs::write(&scoped, old).unwrap();
+
+        std::fs::write(
+            worker.join("proof.txt"),
+            "external edit with a published patch",
+        )
+        .unwrap();
+        assert!(matches!(
+            ensure_decision_context_ready(root, "A"),
+            Err(crate::MaccError::CheckpointWorktreeReview { .. })
+        ));
+        std::fs::write(worker.join("proof.txt"), "untracked validation evidence").unwrap();
+        preview_decision_context(root, "A").unwrap();
+        // Dispatch may already have materialized the new PRD before the stopped fix is recovered.
+        crate::coordinator::helpers::write_worktree_prd_for_task(
+            &root.join("prd.json"),
+            "A",
+            &worker,
+        )
+        .unwrap();
+        dm::sync(root, &root.join("prd.json"), &mut snapshot.registry).unwrap();
+        assert_eq!(
+            snapshot.registry.tasks[0].state, "changes_requested",
+            "{:?}",
+            snapshot.registry.tasks[0].task_runtime
+        );
+        assert!(snapshot.registry.tasks[0]
+            .task_runtime
+            .last_error_code
+            .is_none());
+        storage.save_snapshot(&snapshot).unwrap();
+        let receipt: String = db.query_row("SELECT payload_json FROM session_events WHERE event_type='checkpoint_reconciled' ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        let receipt: Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(receipt["contract_transition"]["decision_id"], d.id);
+        assert_eq!(
+            receipt["contract_transition"]["graph_version"],
+            plan.graph_version + 1
+        );
+        assert_eq!(
+            receipt["contract_transition"]["authority"],
+            "native_decision"
+        );
+        assert!(std::fs::read_to_string(scoped)
+            .unwrap()
+            .contains("Validate the published revision"));
+    } else {
+        ensure_decision_context_ready(root, "A").unwrap();
+    }
     ensure_task_ready(root, "A").unwrap();
     std::fs::write(
         worker.join("proof.txt"),
@@ -258,14 +355,16 @@ fn decision_refresh_recovers_dirty_fix_without_rebinding_historical_review() {
     .unwrap()
     .unwrap();
     assert_eq!(active.worktree_dirty_digest, finished.worktree_dirty_digest);
-    crate::service::coordinator_workflow::coordinator_unblock_task(
-        &paths,
-        config.automation.coordinator.as_ref(),
-        &Default::default(),
-        "A",
-        "Native context refreshed; retain fix",
-    )
-    .unwrap();
+    if !revise_contract {
+        crate::service::coordinator_workflow::coordinator_unblock_task(
+            &paths,
+            config.automation.coordinator.as_ref(),
+            &Default::default(),
+            "A",
+            "Native context refreshed; retain fix",
+        )
+        .unwrap();
+    }
     let registry = storage.load_registry().unwrap();
     assert_eq!(registry.tasks[0].state, "changes_requested");
     let mut value = registry.to_value().unwrap();
@@ -315,6 +414,20 @@ fn decision_refresh_recovers_dirty_fix_without_rebinding_historical_review() {
         .unwrap_err()
         .to_string()
         .contains("DM_STALE"));
+    if revise_contract {
+        let mut snapshot = storage.load_snapshot().unwrap();
+        snapshot.registry.tasks[0].task_runtime.current_phase = Some("review".into());
+        storage.save_snapshot(&snapshot).unwrap();
+        let scoped = worker.join("worktree.prd.json");
+        let published = std::fs::read(&scoped).unwrap();
+        let mut external: Value = serde_json::from_slice(&published).unwrap();
+        external["tasks"][0]["acceptance_criteria"] = json!(["Unpublished reviewer criteria"]);
+        std::fs::write(&scoped, external.to_string()).unwrap();
+        assert!(ensure_task_ready(root, "A").is_err());
+        assert!(prepare(root, &review).is_err());
+        std::fs::write(scoped, published).unwrap();
+        ensure_task_ready(root, "A").unwrap();
+    }
     let fresh = prepare(root, &review).unwrap();
     let fresh_review = super::super::tests::claim(root, &review, &fresh);
     assert_ne!(

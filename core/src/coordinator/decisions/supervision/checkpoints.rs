@@ -1,6 +1,8 @@
-//! An applied supervised patch may review a precise contract transition, not worker edits.
+//! A published decision may authorize a precise contract transition, not worker edits.
 use super::*;
 use std::path::Path;
+
+mod native;
 
 pub(crate) struct ReviewedCheckpointTransition {
     pub before_graph: Value,
@@ -125,36 +127,55 @@ pub(crate) fn reviewed_checkpoint_transition(
             continue;
         }
         store.verify_human_binding(&child, &p)?;
-        let committed: Option<String> = sql(store
-            .db
-            .query_row(
-                "SELECT payload FROM operations WHERE plan_id=?1 AND key=?2",
-                rusqlite::params![plan_id, patch.idempotency_key],
-                |r| r.get(0),
-            )
-            .optional())?;
-        let Some(committed) = committed else {
-            continue;
-        };
-        let committed: Value = decode(&committed)?;
-        if committed["fingerprint"] != digest(patch) || committed["version"] != plan.graph_version {
+        if !exact_operation(&store, &plan, patch)? {
             continue;
         }
-        let old_graph = historical_graph(&store, plan_id, version)?;
-        if before["contract_digest"] != contract_digest(&old_graph, task)?
-            || after["contract_digest"] != contract_digest(&plan.graph, task)?
-        {
-            continue;
-        }
-        return Ok(Some(ReviewedCheckpointTransition {
-            before_graph: old_graph,
-            after_graph: plan.graph,
-            receipt: json!({"response_id":job.id,"decision_id":child.id,"decision_version":child.version,
+        let receipt = json!({"response_id":job.id,"decision_id":child.id,"decision_version":child.version,
                 "plan_id":plan_id,"base_graph_version":version,"graph_version":plan.graph_version,
-                "patch_digest":digest(patch),"task_id":task}),
-        }));
+                "patch_digest":digest(patch),"task_id":task});
+        return transition(&store, plan, task, before, after, receipt);
     }
-    Ok(None)
+    let Some(receipt) = native::receipt(&store, &plan, task, &p)? else {
+        return Ok(None);
+    };
+    transition(&store, plan, task, before, after, receipt)
+}
+
+fn exact_operation(store: &Store, plan: &Plan, patch: &Patch) -> crate::Result<bool> {
+    let raw: Option<String> = sql(store
+        .db
+        .query_row(
+            "SELECT payload FROM operations WHERE plan_id=?1 AND key=?2",
+            rusqlite::params![plan.id, patch.idempotency_key],
+            |r| r.get(0),
+        )
+        .optional())?;
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    let committed: Value = decode(&raw)?;
+    Ok(committed["fingerprint"] == digest(patch) && committed["version"] == plan.graph_version)
+}
+
+fn transition(
+    store: &Store,
+    plan: Plan,
+    task: &str,
+    before: &Value,
+    after: &Value,
+    receipt: Value,
+) -> crate::Result<Option<ReviewedCheckpointTransition>> {
+    let old_graph = historical_graph(store, &plan.id, plan.graph_version - 1)?;
+    if before["contract_digest"] != contract_digest(&old_graph, task)?
+        || after["contract_digest"] != contract_digest(&plan.graph, task)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(ReviewedCheckpointTransition {
+        before_graph: old_graph,
+        after_graph: plan.graph,
+        receipt,
+    }))
 }
 
 fn historical_graph(store: &Store, plan: &str, version: u64) -> crate::Result<Value> {

@@ -59,7 +59,16 @@ an AI diagnosis or source commit. A reviewed reconciliation followed by a
 supervisor retry can also resume the task. Task acceptance, device evidence and
 human gates are not inferred from checkpoint recovery.
 
-Changed requirements require explicit review:
+When MACC has already authorized and published the exact next contract revision
+(an applied supervisor proposal or a binding worker decision), recovery checks
+the decision, committed patch and old/new task projections instead of asking
+for the same decision again. This also works for decisions published before
+the restart. The session event records the decision ID, version and patch digest.
+The worker resumes the retained phase; its previous review does not certify the
+revised implementation. A different worker checkout, unrecognized local edits
+or an unexplained contract change are not covered by that decision.
+
+Changed requirements without this publication evidence require explicit review:
 
 ```sh
 macc session-store reconcile <current-checkpoint-id>

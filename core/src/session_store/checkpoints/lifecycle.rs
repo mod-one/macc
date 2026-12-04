@@ -31,16 +31,12 @@ pub fn prepare(root: &Path, request: &ContextRequest) -> Result<PreparedContext>
             |r| r.get(0),
         ))?;
         let fresh_review = prior_validation == "fresh_review_required"
-            && c.role == "reviewer"
-            && c.phase == "review"
-            && previous.worktree == c.worktree
-            && previous.branch == c.branch
-            && previous.source_hashes == c.source_hashes
-            && ["plan_id", "contract_digest"].iter().all(|field| {
-                previous.decision_context.as_ref().map(|v| &v[*field])
-                    == c.decision_context.as_ref().map(|v| &v[*field])
-            });
+            && recovery::fresh_review(root, &previous, &c)?;
         let mut reasons = Vec::new();
+        if prior_validation == "fresh_review_required" && !fresh_review {
+            reasons
+                .push("fresh review requires the assigned worker and a verified current contract");
+        }
         if prior_validation == "needs_reconciliation" {
             reasons.push("a prior checkpoint still requires reviewed reconciliation");
         }
@@ -62,7 +58,7 @@ pub fn prepare(root: &Path, request: &ContextRequest) -> Result<PreparedContext>
         {
             reasons.push("binding decisions or task context changed; reconcile before resuming");
         }
-        if previous.source_hashes != c.source_hashes {
+        if previous.source_hashes != c.source_hashes && !fresh_review {
             reasons.push("mandatory PRD or specification sources changed");
         }
         if !git_state::descends_from(Path::new(&c.worktree), &previous.source_revision) {
@@ -70,7 +66,7 @@ pub fn prepare(root: &Path, request: &ContextRequest) -> Result<PreparedContext>
         }
         if !reasons.is_empty() {
             sql(tx.execute(
-                "UPDATE task_checkpoints SET validation_state='needs_reconciliation' WHERE id=?1",
+                "UPDATE task_checkpoints SET validation_state='needs_reconciliation' WHERE id=?1 AND validation_state!='fresh_review_required'",
                 [&previous.id],
             ))?;
             db::event(
@@ -101,7 +97,7 @@ pub fn prepare(root: &Path, request: &ContextRequest) -> Result<PreparedContext>
             // No active provider owns the slot. Reconcile current Git evidence,
             // preserve objections and require all criteria to be revalidated.
             sql(tx.execute(
-                "UPDATE task_checkpoints SET validation_state='needs_reconciliation' WHERE id=?1",
+                "UPDATE task_checkpoints SET validation_state='needs_reconciliation' WHERE id=?1 AND validation_state!='fresh_review_required'",
                 [&previous.id],
             ))?;
             db::event(

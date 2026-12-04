@@ -7,6 +7,7 @@ mod retained;
 mod reviewed_contract;
 pub use maintenance::maintain;
 pub use restart::restart_revision;
+pub(super) use reviewed_contract::fresh_review;
 #[cfg(test)]
 pub(crate) mod tests;
 use super::*;
@@ -58,7 +59,7 @@ pub fn reconcile(root: &Path, id: &str, expected: Option<&str>) -> Result<Value>
 enum ReconcileMode {
     Operator,
     Automatic,
-    Supervised,
+    AuthorizedContract,
 }
 
 fn reconcile_mode(
@@ -89,11 +90,11 @@ fn reconcile_mode(
         materialization_required,
     } = context::resolve(root, &previous)?;
     super::lifecycle::idle(&db, &current.worktree)?;
-    let reviewed = if mode == ReconcileMode::Supervised {
+    let reviewed = if mode == ReconcileMode::AuthorizedContract {
         if previous.worktree_dirty_digest != current.worktree_dirty_digest
             || previous.worktree_content_digest != current.worktree_content_digest
         {
-            return Err(error("Retained worker bytes changed; preview and confirm the exact diff before supervised reconciliation"));
+            return Err(error("Retained worker bytes changed; preview and confirm the exact diff before contract reconciliation"));
         }
         Some(
             reviewed_contract::authorization(root, &previous, &current)?.ok_or_else(|| {
@@ -106,17 +107,23 @@ fn reconcile_mode(
         None
     };
     let automatic = mode == ReconcileMode::Automatic;
+    let native_decision = reviewed
+        .as_ref()
+        .is_some_and(|r| r["authority"] == "native_decision");
     current.id = uuid::Uuid::new_v4().to_string();
     current.reason = match mode {
         ReconcileMode::Automatic => "automatic_context_reconciliation",
         ReconcileMode::Operator => "operator_reconciliation",
-        ReconcileMode::Supervised => "reviewed_supervisor_contract_reconciliation",
+        ReconcileMode::AuthorizedContract if native_decision => {
+            "native_decision_contract_reconciliation"
+        }
+        ReconcileMode::AuthorizedContract => "reviewed_supervisor_contract_reconciliation",
     }
     .into();
     current.blocking_issues.push(match mode {
         ReconcileMode::Automatic => "Execution context aligned without changing requirements; all criteria and existing objections require revalidation",
         ReconcileMode::Operator => "Operator accepted current sources; all criteria and existing objections require revalidation",
-        ReconcileMode::Supervised => "Exact authorized plan revision reconciled; retained work is not accepted and still requires qualification under the revised contract",
+        ReconcileMode::AuthorizedContract => "Exact authorized plan revision reconciled; retained work is not accepted and still requires qualification under the revised contract",
     }.into());
     current.blocking_issues.sort();
     current.blocking_issues.dedup();
@@ -167,10 +174,10 @@ fn reconcile_mode(
             "{CODE}: automatic recovery cannot accept changed task requirements"
         )));
     }
-    let diagnostic = json!({"detached_worker":detached_worker,"code":CODE,"task_id":previous.task_id,"checkpoint_id":id,"previous_worktree":previous.worktree,"execution_worktree":current.worktree,"previous_source_hashes":previous.source_hashes,"current_source_hashes":current.source_hashes,"requires_contract_review":requires_review,"needs_context_update":needs_context_update,"changed_task_fields":changed_fields(&previous.mandatory_task,&current.mandatory_task)});
+    let diagnostic = json!({"detached_worker":detached_worker,"code":CODE,"task_id":previous.task_id,"checkpoint_id":id,"previous_worktree":previous.worktree,"execution_worktree":current.worktree,"previous_source_hashes":previous.source_hashes,"current_source_hashes":current.source_hashes,"requires_contract_review":requires_review,"needs_context_update":needs_context_update,"materialization_required":materialization_required,"changed_task_fields":changed_fields(&previous.mandatory_task,&current.mandatory_task)});
     if expected.is_none() {
         return Ok(
-            json!({"previous":previous,"current":current,"current_sha256":sha,"applied":false,"diagnostic":diagnostic}),
+            json!({"previous":previous,"current":current,"current_sha256":sha,"applied":false,"validation_state":validation_state,"diagnostic":diagnostic}),
         );
     }
     if expected != Some(sha.as_str()) {
@@ -202,7 +209,8 @@ fn reconcile_mode(
         &tx,
         id,
         "checkpoint_reconciled",
-        json!({"code":CODE,"replacement_checkpoint":current.id,"reviewed_sha256":sha,"automatic":automatic,"diagnostic":diagnostic,"supervised_contract":reviewed}),
+        json!({"code":CODE,"replacement_checkpoint":current.id,"reviewed_sha256":sha,"automatic":mode != ReconcileMode::Operator,"diagnostic":diagnostic,"contract_transition":reviewed,
+            "supervised_contract":reviewed.as_ref().filter(|_| !native_decision)}),
     )?;
     sql(tx.commit())?;
     tracing::info!(code=CODE,task_id=%current.task_id,checkpoint=%current.id,worktree=%current.worktree,"Checkpoint execution context reconciled");
@@ -248,8 +256,43 @@ pub fn ensure_task_ready(root: &Path, task_id: &str) -> Result<()> {
     };
     for id in ids {
         let preview = reconcile(root, &id, None)?;
+        if preview["validation_state"] == "fresh_review_required" {
+            let parse =
+                |v: &Value| serde_json::from_value(v.clone()).map_err(|e| error(e.to_string()));
+            if preview["diagnostic"]["materialization_required"] == false
+                && fresh_review(
+                    root,
+                    &parse(&preview["previous"])?,
+                    &parse(&preview["current"])?,
+                )?
+            {
+                continue; // prepare will rotate the reviewer, not rebind its old receipt.
+            }
+            return Err(error(format!("{CODE}: fresh review for task {task_id} cannot verify the published contract or checkout; inspect `macc session-store reconcile {id}`")));
+        }
+        // The wait flag is cleared when sync requeues the task, before the next
+        // worker starts. Its publication receipt cannot authorize later edits.
+        if preview["diagnostic"]["needs_context_update"] == true
+            && matches!(
+                preview["previous"]["reason"].as_str(),
+                Some(
+                    "native_decision_contract_reconciliation"
+                        | "reviewed_supervisor_contract_reconciliation"
+                )
+            )
+        {
+            return ensure_decision_context_ready(root, task_id);
+        }
         if preview["diagnostic"]["requires_contract_review"] == true {
+            if reviewed_contract::from_preview(root, &preview)?.is_some() {
+                return ensure_decision_context_ready(root, task_id);
+            }
             return Err(error(format!("{CODE}: task {task_id} checkpoint {id} differs from the dispatch contract. Review `macc session-store reconcile {id}` then apply with --expected-sha256 {}; unblock was not applied",preview["current_sha256"].as_str().unwrap_or_default())));
+        }
+        let before = &preview["previous"]["decision_context"]["contract_digest"];
+        let after = &preview["current"]["decision_context"]["contract_digest"];
+        if before.is_string() && after.is_string() && before != after {
+            return ensure_decision_context_ready(root, task_id);
         }
         if preview["diagnostic"]["needs_context_update"] == true {
             reconcile_mode(
@@ -525,6 +568,14 @@ fn decision_context_ready(
                 "Decision refresh requires reviewed task reconciliation",
             ));
         }
+        if !reviewed
+            && preview["diagnostic"]["materialization_required"] == true
+            && before["source_hashes"] == after["source_hashes"]
+        {
+            return Err(error(format!(
+                "{CODE}: task {task} checkpoint {id}: the worker's worktree.prd.json no longer matches the unchanged published contract; inspect local changes before reconciliation"
+            )));
+        }
         if before["worktree_dirty_digest"] != after["worktree_dirty_digest"]
             || before["worktree_content_digest"] != after["worktree_content_digest"]
         {
@@ -612,7 +663,7 @@ fn decision_context_ready(
                 &id,
                 preview["current_sha256"].as_str(),
                 if reviewed {
-                    ReconcileMode::Supervised
+                    ReconcileMode::AuthorizedContract
                 } else {
                     ReconcileMode::Automatic
                 },

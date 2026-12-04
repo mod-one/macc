@@ -14,13 +14,48 @@ pub(super) fn authorization(
     before: &Checkpoint,
     after: &Checkpoint,
 ) -> Result<Option<Value>> {
-    if before.task_id != after.task_id
-        || before.role != after.role
-        || before.phase != after.phase
-        || before.worktree != after.worktree
-        || before.branch != after.branch
-        || before.source_revision != after.source_revision
+    if before.source_revision != after.source_revision {
+        return Ok(None);
+    }
+    published_sources(root, before, after)
+}
+
+// A new reviewer inspects the corrected descendant, not the historical tree.
+// Only its contract may carry over, never its execution or acceptance receipt.
+pub(crate) fn fresh_review(root: &Path, before: &Checkpoint, after: &Checkpoint) -> Result<bool> {
+    if after.role != "reviewer"
+        || after.phase != "review"
+        || !same_assignment(before, after)
+        || !git_state::descends_from(Path::new(&after.worktree), &before.source_revision)
     {
+        return Ok(false);
+    }
+    if before.source_hashes == after.source_hashes
+        && ["plan_id", "contract_digest"].iter().all(|field| {
+            before.decision_context.as_ref().map(|v| &v[*field])
+                == after.decision_context.as_ref().map(|v| &v[*field])
+        })
+    {
+        return Ok(true);
+    }
+    Ok(published_sources(root, before, after)?.is_some())
+}
+
+fn same_assignment(before: &Checkpoint, after: &Checkpoint) -> bool {
+    before.project_id == after.project_id
+        && before.task_id == after.task_id
+        && before.role == after.role
+        && before.phase == after.phase
+        && before.worktree == after.worktree
+        && before.branch == after.branch
+}
+
+fn published_sources(
+    root: &Path,
+    before: &Checkpoint,
+    after: &Checkpoint,
+) -> Result<Option<Value>> {
+    if !same_assignment(before, after) {
         return Ok(None);
     }
     // Contract authority and retained bytes are independent checks. The caller
@@ -52,6 +87,15 @@ pub(super) fn authorization(
         if checkpoint.mandatory_task != task || checkpoint.source_hashes != hashes {
             return Ok(None);
         }
+    }
+    // The projected file is excluded from Git's retained-work digest. Do not
+    // overwrite a third, locally edited contract when materializing this revision.
+    let (_, local) = git_state::task_sources(Path::new(&before.worktree), &before.task_id)?;
+    if local != before.source_hashes && local != after.source_hashes {
+        return Err(error(format!(
+            "{CODE}: task {} checkpoint {}: the worker's worktree.prd.json matches neither published contract; inspect the local changes before reconciliation",
+            before.task_id, before.id
+        )));
     }
     Ok(Some(transition.receipt))
 }
