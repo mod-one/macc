@@ -1,5 +1,76 @@
 //! Distinguish proven delivery, scoped waits and retained integrity failures.
 use super::*;
+use crate::coordinator::{model::Task, phase_diagnostics::blocked_decision_id};
+
+/// A parked snapshot may still refer to a decision answered while another PRD runs.
+/// Only an outstanding decision can explain parking the active PRD.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DecisionWait {
+    Outstanding,
+    Answered { projected: bool },
+}
+
+pub(super) fn registered_wait(
+    root: &Path,
+    entry: &Entry,
+    registry: &TaskRegistry,
+    task: &Task,
+    authority: Option<(&decisions::Store, &str)>,
+) -> Result<Option<DecisionWait>> {
+    let (Some((store, reference)), Some(id)) = (authority, blocked_decision_id(task)) else {
+        return Ok(None);
+    };
+    let decision = store.decision(id)?;
+    let owner = decision.request.task_id.as_str();
+    let recorded_owner = task
+        .task_runtime
+        .extra
+        .get("decision_wait_owner")
+        .and_then(Value::as_str);
+    if recorded_owner.is_some_and(|recorded| recorded != owner) {
+        return Ok(None);
+    }
+    let plan = store.plan(&decision.plan_id)?;
+    if plan.reference_branch != reference
+        || !plan_matches(root, &plan, entry)
+        || registry
+            .extra
+            .get("decision_plan_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id != plan.id)
+    {
+        return Ok(None);
+    }
+    if task.id != owner {
+        // A consumer needs its own native projection and the owner's matching wait.
+        // Validate the scope against the same graph used to propagate the request.
+        if recorded_owner != Some(owner)
+            || task.task_runtime.last_error_code.as_deref() != Some("E903")
+            || task.task_runtime.last_error_origin.as_deref() != Some("decisions")
+            || !entry.task_ids.iter().any(|id| id == owner)
+            || !registry
+                .find_task(owner)
+                .is_some_and(|root| blocked_decision_id(root) == Some(id))
+            || !store.decision_applies(&plan, &decision, &task.id)?
+        {
+            return Ok(None);
+        }
+    }
+    let answered = DecisionWait::Answered {
+        projected: plan.projected_version == plan.graph_version,
+    };
+    if store.project_instruction_reconciled_for_plan(&decision, &plan)? {
+        return Ok(Some(answered));
+    }
+    if unavailable(&decision) {
+        return Ok(Some(DecisionWait::Outstanding));
+    }
+    Ok(matches!(
+        decision.status.as_str(),
+        "resolved" | "superseded" | "awaiting_effects" | "investigating_requested"
+    )
+    .then_some(answered))
+}
 
 pub(super) fn ids(
     root: &Path,
@@ -18,6 +89,16 @@ pub(super) fn ids(
     } else {
         None
     };
+    let reference = if store.is_some() {
+        let config = crate::load_canonical_config(&ProjectPaths::from_root(root).config_path)?;
+        Some(
+            CoordinatorConfigResolved::resolve(config.automation.coordinator.as_ref())
+                .reference_branch,
+        )
+    } else {
+        None
+    };
+    let authority = store.as_ref().zip(reference.as_deref());
     let first = first_open(progress);
     let queued: HashSet<_> = progress
         .entries
@@ -77,33 +158,7 @@ pub(super) fn ids(
                         Some("E904" | "E905")
                     )
                 {
-                    let unavailable_decision = match (
-                        store.as_ref(),
-                        crate::coordinator::phase_diagnostics::decision_wait_id(task),
-                    ) {
-                        (Some(store), Some(id)) => {
-                            let decision = store.decision(id)?;
-                            let plan = store.plan(&decision.plan_id)?;
-                            (unavailable(&decision)
-                                || matches!(
-                                    decision.status.as_str(),
-                                    "resolved"
-                                        | "superseded"
-                                        | "awaiting_effects"
-                                        | "investigating_requested"
-                                ))
-                                && matches!(
-                                    task.task_runtime.last_error_code.as_deref(),
-                                    None | Some("E903")
-                                )
-                                && task.task_runtime.last_error_origin.as_deref()
-                                    != Some("decision_context_refresh")
-                                && decision.request.task_id == task.id
-                                && plan_matches(root, &plan, entry)
-                        }
-                        _ => false,
-                    };
-                    if !unavailable_decision {
+                    if registered_wait(root, entry, saved, task, authority)?.is_none() {
                         return Err(invalid(format!("Retained task '{}' has an integrity or execution block ({}), not a cleared external prerequisite; inspect its cause before continuing the queue", task.id, task.task_runtime.last_error_code.as_deref().unwrap_or("unknown"))));
                     }
                 }
@@ -123,32 +178,10 @@ pub(super) fn ids(
                 waiting.insert(task.id.clone());
                 continue;
             }
-            let Some(id) = crate::coordinator::phase_diagnostics::decision_wait_id(task) else {
-                continue;
-            };
-            if !matches!(
-                task.task_runtime.last_error_code.as_deref(),
-                None | Some("E903")
-            ) || task.task_runtime.last_error_origin.as_deref()
-                == Some("decision_context_refresh")
+            if registered_wait(root, entry, saved, task, authority)?
+                == Some(DecisionWait::Outstanding)
             {
-                continue;
-            }
-            if let Some(store) = &store {
-                let decision = store.decision(id)?;
-                let plan = store.plan(&decision.plan_id)?;
-                if unavailable(&decision)
-                    && !store.project_instruction_reconciled_for_plan(&decision, &plan)?
-                    && decision.request.task_id == task.id
-                    && saved
-                        .extra
-                        .get("decision_plan_id")
-                        .and_then(Value::as_str)
-                        .is_none_or(|id| id == plan.id)
-                    && plan_matches(root, &plan, entry)
-                {
-                    waiting.insert(task.id.clone());
-                }
+                waiting.insert(task.id.clone());
             }
         }
     }

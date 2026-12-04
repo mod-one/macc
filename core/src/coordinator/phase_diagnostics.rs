@@ -61,6 +61,37 @@ pub fn decision_wait_id(task: &Task) -> Option<&str> {
         .and_then(serde_json::Value::as_str)
         .filter(|id| !id.is_empty() && *id != "context_refresh")
 }
+/// A decision left on a task by a previous phase cannot explain a newer fault.
+pub(crate) fn blocked_decision_id(task: &Task) -> Option<&str> {
+    let runtime = &task.task_runtime;
+    if task.state != "blocked"
+        || !matches!(runtime.last_error_code.as_deref(), None | Some("E903"))
+        || !matches!(
+            runtime.last_error_origin.as_deref(),
+            None | Some("precondition" | "decisions")
+        )
+        || decision_integrity_block(task)
+    {
+        return None;
+    }
+    decision_wait_id(task)
+}
+
+pub(super) fn decision_integrity_block(task: &Task) -> bool {
+    let runtime = &task.task_runtime;
+    runtime.last_error_origin.as_deref() == Some("decision_context_refresh")
+        || compliance_block(task).is_some()
+        || runtime
+            .extra
+            .get("native_context_refresh")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        || runtime
+            .last_error_message
+            .iter()
+            .chain(&runtime.unmet_preconditions)
+            .any(|reason| reason.contains("DM_COMPLIANCE:") || reason.contains("DM_STALE:"))
+}
 /// During context reconciliation the retained check describes a later step.
 pub fn current_resume_checks(task: &Task) -> &[super::resume_check::CheckRef] {
     if context_refresh_blocked(task) {

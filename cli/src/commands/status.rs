@@ -57,6 +57,10 @@ fn print_status_human(snapshot: &RuntimeSnapshot, events_count: usize, verbose: 
     );
     println!();
 
+    if let Some(prd) = &snapshot.prd {
+        println!("PRD {}", prd.label());
+    }
+
     // Tasks section
     let q = &snapshot.queue;
     println!("Tasks");

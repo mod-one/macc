@@ -436,15 +436,28 @@ pub struct CurrentPrd {
     pub total: usize,
     /// Every PRD of the queue has been executed; `path` is the last one.
     pub completed: bool,
+    /// Other queue entries retained while this PRD is selected (1-based).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained_positions: Vec<usize>,
 }
 impl CurrentPrd {
     /// `03-web.prd.json (2/26)`; the position is omitted for a single PRD.
     pub fn label(&self) -> String {
-        match (self.total, self.completed) {
+        let current = match (self.total, self.completed) {
             (0 | 1, _) => self.name.clone(),
             (total, true) => format!("{} ({total}/{total} done)", self.name),
             (total, false) => format!("{} ({}/{total})", self.name, self.position),
+        };
+        if self.retained_positions.is_empty() {
+            return current;
         }
+        let retained = self
+            .retained_positions
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{current} · Still open: PRD {retained}")
     }
 }
 
@@ -452,24 +465,37 @@ impl CurrentPrd {
 /// completed queue, it reports what the recorded cursor points at.
 pub fn current(root: &Path, config: Option<&crate::config::CoordinatorConfig>) -> CurrentPrd {
     let files = config.map(|c| c.prd_files.as_slice()).unwrap_or_default();
-    let (path, position, completed) = if files.is_empty() {
+    let (path, position, completed, retained_positions) = if files.is_empty() {
         let single = config.and_then(|c| c.prd_file.as_deref());
-        (single.unwrap_or("prd.json").to_owned(), 1, false)
+        (
+            single.unwrap_or("prd.json").to_owned(),
+            1,
+            false,
+            Vec::new(),
+        )
     } else {
         // Display-only: do not run Git/storage safety checks on every TUI frame.
-        let next = load(root)
+        let (next, parked) = load(root)
             .map(|p| {
                 let old: Vec<_> = p.entries.iter().map(|e| e.path.as_str()).collect();
                 let proposed: Vec<_> = files.iter().map(String::as_str).collect();
                 if old.is_empty() || proposed.starts_with(&old) {
-                    p.next
+                    (
+                        p.next,
+                        p.continuity
+                            .parked
+                            .keys()
+                            .filter(|&&i| i != p.next)
+                            .map(|i| i + 1)
+                            .collect(),
+                    )
                 } else {
-                    0
+                    (0, Vec::new())
                 }
             })
-            .unwrap_or(0);
+            .unwrap_or_default();
         let index = next.min(files.len() - 1);
-        (files[index].clone(), index + 1, next >= files.len())
+        (files[index].clone(), index + 1, next >= files.len(), parked)
     };
     let name = Path::new(&path)
         .file_name()
@@ -481,6 +507,7 @@ pub fn current(root: &Path, config: Option<&crate::config::CoordinatorConfig>) -
         position,
         total: files.len().max(1),
         completed,
+        retained_positions,
     }
 }
 
@@ -636,6 +663,16 @@ async fn run_queue(
             return Err(invalid(reason));
         }
         prepare_registry_transition(&paths, &storage, &mut progress, &entry)?;
+        // A stopped queue may already contain the complete native wait. Recheck
+        // it before spending a run on workers that cannot make progress.
+        if progress.status == "blocked" {
+            let registry = transition::registry(root, config)?;
+            if continuity::parkable(root, &progress, &registry)?
+                && continuity::continue_from_wait(&paths, config, &mut progress, &registry, logger)?
+            {
+                continue;
+            }
+        }
         recovery::cancel_wait(root)?;
         progress.status = "running".into();
         progress.reason = None;
@@ -672,7 +709,7 @@ async fn run_queue(
             Some(config),
             &current_env,
             logger,
-            false,
+            crate::coordinator::engine::fsm::PrdRunScope::QueueEntry,
         )
         .await;
         let outcome = result.and_then(|_| {
@@ -747,36 +784,13 @@ async fn run_queue(
             if progress.status == "blocked" {
                 let registry = transition::registry(root, config)?;
                 if continuity::parkable(root, &progress, &registry)? {
-                    let target = continuity::decision_ready(
-                        root,
-                        &progress,
-                        &continuity::reference(config),
-                    )?
-                    .or(continuity::next_ready(
-                        root,
-                        &progress,
+                    if continuity::continue_from_wait(
+                        &paths,
+                        config,
+                        &mut progress,
                         &registry,
-                        progress.next + 1,
-                    )?);
-                    if let Some(target) = target {
-                        let detail = format!(
-                            "{} remains open ({}). Continuing with eligible work in PRD {}/{} ({}).",
-                            entry.path, incomplete_tasks(&entry, &registry).join(", "),
-                            target + 1, progress.entries.len(), progress.entries[target].path,
-                        );
-                        continuity::switch(&paths, config, &mut progress, registry, target, true)?;
-                        if let Some(log) = logger {
-                            log.note(detail.clone())?;
-                        }
-                        crate::coordinator::helpers::append_coordinator_event_with_severity(
-                            root,
-                            "prd_queue_continued",
-                            "-",
-                            "run",
-                            "ready",
-                            &detail,
-                            "info",
-                        )?;
+                        logger,
+                    )? {
                         continue;
                     }
                     if let Some((&oldest, _)) = progress.continuity.parked.first_key_value() {
@@ -846,9 +860,7 @@ async fn run_queue(
                 break;
             }
             let registry = transition::registry(root, config)?;
-            let target =
-                continuity::decision_ready(root, &progress, &continuity::reference(config))?
-                    .or(continuity::next_ready(root, &progress, &registry, first)?);
+            let target = continuity::continuation_target(root, &progress, &registry, config)?;
             if let Some(target) = target {
                 continuity::switch(&paths, config, &mut progress, registry, target, false)?;
                 continue;

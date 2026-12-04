@@ -74,7 +74,7 @@ fn external_wait_continues_independent_prds_without_credit_or_worker_resource_re
         Some("E905")
     );
     assert!(parkable(root, &progress, &registry).unwrap());
-    assert_eq!(next_ready(root, &progress, &registry, 1).unwrap(), Some(3));
+    assert_eq!(next_ready(root, &progress, &registry).unwrap(), Some(3));
     let paths = ProjectPaths::from_root(root);
     switch(&paths, &cfg, &mut progress, registry.clone(), 3, true).unwrap();
     let restored_progress = load(root).unwrap();
@@ -120,14 +120,14 @@ fn external_wait_continues_independent_prds_without_credit_or_worker_resource_re
 
 #[test]
 fn cleared_condition_enables_verification_not_delivery_and_rejects_stale_clearance() {
-    let (tmp, _cfg, mut progress, registry) = fixture();
+    let (tmp, cfg, mut progress, registry) = fixture();
     progress.continuity.floor = Some(0);
     progress.continuity.parked.insert(0, registry);
     progress.next = 3;
     let current = TaskRegistry::default();
     assert_eq!(
-        next_ready(tmp.path(), &progress, &current, 0).unwrap(),
-        Some(3)
+        continuation_target(tmp.path(), &progress, &current, &cfg).unwrap(),
+        None
     );
     let task = &mut progress.continuity.parked.get_mut(&0).unwrap().tasks[0];
     let block = task.blocked_on_external.as_ref().unwrap();
@@ -141,7 +141,7 @@ fn cleared_condition_enables_verification_not_delivery_and_rejects_stale_clearan
     assert!(task.external_block_is_cleared());
     assert!(!task.satisfies_dependants());
     assert_eq!(
-        next_ready(tmp.path(), &progress, &current, 0).unwrap(),
+        continuation_target(tmp.path(), &progress, &current, &cfg).unwrap(),
         Some(0)
     );
     progress.continuity.parked.get_mut(&0).unwrap().tasks[0]
@@ -151,8 +151,8 @@ fn cleared_condition_enables_verification_not_delivery_and_rejects_stale_clearan
         .unwrap()
         .block_digest = Some("stale".into());
     assert_eq!(
-        next_ready(tmp.path(), &progress, &current, 0).unwrap(),
-        Some(3)
+        continuation_target(tmp.path(), &progress, &current, &cfg).unwrap(),
+        None
     );
 }
 
@@ -168,7 +168,7 @@ fn infrastructure_blocks_and_live_retained_workers_cannot_be_parked_as_external_
         );
         progress.next = 3;
         progress.continuity.parked.insert(0, changed);
-        assert!(next_ready(tmp.path(), &progress, &TaskRegistry::default(), 0).is_err());
+        assert!(next_ready(tmp.path(), &progress, &TaskRegistry::default()).is_err());
         progress.next = 0;
         progress.continuity.parked.clear();
     }
@@ -194,7 +194,7 @@ fn pure_resource_conflicts_and_unresolved_conditions_are_not_independent_work() 
         json!({"tasks":[{"id":"BUSY", "exclusive_resources":["windows-lab"]}]}).to_string(),
     )
     .unwrap();
-    assert!(next_ready(root, &progress, &registry, 1).is_err());
+    assert!(next_ready(root, &progress, &registry).is_err());
     progress.entries[3] = validate(root, &["mixed.json".into()]).unwrap().remove(0);
-    assert_eq!(next_ready(root, &progress, &registry, 1).unwrap(), None);
+    assert_eq!(next_ready(root, &progress, &registry).unwrap(), None);
 }

@@ -108,10 +108,18 @@ pub fn handle(paths: &ProjectPaths, args: &[String]) -> Result<()> {
             for (entry, ids) in progress.retained_prds() {
                 println!("Waiting: {} ({})", entry.path, ids.join(", "));
             }
-            if let Some(reason) = progress.reason {
-                println!("Cause: {reason}");
+            if progress.status == "blocked" {
+                if let Some(target) = progress.next_after_wait(&paths.root, &coordinator)? {
+                    println!(
+                        "Eligible work in {}. Run `macc coordinator resume` to continue.",
+                        target.path
+                    );
+                }
             }
-            println!("Inspect: macc coordinator prds check\nReset progress only: macc coordinator prds reset --confirm");
+            if let Some(reason) = &progress.reason {
+                println!("Last stop: {reason}");
+            }
+            println!("Inspect: macc coordinator prds check");
         }
         return Ok(());
     }

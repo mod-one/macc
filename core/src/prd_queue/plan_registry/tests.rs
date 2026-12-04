@@ -378,7 +378,7 @@ fn supervisor_wait_keeps_independent_prds_available_without_early_restore() {
     progress.next = 0;
     assert!(super::super::continuity::parkable(root, &progress, &retained).unwrap());
     assert_eq!(
-        super::super::continuity::next_ready(root, &progress, &retained, 1).unwrap(),
+        super::super::continuity::next_ready(root, &progress, &retained).unwrap(),
         Some(1)
     );
     let mut effects = decision.clone();

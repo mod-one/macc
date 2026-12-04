@@ -80,7 +80,7 @@ pub(super) fn applies(plan: &Plan, decision: &Decision, task_id: &str) -> crate:
 }
 
 impl Store {
-    pub(super) fn decision_applies(
+    pub(crate) fn decision_applies(
         &self,
         plan: &Plan,
         decision: &Decision,

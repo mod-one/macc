@@ -614,6 +614,9 @@ const Dashboard: React.FC = () => {
                   {snapshot.prd.completed ? ' done' : ''}
                 </span>
               )}
+              {!!snapshot.prd.retained_positions?.length && (
+                <span>Still open: PRD {snapshot.prd.retained_positions.join(', ')}</span>
+              )}
             </div>
           )}
           <div className="flex">

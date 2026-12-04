@@ -121,11 +121,15 @@ pub(super) fn next_ready(
     root: &Path,
     progress: &Progress,
     registry: &TaskRegistry,
-    start: usize,
 ) -> Result<Option<usize>> {
     let (delivered, waiting) = ids(root, progress, registry)?;
-    for (index, entry) in progress.entries.iter().enumerate().skip(start) {
-        if progress.continuity.delivered.contains(&index) {
+    for (index, entry) in progress
+        .entries
+        .iter()
+        .enumerate()
+        .skip(first_open(progress))
+    {
+        if index == progress.next || progress.delivered_at(index) {
             continue;
         }
         let bytes = read(&root.join(&entry.path))?;
@@ -149,11 +153,7 @@ pub(super) fn next_ready(
         {
             continue;
         }
-        let saved = if index == progress.next {
-            Some(registry)
-        } else {
-            progress.continuity.parked.get(&index)
-        };
+        let saved = progress.continuity.parked.get(&index);
         let reservations = resources::reserved(progress, registry, Some(index))?;
         if prd.tasks.iter().any(|task| {
             let previous = saved.and_then(|r| r.find_task(&task.id));
@@ -261,13 +261,85 @@ pub(crate) fn retained_tasks(root: &Path) -> Result<Vec<crate::coordinator::mode
 
 pub(super) fn can_continue(root: &Path, cfg: &CoordinatorConfig) -> Result<bool> {
     let progress = load(root)?;
-    if progress.next >= progress.entries.len() {
-        return Ok(false);
+    Ok(progress.next_after_wait(root, cfg)?.is_some())
+}
+
+impl Progress {
+    /// Preview the same handoff used by the live queue, without starting a worker.
+    pub fn next_after_wait(&self, root: &Path, cfg: &CoordinatorConfig) -> Result<Option<&Entry>> {
+        let reader = crate::coordinator_storage::CoordinatorReader::configured(
+            &ProjectPaths::from_root(root),
+            Some(cfg),
+            &Default::default(),
+        )?;
+        self.next_after_wait_with_registry(root, cfg, &reader.registry()?)
     }
-    let registry = transition::registry(root, cfg)?;
-    Ok(parkable(root, &progress, &registry)?
-        && (decision_ready(root, &progress, &reference(cfg))?.is_some()
-            || next_ready(root, &progress, &registry, progress.next + 1)?.is_some()))
+
+    pub(crate) fn next_after_wait_with_registry(
+        &self,
+        root: &Path,
+        cfg: &CoordinatorConfig,
+        registry: &TaskRegistry,
+    ) -> Result<Option<&Entry>> {
+        if self.continuity.is_switching()
+            || self.next >= self.entries.len()
+            || !self.entries.iter().map(|e| &e.path).eq(&cfg.prd_files)
+            || !parkable(root, self, registry)?
+        {
+            return Ok(None);
+        }
+        Ok(continuation_target(root, self, registry, cfg)?.map(|i| &self.entries[i]))
+    }
+}
+
+/// Called after the active entry has either been delivered or proven safe to park.
+pub(super) fn continuation_target(
+    root: &Path,
+    progress: &Progress,
+    registry: &TaskRegistry,
+    config: &CoordinatorConfig,
+) -> Result<Option<usize>> {
+    if let Some(target) = decision_ready(root, progress, &reference(config))? {
+        return Ok(Some(target));
+    }
+    next_ready(root, progress, registry)
+}
+
+/// Record the same durable handoff whether the wait was just observed or
+/// restored at startup. The caller has verified that the registry may be parked.
+pub(super) fn continue_from_wait(
+    paths: &ProjectPaths,
+    config: &CoordinatorConfig,
+    progress: &mut Progress,
+    registry: &TaskRegistry,
+    logger: Option<&dyn crate::coordinator::control_plane::CoordinatorLog>,
+) -> Result<bool> {
+    let Some(target) = continuation_target(&paths.root, progress, registry, config)? else {
+        return Ok(false);
+    };
+    let entry = &progress.entries[progress.next];
+    let detail = format!(
+        "{} remains open ({}). Continuing with eligible work in PRD {}/{} ({}).",
+        entry.path,
+        incomplete_tasks(entry, registry).join(", "),
+        target + 1,
+        progress.entries.len(),
+        progress.entries[target].path,
+    );
+    switch(paths, config, progress, registry.clone(), target, true)?;
+    if let Some(log) = logger {
+        log.note(detail.clone())?;
+    }
+    crate::coordinator::helpers::append_coordinator_event_with_severity(
+        &paths.root,
+        "prd_queue_continued",
+        "-",
+        "run",
+        "ready",
+        &detail,
+        "info",
+    )?;
+    Ok(true)
 }
 
 /// A durable project directive can always be withdrawn through native authority,
@@ -328,30 +400,15 @@ pub(super) fn decision_ready(
         return Ok(None);
     };
     for (&i, registry) in &progress.continuity.parked {
+        let entry = progress
+            .entries
+            .get(i)
+            .ok_or_else(|| invalid("Invalid retained PRD index"))?;
         for task in &registry.tasks {
-            if let Some(id) = crate::coordinator::phase_diagnostics::decision_wait_id(task) {
-                let d = store.decision(id)?;
-                let plan = store.plan(&d.plan_id)?;
-                if plan.reference_branch == reference
-                    && plan.projected_version == plan.graph_version
-                    && plan_matches(root, &plan, &progress.entries[i])
-                    && registry
-                        .extra
-                        .get("decision_plan_id")
-                        .and_then(Value::as_str)
-                        .is_none_or(|id| id == plan.id)
-                    && (store.project_instruction_reconciled_for_plan(&d, &plan)?
-                        || !unavailable(&d)
-                            && matches!(
-                                d.status.as_str(),
-                                "resolved"
-                                    | "superseded"
-                                    | "awaiting_effects"
-                                    | "investigating_requested"
-                            ))
-                {
-                    return Ok(Some(i));
-                }
+            if evidence::registered_wait(root, entry, registry, task, Some((&store, reference)))?
+                == Some(evidence::DecisionWait::Answered { projected: true })
+            {
+                return Ok(Some(i));
             }
         }
     }

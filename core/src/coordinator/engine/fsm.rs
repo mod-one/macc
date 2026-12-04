@@ -1732,7 +1732,14 @@ async fn run_control_plane_cycle<B: ControlPlaneBackend + ?Sized>(
     controller.on_cycle_counts_with(counts, last_fail.as_deref(), || backend.diagnose_stall())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrdRunScope {
+    Standalone,
+    QueueEntry,
+}
+
 struct NativeControlPlaneBackend<'a> {
+    scope: PrdRunScope,
     run_id: &'a str,
     epoch: i64,
     repo_root: &'a Path,
@@ -2239,6 +2246,28 @@ impl ControlPlaneBackend for NativeControlPlaneBackend<'_> {
             merged,
             waiting_approval: crate::coordinator::decisions::human_wait_count(&snapshot.registry),
         };
+        // An open intervention normally keeps the engine waiting for input. A
+        // queue may instead preserve this entry and dispatch independent work.
+        if self.scope == PrdRunScope::QueueEntry
+            && counts.active == 0
+            && counts.waiting_approval > 0
+            && self.run_state.active_merge_jobs.is_empty()
+            && !self.last_cycle_progressed
+            && self.should_terminate_run(&counts).is_none()
+            && snapshot.registry.tasks.iter().any(|task| {
+                crate::coordinator::phase_diagnostics::blocked_decision_id(task).is_some()
+            })
+        {
+            if let Some(cfg) = self.coordinator.filter(|cfg| cfg.prd_files.len() > 1) {
+                if let Some(target) = crate::prd_queue::load(self.repo_root)?
+                    .next_after_wait_with_registry(self.repo_root, cfg, &snapshot.registry)?
+                {
+                    return Err(MaccError::Validation(format!(
+                        "Coordinator cannot continue: this PRD awaits an external prerequisite. Eligible work is available in {}.", target.path
+                    )));
+                }
+            }
+        }
         self.last_logged_counts = Some(counts);
         Ok(counts)
     }
@@ -2347,7 +2376,7 @@ pub async fn run_native_control_plane(
             coordinator,
             env_cfg,
             logger,
-            true,
+            PrdRunScope::Standalone,
         )
         .await;
     }
@@ -2360,7 +2389,7 @@ pub(crate) async fn run_single_prd_control_plane(
     coordinator: Option<&CoordinatorConfig>,
     env_cfg: &crate::coordinator::types::CoordinatorEnvConfig,
     logger: Option<&dyn CoordinatorLog>,
-    emit_run_footer: bool,
+    scope: PrdRunScope,
 ) -> Result<()> {
     crate::o2::activation::require_ready(repo_root)?;
     crate::service::preparation::require_ready(repo_root)?;
@@ -2691,6 +2720,7 @@ pub(crate) async fn run_single_prd_control_plane(
     }
 
     let mut backend = NativeControlPlaneBackend {
+        scope,
         run_id: &run_id,
         epoch: next_epoch,
         repo_root,
@@ -2813,7 +2843,7 @@ pub(crate) async fn run_single_prd_control_plane(
     if let Some(log) = logger {
         // Queue delivery checks run after this function returns. Only the
         // queue can publish its final result; this is an intermediate status.
-        let _ = if emit_run_footer {
+        let _ = if scope == PrdRunScope::Standalone {
             log.note(format!(
                 "\n# Run footer\n- ended_at: {}\n- result: {}\n",
                 crate::coordinator::helpers::now_iso_coordinator(),

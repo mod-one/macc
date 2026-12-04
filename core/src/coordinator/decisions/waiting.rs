@@ -141,7 +141,7 @@ pub(super) fn independent_consumer_failure(
         None | Some("E905") => false,
         Some("E903") => {
             task.task_runtime.last_error_origin.as_deref() == Some("precondition")
-                || crate::coordinator::phase_diagnostics::compliance_block(task).is_some()
+                || crate::coordinator::phase_diagnostics::decision_integrity_block(task)
         }
         Some(_) => true,
     }

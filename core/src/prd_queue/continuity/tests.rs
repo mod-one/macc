@@ -1,8 +1,16 @@
 use super::*;
 use serde_json::json;
 
-#[test]
-fn retained_tasks_are_never_delivery_credit_and_mixed_prds_can_progress() {
+fn staging_fixture(
+    consultation: decisions::Consultation,
+) -> (
+    tempfile::TempDir,
+    CoordinatorConfig,
+    Progress,
+    TaskRegistry,
+    decisions::Store,
+    decisions::Decision,
+) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     assert!(std::process::Command::new("git")
@@ -12,7 +20,10 @@ fn retained_tasks_are_never_delivery_credit_and_mixed_prds_can_progress() {
         .unwrap()
         .success());
     for (file, prd) in [
-        ("a.json", json!({"tasks":[{"id":"A"},{"id":"DONE"}]})),
+        (
+            "a.json",
+            json!({"tasks":[{"id":"A"},{"id":"CHILD","dependencies":["A"]},{"id":"DONE"}]}),
+        ),
         ("b.json", json!({"tasks":[{"id":"B","dependencies":["A"]}]})),
         (
             "strict.json",
@@ -32,6 +43,7 @@ fn retained_tasks_are_never_delivery_credit_and_mixed_prds_can_progress() {
         reference_branch: Some("main".into()),
         decisions: Some(decisions::Policy {
             enabled: true,
+            human_question_min_risk: consultation,
             ..Default::default()
         }),
         ..Default::default()
@@ -40,13 +52,13 @@ fn retained_tasks_are_never_delivery_credit_and_mixed_prds_can_progress() {
     canonical.automation.coordinator = Some(config.clone());
     std::fs::create_dir_all(root.join(".macc")).unwrap();
     std::fs::write(root.join(".macc/macc.yaml"), canonical.to_yaml().unwrap()).unwrap();
-    let mut progress = Progress {
+    let progress = Progress {
         entries: validate(root, &config.prd_files).unwrap(),
-        next: 1,
         ..Default::default()
     };
-    let mut original: TaskRegistry = serde_json::from_value(json!({"tasks":[
+    let original: TaskRegistry = serde_json::from_value(json!({"tasks":[
         {"id":"A","state":"blocked","worktree":{"worktree_path":"/retained/worker","branch":"ai/worker"}},
+        {"id":"CHILD","dependencies":["A"],"state":"todo"},
         {"id":"DONE","state":"merged"}
     ]})).unwrap();
     let mut store = decisions::Store::open(root).unwrap();
@@ -67,6 +79,15 @@ fn retained_tasks_are_never_delivery_credit_and_mixed_prds_can_progress() {
     let request = store
         .submit(&plan, request, "agent:A", "agent", policy)
         .unwrap();
+    (temp, config, progress, original, store, request)
+}
+
+#[test]
+fn retained_tasks_are_never_delivery_credit_and_mixed_prds_can_progress() {
+    let (temp, config, mut progress, mut original, mut store, request) =
+        staging_fixture(decisions::Consultation::default());
+    let root = temp.path();
+    let policy = config.decisions.as_ref().unwrap();
     let response = decisions::AnswerInput {
         text: "Staging unavailable".into(),
         option: Some("unavailable".into()),
@@ -80,9 +101,8 @@ fn retained_tasks_are_never_delivery_credit_and_mixed_prds_can_progress() {
         .task_runtime
         .extra
         .insert("decision_wait".into(), rejected.id.into());
-    progress.next = 0;
     assert!(parkable(root, &progress, &original).unwrap());
-    assert_eq!(next_ready(root, &progress, &original, 1).unwrap(), Some(3));
+    assert_eq!(next_ready(root, &progress, &original).unwrap(), Some(3));
     progress.next = 1;
     progress.continuity.parked.insert(0, original.clone());
     progress.continuity.floor = Some(0);
@@ -93,7 +113,7 @@ fn retained_tasks_are_never_delivery_credit_and_mixed_prds_can_progress() {
     )
     .unwrap();
     assert!(parkable(root, &progress, &registry).unwrap());
-    assert_eq!(next_ready(root, &progress, &registry, 2).unwrap(), Some(3));
+    assert_eq!(next_ready(root, &progress, &registry).unwrap(), Some(3));
 
     switch(
         &ProjectPaths::from_root(root),
@@ -144,4 +164,141 @@ fn retained_tasks_are_never_delivery_credit_and_mixed_prds_can_progress() {
     progress.next = 0;
     assert_eq!(record_delivery(&mut progress), 1);
     assert_eq!(progress.completed_count(), 2);
+}
+
+#[test]
+fn shared_external_decision_continues_in_never_ask() {
+    check_shared_wait(decisions::Consultation::NeverAsk, "blocked_external");
+}
+
+#[test]
+fn pending_intervention_allows_other_prds_while_waiting_for_an_answer() {
+    check_shared_wait(decisions::Consultation::High, "pending_human");
+}
+
+fn check_shared_wait(policy: decisions::Consultation, status: &str) {
+    let (temp, config, mut progress, mut registry, store, decision) = staging_fixture(policy);
+    let root = temp.path();
+    let paths = ProjectPaths::from_root(root);
+    assert_eq!(decision.status, status);
+    registry
+        .extra
+        .insert("decision_plan_id".into(), json!(decision.plan_id));
+    let reason = "DM_PENDING: staging unavailable";
+    registry.tasks[0]
+        .task_runtime
+        .set_last_error_details("E903", "precondition", reason);
+    registry.tasks[0]
+        .task_runtime
+        .unmet_preconditions
+        .push(reason.into());
+    for id in ["A", "CHILD"] {
+        let pending = decisions::pending_for_task(root, id).unwrap().unwrap();
+        let task = registry.find_task_mut(id).unwrap();
+        task.state = "blocked".into();
+        pending.apply(&mut task.task_runtime);
+    }
+    assert_eq!(
+        registry.tasks[0].task_runtime.last_error_origin.as_deref(),
+        Some("precondition")
+    );
+    progress.status = "blocked".into();
+    save(root, &progress).unwrap();
+    crate::coordinator::state::coordinator_state_registry_save(
+        root,
+        &Default::default(),
+        &registry.to_value().unwrap(),
+    )
+    .unwrap();
+    assert!(can_continue(root, &config).unwrap());
+    assert_eq!(
+        progress
+            .next_after_wait(root, &config)
+            .unwrap()
+            .unwrap()
+            .path,
+        "mixed.json"
+    );
+    assert!(super::super::recovery::arm_blocked_run(
+        &paths,
+        &config,
+        &progress.entries[0],
+        &mut BTreeSet::new()
+    )
+    .unwrap());
+    assert_eq!(
+        crate::runtime::blocked::BlockedBreakdown::from_registry(&registry),
+        crate::runtime::blocked::BlockedBreakdown {
+            roots: 0,
+            external_waits: 1,
+            dependents: 1
+        }
+    );
+    let target = continuation_target(root, &progress, &registry, &config)
+        .unwrap()
+        .unwrap();
+    assert_eq!(target, 3);
+    for (field, wrong) in [
+        ("decision_wait_owner", "DONE"),
+        ("last_error_origin", "precondition"),
+        ("last_error_code", "E901"),
+        ("last_error_message", "DM_COMPLIANCE: evidence missing"),
+    ] {
+        let mut bad = registry.to_value().unwrap();
+        let child = bad["tasks"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|task| task["id"] == "CHILD")
+            .unwrap();
+        child["task_runtime"][field] = json!(wrong);
+        let bad = TaskRegistry::from_value(&bad).unwrap();
+        assert!(!parkable(root, &progress, &bad).unwrap(), "{field}");
+        if field == "last_error_message" {
+            let mut observed = bad.clone();
+            let child = observed.find_task_mut("CHILD").unwrap();
+            child.task_runtime.extra.remove("decision_wait");
+            decisions::refresh_waits(root, &mut observed).unwrap();
+            let runtime = &observed.find_task("CHILD").unwrap().task_runtime;
+            assert_eq!(runtime.last_error_message.as_deref(), Some(wrong));
+            assert!(!runtime.extra.contains_key("decision_wait"));
+        }
+        let mut parked = progress.clone();
+        parked.continuity.parked.insert(0, bad);
+        parked.next = target;
+        assert!(
+            ids(root, &parked, &TaskRegistry::default()).is_err(),
+            "{field}"
+        );
+    }
+    switch(
+        &paths,
+        &config,
+        &mut progress,
+        registry.clone(),
+        target,
+        true,
+    )
+    .unwrap();
+    let restored = load(root).unwrap();
+    assert_eq!(
+        super::super::current(root, Some(&config)).label(),
+        "mixed.json (4/4) · Still open: PRD 1"
+    );
+    let mut mixed = TaskRegistry::from_value(&json!({"tasks":[
+        {"id":"C","state":"todo","dependencies":["B"]},
+        {"id":"D","state":"todo","dependencies":["DONE"]}
+    ]}))
+    .unwrap();
+    sync_dependencies(root, &root.join("mixed.json"), &mut mixed).unwrap();
+    assert_eq!(
+        mixed.external_merged_task_ids,
+        BTreeSet::from(["DONE".into()])
+    );
+    crate::coordinator::task_selector::reconcile_task_blocks(&mut mixed, "now");
+    assert_eq!(mixed.find_task("C").unwrap().state, "blocked");
+    assert_eq!(mixed.find_task("D").unwrap().state, "todo");
+    assert_eq!(restored.continuity.parked[&0], registry);
+    assert_eq!(store.decision(&decision.id).unwrap().status, status);
+    assert_eq!(decision_ready(root, &restored, "main").unwrap(), None);
 }

@@ -987,6 +987,7 @@ export interface ApiRuntimeSnapshot {
 }
 
 export interface ApiCurrentPrd {
+  retained_positions?: number[];
   path: string;
   name: string;
   position: number;

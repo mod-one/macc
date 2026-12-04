@@ -25,6 +25,7 @@ impl BlockedBreakdown {
                 counts.dependents += 1;
             } else if task.task_runtime.last_error_code.as_deref() == Some("E904")
                 || !task.external_block_is_cleared()
+                || waits.is_external_owner(task)
             {
                 counts.external_waits += 1;
             } else {

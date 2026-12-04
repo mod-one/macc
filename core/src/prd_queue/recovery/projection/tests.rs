@@ -250,10 +250,24 @@ fn operator_stop_and_reference_change_keep_the_reconciled_ticket_inert() {
 
 #[test]
 fn retained_revision_wakes_another_waiting_prd_only_after_native_projection() {
+    verify_retained_wake(true);
+}
+
+#[test]
+fn retained_answer_wakes_queue_when_active_prd_has_no_decision() {
+    verify_retained_wake(false);
+}
+
+fn verify_retained_wake(active_has_decision: bool) {
     let (temp, mut store, retained_plan, decision) = fixture();
     let root = temp.path();
     let paths = ProjectPaths::from_root(root);
-    let graph = json!({"tasks":[{"id":"B", "title":"Other independent PRD"}]});
+    let mut graph = json!({"tasks":[{"id":"B", "title":"Other independent PRD"}]});
+    if !active_has_decision {
+        graph["tasks"][0]["blocked_on_external"] = json!({
+            "reason":"Lab unavailable", "clears_when":"Test runner available", "tracking_id":"LAB"
+        });
+    }
     let bytes = serde_json::to_vec_pretty(&graph).unwrap();
     std::fs::write(root.join("b.json"), &bytes).unwrap();
     let mut config = crate::load_canonical_config(&paths.config_path).unwrap();
@@ -307,6 +321,12 @@ fn retained_revision_wakes_another_waiting_prd_only_after_native_projection() {
         .task_runtime
         .extra
         .insert("decision_wait".into(), json!(waiting.id));
+    if !active_has_decision {
+        active.tasks[0].task_runtime.extra.clear();
+        active.tasks[0]
+            .task_runtime
+            .set_last_error_details("E904", "external", "Lab unavailable");
+    }
     let mut progress = load(root).unwrap();
     progress.entries.push(Entry {
         path: "b.json".into(),
@@ -350,6 +370,13 @@ fn retained_revision_wakes_another_waiting_prd_only_after_native_projection() {
     );
     assert!(super::super::wake::eligible_wake(root).unwrap().is_some());
     let mut progress = load(root).unwrap();
+    assert!(super::super::wake::arm_blocked_run(
+        &paths,
+        cfg,
+        &progress.entries[1],
+        &mut BTreeSet::new()
+    )
+    .unwrap());
     let target = continuity::decision_ready(root, &progress, "main")
         .unwrap()
         .unwrap();

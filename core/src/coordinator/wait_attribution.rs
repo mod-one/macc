@@ -1,7 +1,7 @@
 //! Attribute recorded decision waits for diagnostics. Never change scheduling
 //! state or treat a propagated wait as evidence of completion.
 use super::model::{Task, TaskRegistry};
-use super::phase_diagnostics::decision_wait_id as wait_id;
+use super::phase_diagnostics::{blocked_decision_id, decision_wait_id as wait_id};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -44,7 +44,12 @@ impl<'a> DecisionWaits<'a> {
             {
                 continue;
             }
-            let Some(id) = wait_id(task) else { continue };
+            let id = if task.state == "blocked" {
+                blocked_decision_id(task)
+            } else {
+                wait_id(task)
+            };
+            let Some(id) = id else { continue };
             let owner = task
                 .task_runtime
                 .extra
@@ -95,6 +100,17 @@ impl<'a> DecisionWaits<'a> {
 
     pub fn is_owner(&self, task: &Task) -> bool {
         self.owners.contains_key(task.id.as_str())
+    }
+
+    pub fn is_external_owner(&self, task: &Task) -> bool {
+        let binding = &task.task_runtime.extra;
+        self.is_owner(task)
+            && blocked_decision_id(task).is_some()
+            && match binding.get("decision_wait_status").and_then(|v| v.as_str()) {
+                Some("blocked_external") => true,
+                Some("pending_human" | "rejected") => binding.contains_key("decision_wait_action"),
+                _ => false,
+            }
     }
 
     fn requests(&self, task: &Task) -> impl Iterator<Item = (&str, &Task)> {
