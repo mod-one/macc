@@ -18,7 +18,7 @@ pub(crate) fn align_locked(
     let open: Vec<_> = registry
         .tasks
         .iter()
-        .filter(|t| !t.satisfies_dependants() && t.state != "abandoned")
+        .filter(|t| !delivery::finished(t))
         .collect();
     if open.is_empty() {
         return Ok(());

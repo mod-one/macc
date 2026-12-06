@@ -881,8 +881,11 @@ pub(super) fn append_coordinator_event_payload(
 ) -> Result<()> {
     let message = details["message"].as_str().unwrap_or_default();
     let run_id = ensure_coordinator_run_id();
-    let now = now_iso_coordinator();
-    let seq = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default() as u64;
+    // Managed-command starts have subsecond precision. Rounding a fast
+    // transition failure down to the second makes it predate its own command.
+    let instant = chrono::Utc::now();
+    let now = instant.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let seq = instant.timestamp_nanos_opt().unwrap_or_default() as u64;
     let payload = serde_json::json!({
         "schema_version":"1",
         "event_id": format!("evt-{}-{}-{}", event_type, task_id, seq),

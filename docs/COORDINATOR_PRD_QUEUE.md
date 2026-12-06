@@ -19,6 +19,8 @@ Read-only launch/Doctor previews select the proposed task source without accepti
 
 Run `macc coordinator resume` to continue the current series. A reset refuses while the registry contains unfinished tasks. For an older reset, resume compares the registry with archived queue fingerprints, earlier deliveries and the durable decision plan. If the evidence identifies several PRDs, select a listed candidate with `macc coordinator --prd PATH resume`.
 
+A verification explicitly disabled or superseded by a plan decision may finish its place in the queue without passing the check. It must be abandoned, quarantined by the decision, and have no attached worktree, worker PID or pending merge. Independent tasks in the next PRD can then run. A task requiring that verification does **not** receive dependency credit: MACC checks the archived delivery or gate verdict, not the queue position. An ordinary abandonment does not qualify.
+
 Resume checks manually integrated task commits against the reference branch. An open external check appears alongside the Git result. Supply its result or request a governed deferral in the Inbox. With supervisor automatic restart enabled, MACC records the wait and rechecks it when the answer is recorded. Otherwise, run `macc coordinator resume` again. Dependent tasks become eligible when their prerequisites satisfy delivery.
 
 ## Review and acceptance

@@ -1,6 +1,7 @@
 //! Ordered PRD inputs shared by the coordinator and its terminal clients.
 mod budget;
 mod continuity;
+mod delivery;
 pub use continuity::Continuity;
 pub use continuity::{answer_plan, decision_plan, revocation_plan};
 pub(crate) use continuity::{displays_plan, retained_tasks, sync_dependencies};
@@ -9,6 +10,7 @@ mod logging;
 mod manual_delivery;
 pub mod plan_registry;
 mod progress_store;
+pub mod reporting;
 pub use plan_registry::registry_for_plan;
 pub mod readiness;
 pub mod recovery;
@@ -532,16 +534,9 @@ fn incomplete_tasks(
         .task_ids
         .iter()
         .filter(|id| {
-            registry.find_task(id).is_none_or(|task| {
-                !task.satisfies_dependants()
-                    && !(task.state == "abandoned"
-                        && task
-                            .task_runtime
-                            .extra
-                            .get("decision_quarantine")
-                            .and_then(serde_json::Value::as_bool)
-                            == Some(true))
-            })
+            registry
+                .find_task(id)
+                .is_none_or(|task| !delivery::finished(task))
         })
         .cloned()
         .collect()
@@ -555,44 +550,42 @@ fn prepare_registry_transition(
 ) -> Result<()> {
     use crate::coordinator_storage::CoordinatorStorage;
     // Preserve completed registry tasks for diagnostics before the next PRD sync replaces them.
-    if let Ok(mut snapshot) = storage.load_snapshot() {
-        let unsafe_tasks: Vec<_> = snapshot
-            .registry
-            .tasks
-            .iter()
-            .filter(|task| {
-                !entry.task_ids.contains(&task.id)
-                    && !task.satisfies_dependants()
-                    && (task.state != "todo" || task.worktree.is_some())
-            })
-            .map(|task| task.id.clone())
-            .collect();
-        if !unsafe_tasks.is_empty() {
-            progress.status = "blocked".into();
-            progress.reason = Some(format!("Cannot replace registry with {}: unfinished work outside this PRD: {}. Resolve it before switching inputs.", entry.path, unsafe_tasks.join(", ")));
-            save(&paths.root, progress)?;
-            return Err(invalid(progress.reason.clone().unwrap()));
-        }
-        let archive = paths.root.join(format!(
-            ".macc/state/prd-queue-registry-{}.json",
-            progress.next
-        ));
-        crate::atomic_write(
-            paths,
-            &archive,
-            &serde_json::to_vec_pretty(&snapshot.registry).map_err(|e| invalid(e.to_string()))?,
+    let mut snapshot = storage.load_snapshot()?;
+    let unsafe_tasks = delivery::unfinished_outside(&snapshot.registry, entry);
+    if !unsafe_tasks.is_empty() {
+        progress.status = "blocked".into();
+        let reason = format!("{}: Cannot replace registry with {}: unfinished work outside this PRD: {}. Inspect the owning PRD with `macc coordinator prds status` before resuming.", transition::CODE, entry.path, unsafe_tasks.join(", "));
+        progress.reason = Some(reason.clone());
+        save(&paths.root, progress)?;
+        crate::coordinator::helpers::append_coordinator_event_with_severity(
+            &paths.root,
+            "prd_queue_stopped",
+            "-",
+            "run",
+            "blocked",
+            &reason,
+            "blocking",
         )?;
-        for task in &snapshot.registry.tasks {
-            if task.satisfies_dependants() {
-                snapshot
-                    .registry
-                    .external_merged_task_ids
-                    .insert(task.id.clone());
-            }
-        }
-        storage.save_snapshot(&snapshot)?;
+        return Err(invalid(reason));
     }
-    Ok(())
+    let archive = paths.root.join(format!(
+        ".macc/state/prd-queue-registry-{}.json",
+        progress.next
+    ));
+    crate::atomic_write(
+        paths,
+        &archive,
+        &serde_json::to_vec_pretty(&snapshot.registry).map_err(|e| invalid(e.to_string()))?,
+    )?;
+    for task in &snapshot.registry.tasks {
+        if task.satisfies_dependants() {
+            snapshot
+                .registry
+                .external_merged_task_ids
+                .insert(task.id.clone());
+        }
+    }
+    storage.save_snapshot(&snapshot)
 }
 
 pub async fn run(
@@ -1260,28 +1253,71 @@ mod tests {
     }
 
     #[test]
-    fn syncing_next_prd_preserves_completed_dependency_evidence() {
+    fn retired_verification_allows_queue_resume_without_granting_dependency_credit() {
         use crate::coordinator::model::TaskRegistry;
         use std::collections::BTreeMap;
         let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("a.json"), r#"{"tasks":[{"id":"A"}]}"#).unwrap();
         std::fs::write(
-            root.path().join("b.json"),
-            r#"{"tasks":[{"id":"B","dependencies":["A"]}]}"#,
+            root.path().join("a.json"),
+            r#"{"tasks":[{"id":"A"},{"id":"WINDOWS","decision_disposition":"disabled"}]}"#,
         )
         .unwrap();
-        let progress = Progress {
+        std::fs::write(
+            root.path().join("b.json"),
+            r#"{"tasks":[{"id":"B","dependencies":["A"]},{"id":"NEEDS-WINDOWS","dependencies":["WINDOWS"]}]}"#,
+        )
+        .unwrap();
+        let mut progress = Progress {
             entries: validate(root.path(), &["a.json".into(), "b.json".into()]).unwrap(),
             next: 1,
-            status: "running".into(),
-            reason: None,
+            status: "blocked".into(),
+            reason: Some(
+                "Cannot replace registry with b.json: unfinished work outside this PRD: WINDOWS"
+                    .into(),
+            ),
             ..Default::default()
         };
         save(root.path(), &progress).unwrap();
+        let prior = serde_json::json!({"tasks":[{"id":"A","state":"merged"},
+            {"id":"WINDOWS","state":"abandoned","decision_disposition":"disabled",
+            "task_runtime":{"decision_quarantine":true,"merge_result_pending":false}}], "external_merged_task_ids":["WINDOWS"]});
         crate::coordinator::state::coordinator_state_registry_save(
             root.path(),
             &BTreeMap::new(),
-            &serde_json::json!({"tasks":[]}),
+            &prior,
+        )
+        .unwrap();
+        let paths = crate::ProjectPaths::from_root(root.path());
+        let storage = crate::coordinator_storage::SqliteStorage::new(
+            crate::coordinator_storage::CoordinatorStoragePaths::from_project_paths(&paths),
+        );
+        let cfg = crate::config::CoordinatorConfig {
+            prd_files: vec!["a.json".into(), "b.json".into()],
+            ..Default::default()
+        };
+        assert!(incomplete_tasks(
+            &progress.entries[0],
+            &TaskRegistry::from_value(&prior).unwrap()
+        )
+        .is_empty());
+        let entry = progress.entries[1].clone();
+        assert_eq!(
+            readiness::inspect(&paths, Some(&cfg))
+                .unwrap()
+                .current
+                .position,
+            2
+        );
+        recovery::align_locked(root.path(), &cfg, None).unwrap();
+        assert_eq!(load(root.path()).unwrap().next, 1);
+        prepare_registry_transition(&paths, &storage, &mut progress, &entry).unwrap();
+        let mut without_proof = TaskRegistry::from_value(&prior).unwrap();
+        sync_dependencies(root.path(), &root.path().join("b.json"), &mut without_proof).unwrap();
+        assert!(!without_proof.external_merged_task_ids.contains("WINDOWS"));
+        assert!(!without_proof.external_merged_task_ids.contains("A"));
+        std::fs::write(
+            root.path().join(".macc/state/prd-queue-completed-0.json"),
+            prior.to_string(),
         )
         .unwrap();
         crate::coordinator::control_plane::sync_registry_from_prd_native(
@@ -1297,9 +1333,24 @@ mod tests {
         .unwrap();
         let registry = TaskRegistry::from_value(&value).unwrap();
         assert!(registry.external_merged_task_ids.contains("A"));
-        assert_eq!(registry.tasks.len(), 1);
+        assert!(!registry.external_merged_task_ids.contains("WINDOWS"));
+        assert_eq!(
+            registry.extra["queue_blocked_dependencies"],
+            serde_json::json!(["WINDOWS"])
+        );
+        assert_eq!(registry.tasks.len(), 2);
         assert_eq!(registry.tasks[0].id, "B");
         assert_eq!(registry.tasks[0].state, "todo");
+        let dependent = registry.find_task("NEEDS-WINDOWS").unwrap();
+        assert_eq!(dependent.state, "blocked");
+        assert_eq!(
+            dependent.task_runtime.last_error_code.as_deref(),
+            Some("E905")
+        );
+        let git = ["A".to_owned(), "WINDOWS".to_owned()];
+        let effective =
+            crate::coordinator::task_selector::effective_dependency_ids(&registry, git.iter());
+        assert!(effective.contains("A") && !effective.contains("WINDOWS"));
     }
 
     #[test]

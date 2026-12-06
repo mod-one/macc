@@ -396,6 +396,23 @@ fn mode_twins_preserve_drafts_and_changes_require_save_before_apply() {
 }
 
 #[test]
+fn queue_transition_pause_does_not_offer_or_execute_phase_actions() {
+    let (_dir, mut s) = fixture();
+    s.coordinator_pause_error = Some(
+        "Cannot replace registry with cloud.json: unfinished work outside this PRD: WINDOWS".into(),
+    );
+    let screen = text(&render(&s, 160, 50));
+    assert!(screen.contains("PRD queue transition blocked"));
+    assert!(screen.contains("macc coordinator prds status"));
+    assert!(command_catalog::resolve(&s, KeyCode::Char('u'), false).is_some());
+    for key in [KeyCode::Char('r'), KeyCode::Char('s'), KeyCode::Enter] {
+        assert!(command_catalog::resolve(&s, key, false).is_none());
+        handle_key(&mut s, key);
+        assert!(s.has_coordinator_pause_prompt());
+    }
+}
+
+#[test]
 fn recorded_preconditions_expose_only_relevant_pause_actions() {
     let (_dir, mut s) = fixture();
     s.goto_screen(Screen::CoordinatorLive);

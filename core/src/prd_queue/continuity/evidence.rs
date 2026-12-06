@@ -190,21 +190,21 @@ pub(super) fn ids(
             .entries
             .get(index)
             .ok_or_else(|| invalid("Invalid delivered PRD index"))?;
-        let proof: TaskRegistry = serde_json::from_slice(&read(
-            &root.join(format!(".macc/state/prd-queue-completed-{index}.json")),
-        )?)
-        .map_err(|e| invalid(e.to_string()))?;
-        delivered.extend(
-            proof
-                .tasks
-                .iter()
-                .filter(|t| t.satisfies_dependants() && entry.task_ids.contains(&t.id))
-                .map(|t| t.id.clone()),
-        );
+        if !super::super::delivery::archived_credit(
+            root,
+            index,
+            entry,
+            &mut delivered,
+            &mut waiting,
+        )? {
+            return Err(invalid(format!(
+                "Missing delivery evidence for {}",
+                entry.path
+            )));
+        }
     }
-    // Before the first parked entry, the ordinary cursor still proves delivery.
-    for entry in progress.entries.iter().take(first) {
-        delivered.extend(entry.task_ids.iter().cloned());
+    for (index, entry) in progress.entries.iter().take(first).enumerate() {
+        super::super::delivery::archived_credit(root, index, entry, &mut delivered, &mut waiting)?;
     }
     for (index, entry) in progress
         .entries

@@ -207,6 +207,13 @@ fn pause_commands(state: &AppState) -> Vec<Command> {
     if summary.is_some_and(|s| s.scoped_prd.is_some()) {
         return rows(vec![(k::ch('o'), "Open logs"), (k::ESC, "Keep stopped")]);
     }
+    if state.queue_transition_pause().is_some() {
+        return rows(vec![
+            (k::ch('u'), "Resume queue"),
+            (k::ch('o'), "Open logs"),
+            (k::ESC, "Keep stopped"),
+        ]);
+    }
     if crate::precondition_stop(
         state.coordinator_pause_error.as_deref().unwrap_or_default(),
         summary.and_then(|s| s.error_code.as_deref()),

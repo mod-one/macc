@@ -880,7 +880,7 @@ fn build_readiness_text(
         let (symbol, _) = overview_view::status(step, Some(index) == next);
         let detail = step.detail.as_deref().unwrap_or("");
         let fix = if matches!(step.status, macc_core::onboarding::ReadinessStatus::Pending) {
-            readiness_step_fix(step.number)
+            readiness_step_fix(step)
         } else {
             None
         };
@@ -982,6 +982,9 @@ fn next_step_text_for_ladder(
         Some(1) => "Next step: Project not initialized. Run `macc init`.",
         Some(2) => "Next step: Tool missing. Open Configure › Tools to select a performer tool.",
         Some(3) => "Next step: Config not applied. Open Changes to review Apply.",
+        Some(4) if first_pending.is_some_and(queue_readiness_step) => {
+            "Next step: PRD queue transition blocked. Inspect `macc coordinator prds status`."
+        }
         Some(4) => {
             "Next step: PRD/task missing. Run `macc prd generate --from <brief.md> --promote`."
         }
@@ -1038,8 +1041,16 @@ struct ReadinessStepFix {
     action: &'static str,
 }
 
-fn readiness_step_fix(number: u8) -> Option<ReadinessStepFix> {
-    match number {
+fn queue_readiness_step(step: &macc_core::onboarding::ReadinessStep) -> bool {
+    step.number == 4
+        && step
+            .detail
+            .as_deref()
+            .is_some_and(macc_core::prd_queue::reporting::is_transition_error)
+}
+
+fn readiness_step_fix(step: &macc_core::onboarding::ReadinessStep) -> Option<ReadinessStepFix> {
+    match step.number {
         1 => Some(ReadinessStepFix {
             summary: "initialize this project",
             action: "CLI: macc init",
@@ -1051,6 +1062,10 @@ fn readiness_step_fix(number: u8) -> Option<ReadinessStepFix> {
         3 => Some(ReadinessStepFix {
             summary: "apply the selected configuration",
             action: "Open Configure › Changes to review Apply",
+        }),
+        4 if queue_readiness_step(step) => Some(ReadinessStepFix {
+            summary: "inspect the blocked queue transition",
+            action: "CLI: macc coordinator prds status",
         }),
         4 => Some(ReadinessStepFix {
             summary: "create/promote a PRD task",
@@ -1091,6 +1106,11 @@ fn readiness_recommendation(
             action: "Configure › Changes › Apply",
             reason: "the selected configuration has not been written to managed files yet.",
             other_actions: &["Configure › Tools", "[d] Doctor check"],
+        },
+        Some(4) if first_pending.is_some_and(queue_readiness_step) => ReadinessRecommendation {
+            action: "CLI: macc coordinator prds status",
+            reason: "a PRD exists, but the queue cannot switch inputs. Inspect the recorded transition reason.",
+            other_actions: &["[C] Coordinator live view"],
         },
         Some(4) => ReadinessRecommendation {
             action: "Create or import a PRD at .macc/prd.json",
@@ -1530,6 +1550,23 @@ mod tests {
     }
 
     #[test]
+    fn existing_prd_with_blocked_handoff_does_not_recommend_generating_a_prd() {
+        let mut prd = step(4, "PRD/task available", ReadinessStatus::Pending);
+        prd.detail = Some("Validation error: MACC-PRD-QUEUE-TRANSITION: unfinished work".into());
+        let ladder = ReadinessLadder {
+            steps: vec![prd],
+            blocking_count: 1,
+        };
+        for text in [
+            build_readiness_text(&ladder, None),
+            next_step_text_for_ladder(&ladder, false).to_owned(),
+        ] {
+            assert!(text.contains("macc coordinator prds status"), "{text}");
+            assert!(!text.contains("prd generate"), "{text}");
+        }
+    }
+
+    #[test]
     fn readiness_checklist_shows_actionable_fix_for_missing_prd() {
         let ladder = ReadinessLadder {
             steps: vec![
@@ -1829,6 +1866,8 @@ fn render_coordinator_pause_overlay(f: &mut Frame, state: &AppState) {
             ),
             crate::ui::theme().warn,
         )
+    } else if let Some(reason) = state.queue_transition_pause() {
+        ("PRD queue transition blocked", format!("{reason}\n\nNo task phase failed. Inspect `macc coordinator prds status` before resuming the queue.\n\n[u] Resume queue   [o] Logs   [Esc] Keep stopped"), crate::ui::theme().warn)
     } else {
         pause_overlay_content(
             message,

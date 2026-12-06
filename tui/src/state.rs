@@ -1060,7 +1060,16 @@ impl AppState {
                             && p.epoch == summary.epoch
                             && p.task_revision == summary.task_revision
                     });
+                    // A historic queue handoff is not the reason a later sync
+                    // or preflight failed. Only pin it to its scoped receipt.
+                    let matches_command = summary.error_code.as_deref()
+                        != Some(macc_core::prd_queue::transition::CODE)
+                        || self
+                            .coordinator_pause_error
+                            .as_deref()
+                            .is_some_and(macc_core::prd_queue::reporting::is_transition_error);
                     if matches_target
+                        && matches_command
                         && matches_attempt
                         && matches!(
                             summary.status.as_str(),
@@ -2864,6 +2873,18 @@ impl AppState {
             phase,
             skip: false,
         });
+    }
+
+    pub(crate) fn queue_transition_pause(&self) -> Option<&str> {
+        self.coordinator_pause_summary
+            .as_ref()
+            .filter(|s| s.error_code.as_deref() == Some(macc_core::prd_queue::transition::CODE))
+            .map(|s| s.cause.as_str())
+            .or_else(|| {
+                self.coordinator_pause_error
+                    .as_deref()
+                    .filter(|s| macc_core::prd_queue::reporting::is_transition_error(s))
+            })
     }
 
     pub fn skip_after_coordinator_pause(&mut self) {

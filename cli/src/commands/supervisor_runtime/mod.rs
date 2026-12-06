@@ -157,19 +157,36 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
         )? {
             continue; // Re-read the stopped run before reporting health or intervening.
         }
-        let status = if running {
-            "healthy"
+        let (status, reason) = if running {
+            ("healthy", None)
+        } else if let Some(cfg) = canonical
+            .automation
+            .coordinator
+            .as_ref()
+            .filter(|c| !c.prd_files.is_empty())
+        {
+            match macc_core::prd_queue::load(&paths.root) {
+                Ok(queue) if queue.matches_config(cfg) => (queue.idle_health(), queue.reason),
+                Ok(_) => (
+                    "waiting",
+                    Some("The configured PRD queue has not started.".into()),
+                ),
+                Err(error) => (
+                    "blocked",
+                    Some(format!("Cannot read PRD queue progress: {error}")),
+                ),
+            }
         } else if run
             .as_ref()
             .is_some_and(|r| r.status == "completed" || r.status == "success")
         {
-            "completed"
+            ("completed", None)
         } else {
-            "waiting"
+            ("waiting", None)
         };
         write_json(
             &paths.root.join(".macc/state/supervisor-health.json"),
-            &json!({"checked_at":chrono::Utc::now().to_rfc3339(),"health":{"status":status},"coordinator_pid":run.as_ref().map(|r|r.pid),"tool":config.tool.as_ref().or(canonical.tools.enabled.first()),"last_intervention":ledger.last_status}),
+            &json!({"checked_at":chrono::Utc::now().to_rfc3339(),"health":{"status":status},"detail":reason,"coordinator_pid":run.as_ref().map(|r|r.pid),"tool":config.tool.as_ref().or(canonical.tools.enabled.first()),"last_intervention":ledger.last_status}),
         )?;
         if status == "completed" {
             ledger.attempts = 0;

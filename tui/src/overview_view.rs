@@ -303,8 +303,7 @@ fn draw_readiness(
         lines.push(Line::default());
         lines.push(Line::raw(detail.as_str()));
     }
-    if let Some(fix) =
-        readiness_step_fix(step.number).filter(|_| step.status == ReadinessStatus::Pending)
+    if let Some(fix) = readiness_step_fix(step).filter(|_| step.status == ReadinessStatus::Pending)
     {
         lines.push(Line::default());
         lines.push(Line::styled(

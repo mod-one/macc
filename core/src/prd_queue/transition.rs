@@ -94,7 +94,7 @@ pub fn preview(root: &Path, config: &CoordinatorConfig, entries: &[Entry]) -> Re
                 )));
             }
         }
-        if current.tasks.iter().any(|t| !t.satisfies_dependants()) {
+        if current.tasks.iter().any(|t| !delivery::finished(t)) {
             return Err(blocked(
                 "the current registry still contains unfinished work",
             ));
@@ -215,7 +215,7 @@ pub fn reset_locked(root: &Path, config: &CoordinatorConfig) -> Result<()> {
     let open: Vec<_> = current
         .tasks
         .iter()
-        .filter(|t| !t.satisfies_dependants() && t.state != "abandoned")
+        .filter(|t| !delivery::finished(t))
         .collect();
     if !open.is_empty() {
         let owner = previous

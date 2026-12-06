@@ -72,6 +72,26 @@ pub fn load_project_run_summary(
     for past in summary.recent_runs.iter_mut().skip(1) {
         past.supervisor = diagnosis::historical_annotation(paths, past);
     }
+    if summary.status == "success" {
+        if let Some(reason) =
+            crate::prd_queue::reporting::stop_after_entry(paths, sqlite, &summary.run_id)?
+        {
+            return Ok(Some(CoordinatorRunSummary {
+                run_id: summary.run_id,
+                epoch: summary.epoch,
+                occurred_at: summary.occurred_at,
+                recent_runs: summary.recent_runs,
+                repeated_count: 1,
+                status: "blocked".into(),
+                severity: "warning".into(),
+                headline: "PRD finished; queue transition blocked".into(),
+                error_code: Some(crate::prd_queue::transition::CODE.into()),
+                cause: reason,
+                next_action: "Inspect `macc coordinator prds status`, then use `macc coordinator resume`. No task phase failed.".into(),
+                ..Default::default()
+            }));
+        }
+    }
     if !matches!(
         summary.status.as_str(),
         "failed" | "blocked" | "crashed" | "paused"
@@ -537,6 +557,82 @@ mod tests {
             version: "test".to_string(),
             stop_reason: Some(reason.to_string()),
         }
+    }
+
+    #[test]
+    fn legacy_queue_handoff_stop_is_scoped_and_preserves_successful_entry_history() {
+        use crate::prd_queue::{self, Entry, Progress};
+        let root = tempfile::tempdir().unwrap();
+        let paths = ProjectPaths::from_root(root.path());
+        let db = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+        let registry = TaskRegistry::default();
+        let stop =
+            "Cannot replace registry with cloud.json: unfinished work outside this PRD: WINDOWS";
+        let mut progress = Progress {
+            entries: ["ui.json", "cloud.json"]
+                .map(|p| Entry {
+                    path: p.into(),
+                    fingerprint: "pin".into(),
+                    task_ids: vec![],
+                })
+                .to_vec(),
+            next: 1,
+            status: "blocked".into(),
+            reason: Some(stop.into()),
+            ..Default::default()
+        };
+        prd_queue::save(root.path(), &progress).unwrap();
+        assert_eq!(progress.idle_health(), "blocked");
+        db.upsert_coordinator_run(&run(
+            "queue-123-0",
+            "2026-12-05T02:10:00Z",
+            "success",
+            "entry complete",
+        ))
+        .unwrap();
+        let summary = || {
+            super::load_project_run_summary(&paths, &db, &registry)
+                .unwrap()
+                .unwrap()
+        };
+        for (seq, run_id, message, blocked) in [
+            (1, "queue-older-0", "PRD 1/2: ui.json", false),
+            (2, "queue-123-0", "PRD 1/2: other.json", false),
+            (3, "queue-123-0", "PRD 1/2: ui.json", true),
+        ] {
+            db.append_event(&json!({"event_id":format!("queue-{seq}"),"type":"prd_queue_completed_entry","seq":seq,"run_id":run_id,
+                "ts":"2026-12-05T02:10:00Z","source":"coordinator:native","task_id":"-","phase":"run","status":"success","payload":{"message":message}})).unwrap();
+            let current = summary();
+            assert_eq!(current.status, if blocked { "blocked" } else { "success" });
+            if blocked {
+                assert_eq!(current.cause, stop);
+                assert!(current.task_id.is_none());
+                assert_eq!(
+                    current.error_code.as_deref(),
+                    Some(prd_queue::transition::CODE)
+                );
+                assert_eq!(current.recent_runs[0].status, "success");
+                assert_eq!(
+                    prd_queue::reporting::managed_handoff_failure(&paths, "2026-12-05T01:00:00Z")
+                        .unwrap()
+                        .as_deref(),
+                    Some(stop)
+                );
+                assert!(prd_queue::reporting::managed_handoff_failure(
+                    &paths,
+                    "2026-12-05T03:00:00Z"
+                )
+                .unwrap()
+                .is_none());
+            }
+        }
+        progress.status = "running".into();
+        prd_queue::save(root.path(), &progress).unwrap();
+        assert_eq!(summary().status, "success");
+        assert_eq!(progress.idle_health(), "waiting");
+        progress.status = "completed".into();
+        progress.next = progress.entries.len();
+        assert_eq!(progress.idle_health(), "completed");
     }
 
     #[test]

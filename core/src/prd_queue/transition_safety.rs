@@ -78,16 +78,7 @@ pub(super) fn check(
 
 /// Explicit baseline acceptance never hides unfinished tasks outside the target.
 pub(super) fn target(registry: &TaskRegistry, entry: &Entry) -> Result<()> {
-    let unfinished: Vec<_> = registry
-        .tasks
-        .iter()
-        .filter(|t| {
-            !entry.task_ids.contains(&t.id)
-                && !t.satisfies_dependants()
-                && (t.state != "todo" || t.has_worktree_attached())
-        })
-        .map(|t| t.id.as_str())
-        .collect();
+    let unfinished = delivery::unfinished_outside(registry, entry);
     if !unfinished.is_empty() {
         return Err(invalid(format!("{CODE}: cannot replace the registry while tasks {} have unfinished work outside {}; run `macc coordinator resume` to recover its owning PRD before launching a new series",unfinished.join(", "),entry.path)));
     }

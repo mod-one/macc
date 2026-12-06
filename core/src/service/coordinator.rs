@@ -308,6 +308,19 @@ pub fn coordinator_poll_managed_command_state(
                     finish_reason,
                 });
             }
+            if command == "run" {
+                if let Some(reason) =
+                    crate::prd_queue::reporting::managed_handoff_failure(paths, &started_at)?
+                {
+                    return Ok(CoordinatorManagedCommandState::Failed {
+                        command,
+                        elapsed_secs,
+                        reason,
+                        task_id: None,
+                        phase: None,
+                    });
+                }
+            }
             let failure =
                 crate::service::diagnostic::analyze_last_failure_since(paths, &started_at)?;
             let reason = failure

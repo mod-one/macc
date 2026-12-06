@@ -473,12 +473,28 @@ pub(crate) fn sync_dependencies(
     let Some(entry) = progress.entries.get(progress.next) else {
         return Ok(());
     };
-    if progress.continuity.is_empty()
-        || !prd
-            .canonicalize()
-            .ok()
-            .is_some_and(|path| root.join(&entry.path).canonicalize().ok().as_ref() == Some(&path))
+    if !prd
+        .canonicalize()
+        .ok()
+        .is_some_and(|path| root.join(&entry.path).canonicalize().ok().as_ref() == Some(&path))
     {
+        return Ok(());
+    }
+    if progress.continuity.is_empty() {
+        let mut waiting = BTreeSet::new();
+        for (index, prior) in progress.entries.iter().take(progress.next).enumerate() {
+            super::delivery::archived_credit(
+                root,
+                index,
+                prior,
+                &mut registry.external_merged_task_ids,
+                &mut waiting,
+            )?;
+        }
+        registry.extra.insert(
+            "queue_blocked_dependencies".into(),
+            serde_json::json!(waiting),
+        );
         return Ok(());
     }
     let (delivered, waiting) = ids(root, &progress, registry)?;
