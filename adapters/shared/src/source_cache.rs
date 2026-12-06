@@ -1,5 +1,6 @@
 //! Publish verified source snapshots once; readers never checkout into a published tree.
 mod http;
+pub(crate) mod local_skill;
 mod migration;
 mod references;
 pub fn materialize_http(

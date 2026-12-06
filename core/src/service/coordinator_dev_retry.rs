@@ -66,6 +66,7 @@ fn retained_worktree(paths: &ProjectPaths, task: &Task) -> Result<PathBuf> {
 pub(super) fn retry_dev_phase<E: crate::engine::Engine + ?Sized>(
     engine: &E,
     paths: &ProjectPaths,
+    canonical: &crate::config::CanonicalConfig,
     coordinator_cfg: Option<&CoordinatorConfig>,
     env_cfg: &CoordinatorEnvConfig,
     task: &Task,
@@ -83,16 +84,62 @@ pub(super) fn retry_dev_phase<E: crate::engine::Engine + ?Sized>(
         .build()
         .map_err(|e| MaccError::Validation(format!("Failed to initialize retry runtime: {e}")))?
         .block_on(async {
+            let apply_retry = crate::coordinator::phase_diagnostics::retained_apply_failure(task);
+            let (timeout, routing_env) = if apply_retry {
+                match crate::coordinator::control_plane::retry_apply(
+                    &paths.root,
+                    canonical,
+                    coordinator_cfg,
+                    env_cfg,
+                    task,
+                    &worktree,
+                    logger,
+                )
+                .await
+                {
+                    Ok(prepared) => (prepared.timeout, prepared.routing_env),
+                    Err(error) => {
+                        let mut next = task.clone();
+                        let message = error.to_string();
+                        next.task_runtime.last_error = Some(message.clone());
+                        next.task_runtime.set_last_error_details(
+                            "E901",
+                            "dispatch_preparation",
+                            message,
+                        );
+                        crate::coordinator::state::replace_phase_task(
+                            paths, state_args, task, &next,
+                        )?;
+                        return Err(error);
+                    }
+                }
+            } else {
+                (timeout, Vec::new())
+            };
             let mut state = coordinator_runtime::CoordinatorRunState::new();
             crate::coordinator::ipc::ensure_performer_ipc_listener(&paths.root, &mut state, logger)
                 .await?;
             // Record a launch attempt only after worktree and IPC preflight succeed.
-            let mut args = state_args.clone();
-            args.insert("task-id".into(), task.id.clone());
-            engine.coordinator_state_increment_retries(&paths.root, &args)?;
+            let mut claimed = task.clone();
+            if apply_retry {
+                claimed.set_workflow_state(WorkflowState::Claimed);
+                claimed.task_runtime.set_status(RuntimeStatus::Dispatched);
+                claimed.task_runtime.last_error = None;
+                claimed.task_runtime.clear_last_error_details();
+                claimed
+                    .task_runtime
+                    .extra
+                    .remove("dispatch_preparation_failure");
+                claimed.task_runtime.increment_retries();
+                crate::coordinator::state::replace_phase_task(paths, state_args, task, &claimed)?;
+            } else {
+                let mut args = state_args.clone();
+                args.insert("task-id".into(), task.id.clone());
+                engine.coordinator_state_increment_retries(&paths.root, &args)?;
+            }
             let claim_id = task.task_runtime.claim_id.clone().unwrap_or_default();
             let epoch = task.task_runtime.coordinator_epoch.unwrap_or(0);
-            let group = coordinator_runtime::spawn_performer_job(
+            let group = match coordinator_runtime::spawn_performer_job(
                 &current_exe,
                 &paths.root,
                 task_id,
@@ -104,9 +151,19 @@ pub(super) fn retry_dev_phase<E: crate::engine::Engine + ?Sized>(
                 state.performer_ipc_addr.as_deref(),
                 &claim_id,
                 epoch,
-                &[],
+                &routing_env,
                 state.activity_wake.clone(),
-            )?;
+            ) {
+                Ok(group) => group,
+                Err(error) => {
+                    if apply_retry {
+                        crate::coordinator::state::replace_phase_task(
+                            paths, state_args, &claimed, task,
+                        )?;
+                    }
+                    return Err(error);
+                }
+            };
             crate::coordinator::state::record_retry_group(
                 &paths.root,
                 state_args,

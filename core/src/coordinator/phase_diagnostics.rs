@@ -164,3 +164,20 @@ mod tests {
         assert_eq!(effective_code(&task), Some("E903"));
     }
 }
+
+pub fn retained_apply_failure(task: &Task) -> bool {
+    let runtime = &task.task_runtime;
+    let Some(record) = runtime.extra.get("dispatch_preparation_failure") else {
+        return false;
+    };
+    task.state == "blocked"
+        && runtime.current_phase.as_deref() == Some("dev")
+        && runtime.last_error_origin.as_deref() == Some("dispatch_preparation")
+        && record["phase"] == "dev"
+        && runtime.claim_id.is_some()
+        && record["claim_id"].as_str() == runtime.claim_id.as_deref()
+        && (record["stage"] == "worktree_apply"
+            || record["cause"].as_str().is_some_and(|cause| {
+                cause.starts_with("Coordinator error [worktree_apply_failed]:")
+            }))
+}

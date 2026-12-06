@@ -227,6 +227,7 @@ pub fn materialize_fetch_unit_refresh(
         )
     };
 
+    let mut local_skills = std::collections::BTreeMap::new();
     // Validate that each selection's subpath exists under returned root
     for selection in &unit.selections {
         let p = if selection.subpath.is_empty() || selection.subpath == "." {
@@ -246,7 +247,32 @@ pub fn materialize_fetch_unit_refresh(
 
         // Skill package validation (manifest required for remote sources)
         if selection.kind == SelectionKind::Skill {
-            macc_core::packages::validate_skill_folder(&p, true).map_err(MaccError::Validation)?;
+            if unit.source.kind == SourceKind::Local
+                && !local_skills.contains_key(&selection.subpath)
+            {
+                if let Some(snapshot) = crate::source_cache::local_skill::snapshot(
+                    paths,
+                    &unit.source,
+                    &root,
+                    selection,
+                )
+                .map_err(|error| {
+                    MaccError::Validation(format!(
+                        "Skill '{}' (source {}): {error}",
+                        selection.id,
+                        p.display()
+                    ))
+                })? {
+                    local_skills.insert(selection.subpath.clone(), snapshot);
+                }
+            }
+            let skill = local_skills
+                .get(&selection.subpath)
+                .map(|(root, _)| root.join(&selection.subpath))
+                .unwrap_or(p.clone());
+            macc_core::packages::validate_skill_folder(&skill, true).map_err(|error| {
+                MaccError::Validation(format!("Skill '{}': {error}", selection.id))
+            })?;
         }
 
         // MCP package validation (macc.package.json required)
@@ -258,6 +284,7 @@ pub fn materialize_fetch_unit_refresh(
 
     Ok(MaterializedFetchUnit {
         provenance,
+        local_skills,
         source_root_path: root,
         selections: unit.selections,
     })

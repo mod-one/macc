@@ -319,3 +319,18 @@ action in Decisions. A dependent task waiting on the same request remains affect
 even if the owner finished its invocation or returned to the queue. Independent
 failures retain their own causes. Providing native test evidence and resolving the
 decision are still required before delivery can proceed.
+
+### Apply during worker reuse
+
+For a local skill in a Git checkout, Preview and Apply use a snapshot of the
+working-tree bytes for tracked files and untracked, non-ignored files under
+the selected skill. The lockfile records the same snapshot and installed file
+digests. Git applies its normal ignore rules, including nested rules and local
+excludes. An included symlink stops preparation and the diagnostic names the
+skill and relative path. Ignored capture artifacts can remain on the worker.
+
+If preparation fails before performer launch, the coordinator records the task,
+worker, stage and Apply log. After correcting the reported cause, retry the
+retained dev phase from Coordinator Live or with
+`macc coordinator retry-phase --retry-task <task-id> --retry-phase dev`.
+MACC rebuilds and applies the plan on that worker before starting the performer.

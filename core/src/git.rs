@@ -100,6 +100,21 @@ fn run_git_status(current_dir: &Path, args: &[&str], action: &str) -> Result<Exi
         })
 }
 
+/// Run Git against this checkout and its index even when launched from a Git hook.
+pub fn worktree_command(root: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command.current_dir(root);
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
+
 /// Generates paired sync/async git helpers for operations where both variants
 /// share the same command and result mapping.
 macro_rules! git_command {

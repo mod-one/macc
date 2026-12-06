@@ -71,7 +71,7 @@ fn review_not_started(
 pub fn coordinator_retry_phase<E: crate::engine::Engine + ?Sized>(
     engine: &E,
     paths: &ProjectPaths,
-    _canonical: &crate::config::CanonicalConfig,
+    canonical: &crate::config::CanonicalConfig,
     coordinator_cfg: Option<&CoordinatorConfig>,
     env_cfg: &CoordinatorEnvConfig,
     args: &[String],
@@ -103,6 +103,7 @@ pub fn coordinator_retry_phase<E: crate::engine::Engine + ?Sized>(
         return retry_dev_phase(
             engine,
             paths,
+            canonical,
             coordinator_cfg,
             env_cfg,
             task,

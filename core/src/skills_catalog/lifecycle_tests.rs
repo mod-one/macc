@@ -25,6 +25,7 @@ fn fixture(
     let mut resolved = requested.clone();
     resolved.reference = sha.into();
     let unit = MaterializedFetchUnit {
+        local_skills: BTreeMap::new(),
         source_root_path: snapshot.clone(),
         selections: vec![Selection {
             id: "fixture".into(),

@@ -230,19 +230,33 @@ pub fn install_skill(
         canonical.settings.quiet,
         canonical.settings.offline,
     )?;
-    let mut plan = ActionPlan::new();
-    plan_skill_install(
-        &mut plan,
-        tool,
-        id,
-        &materialized.source_root_path,
-        &entry.selector.subpath,
-    )
-    .map_err(|e| MaccError::Catalog {
-        operation: "install_skill".to_string(),
-        message: e,
-    })?;
-    crate::plan::skill_ownership::preserve_existing(paths, &mut plan)?;
+    let mut plan = if materialized
+        .local_skills
+        .contains_key(&entry.selector.subpath)
+    {
+        let roots =
+            std::collections::BTreeMap::from([(tool.to_owned(), format!(".{tool}/skills"))]);
+        crate::skills_catalog::lifecycle::installation_plan(
+            paths,
+            std::slice::from_ref(&materialized),
+            &roots,
+        )?
+    } else {
+        let mut plan = ActionPlan::new();
+        plan_skill_install(
+            &mut plan,
+            tool,
+            id,
+            materialized.skill_root(&entry.selector.subpath),
+            &entry.selector.subpath,
+        )
+        .map_err(|e| MaccError::Catalog {
+            operation: "install_skill".to_string(),
+            message: e,
+        })?;
+        crate::plan::skill_ownership::preserve_existing(paths, &mut plan)?;
+        plan
+    };
     let report = backend.apply(paths, &mut plan, false)?;
 
     Ok(InstallSkillOutcome {

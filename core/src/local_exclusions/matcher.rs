@@ -1,24 +1,8 @@
 //! Ask Git itself about user policy, excluding MACC blocks in an isolated mirror.
 use super::*;
-use std::{
-    io::Write,
-    path::PathBuf,
-    process::{Command, Stdio},
-};
+use std::{io::Write, path::PathBuf, process::Stdio};
 
-pub(super) fn git(root: &Path) -> Command {
-    let mut command = Command::new("git");
-    command.current_dir(root);
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_INDEX_FILE",
-    ] {
-        command.env_remove(key);
-    }
-    command
-}
+pub(super) use crate::git::worktree_command as git;
 
 pub(super) fn covered(
     root: &Path,

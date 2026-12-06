@@ -77,7 +77,7 @@ fn install_remote_skills(plan: &mut ActionPlan, ctx: &PlanningContext) -> macc_c
                     plan,
                     "codex",
                     &selection.id,
-                    &unit.source_root_path,
+                    unit.skill_root(&selection.subpath),
                     &selection.subpath,
                 )
                 .map_err(macc_core::MaccError::Validation)?;

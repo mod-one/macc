@@ -3,7 +3,7 @@ pub(crate) fn local_mandatory_skill_fixtures(root: &std::path::Path) {
     let paths = macc_core::ProjectPaths::from_root(root);
     let mut catalog = macc_core::catalog::load_effective_skills_catalog(&paths).unwrap();
     catalog.entries.retain(|entry| entry.mandatory);
-    let source = root.join(".macc/fixture-skills");
+    let source = root.join("fixture-skills");
     for entry in &mut catalog.entries {
         let directory = source.join(&entry.id);
         std::fs::create_dir_all(&directory).unwrap();

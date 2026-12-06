@@ -107,7 +107,16 @@ pub fn load_project_run_summary(
         .and_then(|id| registry.find_task(id))
     {
         refresh_resolved_decision(paths, task, &mut summary)?;
-        if let Some(info) = crate::coordinator::scoped_prd::describe(&paths.root, task) {
+        if crate::coordinator::phase_diagnostics::retained_apply_failure(task) {
+            summary.headline = format!(
+                "{} · Apply preparation blocked before performer launch",
+                task.id
+            );
+            if let Some(cause) = task.task_runtime.last_error.as_ref() {
+                summary.cause = cause.clone();
+            }
+            summary.next_action = "Correct the reported Apply error, then retry the retained dev phase on the same worker.".into();
+        } else if let Some(info) = crate::coordinator::scoped_prd::describe(&paths.root, task) {
             summary.headline = "Worker reuse blocked".into();
             summary.cause = info.to_string();
             summary.next_action = match info.cause {

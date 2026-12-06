@@ -17,13 +17,24 @@ pub(super) fn record(
     } else {
         "dispatch_preparation"
     };
-    let detail = format!(
-        "task={} phase=dev claim={} worktree={}: {}",
-        claim.task_id,
-        claim.claim_id,
-        claim.worktree_path.display(),
-        cause
+    let apply_failed = matches!(
+        &cause,
+        MaccError::Coordinator {
+            code: "worktree_apply_failed",
+            ..
+        }
     );
+    let detail = if apply_failed {
+        cause.to_string()
+    } else {
+        format!(
+            "task={} phase=dev claim={} worktree={}: {}",
+            claim.task_id,
+            claim.claim_id,
+            claim.worktree_path.display(),
+            cause
+        )
+    };
     let value = crate::coordinator::state::coordinator_state_registry_load(root, &BTreeMap::new())?;
     let mut registry = TaskRegistry::from_value(&value)?;
     let task = registry.find_task_mut(&claim.task_id).ok_or_else(|| {
@@ -62,7 +73,7 @@ pub(super) fn record(
     }
     runtime.extra.insert(
         "dispatch_preparation_failure".into(),
-        serde_json::json!({"claim_id":claim.claim_id,"phase":"dev","cause":cause.to_string()}),
+        serde_json::json!({"claim_id":claim.claim_id,"phase":"dev","stage":if apply_failed {"worktree_apply"} else {"dispatch_preparation"},"cause":cause.to_string()}),
     );
     let mut value = registry.to_value()?;
     recompute_resource_locks_from_tasks(&mut value);

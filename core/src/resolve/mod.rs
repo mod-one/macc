@@ -63,8 +63,26 @@ pub struct SourceProvenance {
 pub struct MaterializedFetchUnit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<SourceProvenance>,
+    /// Git-filtered local snapshots, keyed by skill subpath. Other selections use the unit root.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub local_skills: BTreeMap<String, (std::path::PathBuf, SourceProvenance)>,
     pub source_root_path: std::path::PathBuf,
     pub selections: Vec<Selection>,
+}
+
+impl MaterializedFetchUnit {
+    pub fn skill_root(&self, subpath: &str) -> &std::path::Path {
+        self.local_skills
+            .get(subpath)
+            .map_or(&self.source_root_path, |(root, _)| root)
+    }
+
+    pub fn skill_provenance(&self, subpath: &str) -> Option<&SourceProvenance> {
+        self.local_skills
+            .get(subpath)
+            .map(|(_, provenance)| provenance)
+            .or(self.provenance.as_ref())
+    }
 }
 
 pub struct PlanningContext<'a> {

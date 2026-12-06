@@ -29,7 +29,7 @@ pub fn plan_files(
                     "Unsafe skill identity or subpath".into(),
                 ));
             }
-            let source = unit.source_root_path.join(&selection.subpath);
+            let source = unit.skill_root(&selection.subpath).join(&selection.subpath);
             crate::packages::validate_skill_folder(&source, true).map_err(MaccError::Validation)?;
             for (tool, root) in roots
                 .iter()
@@ -125,19 +125,21 @@ pub fn plan_lock(
         }
     }
     if units.iter().any(|u| {
-        u.provenance.is_some() && u.selections.iter().any(|s| s.kind == SelectionKind::Skill)
+        u.selections
+            .iter()
+            .any(|s| s.kind == SelectionKind::Skill && u.skill_provenance(&s.subpath).is_some())
     }) {
         plan.skills_lock_revision = Some(locking::revision(paths)?);
     }
     for unit in units {
-        let Some(provenance) = &unit.provenance else {
-            continue;
-        };
         for selection in unit
             .selections
             .iter()
             .filter(|s| s.kind == SelectionKind::Skill)
         {
+            let Some(provenance) = unit.skill_provenance(&selection.subpath) else {
+                continue;
+            };
             if !locking::relative(&selection.subpath) {
                 return Err(MaccError::Validation("Unsafe skill subpath".into()));
             }
@@ -249,7 +251,7 @@ pub fn plan_lock(
                     provenance.requested.reference.clone()
                 };
                 let manifest = unit
-                    .source_root_path
+                    .skill_root(&selection.subpath)
                     .join(&selection.subpath)
                     .join("macc.package.json");
                 let entry = SkillLockEntry {

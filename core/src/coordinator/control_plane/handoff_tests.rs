@@ -32,7 +32,9 @@ fn failed_worktree_apply_keeps_task_context_and_complete_child_output() {
         .into_bytes(),
     };
     let message = worktree_apply_error(root.path(), &claim, &output).to_string();
-    assert!(message.contains("TASK-002"));
+    assert!(
+        message.contains("TASK-002 · worker · Apply preparation blocked before performer launch")
+    );
     assert!(message.contains("MACC-SKILL-3001"));
     assert!(message.contains("status=exit status: 13"));
     assert!(message.contains("see full log"));

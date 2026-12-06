@@ -646,7 +646,10 @@ pub fn verify_skills(
         }
 
         // Mutable ref warning in strict verification.
-        if !entry.source.pinned && entry.source.resolved_ref.is_none() {
+        if entry.source.kind != "local"
+            && !entry.source.pinned
+            && entry.source.resolved_ref.is_none()
+        {
             findings.push(VerifyFinding {
                 skill_id: entry.id.clone(),
                 tool: entry.tool.clone(),

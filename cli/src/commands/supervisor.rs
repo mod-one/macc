@@ -464,6 +464,24 @@ fn intervention_summary(report: &Value) -> Vec<String> {
     ) {
         lines.push(cleanup.summary(std::path::Path::new(path)));
     }
+    if let Some(tasks) = intervention
+        .pointer("/incident/tasks")
+        .and_then(Value::as_array)
+    {
+        for task in tasks
+            .iter()
+            .filter_map(|value| {
+                serde_json::from_value::<macc_core::coordinator::model::Task>(value.clone()).ok()
+            })
+            .filter(macc_core::coordinator::phase_diagnostics::retained_apply_failure)
+        {
+            if let Some(cause) = task.task_runtime.last_error {
+                lines.push(format!(
+                    "Apply preparation (before performer launch): {cause}"
+                ));
+            }
+        }
+    }
     if let Some(reason) = text("detail") {
         lines.push(format!("reason: {reason}"));
     }

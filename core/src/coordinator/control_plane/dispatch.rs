@@ -1,5 +1,7 @@
 mod failure;
 mod launch;
+mod prepare;
+pub(crate) use prepare::retry_apply;
 #[cfg(test)]
 mod tests;
 use super::base::{
@@ -931,8 +933,9 @@ fn worktree_apply_error(
     MaccError::Coordinator {
         code: "worktree_apply_failed",
         message: format!(
-            "task={} worktree={} status={}; {}{}",
+            "task={} · {} · Apply preparation blocked before performer launch; phase=dev worktree={} status={}; {}{}",
             claim.task_id,
+            claim.worktree_path.file_name().unwrap_or_default().to_string_lossy(),
             claim.worktree_path.display(),
             output.status,
             log,

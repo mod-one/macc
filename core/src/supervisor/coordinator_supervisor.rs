@@ -265,7 +265,12 @@ impl CoordinatorEvidenceCollector {
             }
             let rt = &task.task_runtime;
             let performer_log_tail =
-                self.read_performer_log_tail(&task.id, self.config.max_performer_log_lines);
+                if crate::coordinator::phase_diagnostics::retained_apply_failure(task) {
+                    // Older performer logs can belong to a different attempt on the same task.
+                    Vec::new()
+                } else {
+                    self.read_performer_log_tail(&task.id, self.config.max_performer_log_lines)
+                };
 
             failed_tasks.push(FailedTaskSummary {
                 task_id: task.id.clone(),
