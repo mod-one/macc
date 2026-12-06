@@ -57,6 +57,28 @@ describe('useCoordinatorStore', () => {
     });
   });
 
+  it('rejects a second launch when the coordinator is alive with no active tasks', async () => {
+    useCoordinatorStore.setState({ status: { ...coordinatorStatus, active: 0, running: true } });
+
+    await expect(useCoordinatorStore.getState().runAction('run')).rejects.toThrow('already running');
+    expect(mockedPostCoordinatorAction).not.toHaveBeenCalled();
+    expect(useCoordinatorStore.getState().pendingAction).toBeNull();
+  });
+
+  it('keeps the action status when an earlier poll returns later', async () => {
+    let finishPoll!: (status: ApiCoordinatorStatus) => void;
+    mockedGetStatus.mockReturnValue(new Promise((resolve) => { finishPoll = resolve; }));
+    const stopped = { ...coordinatorStatus, active: 0, running: false };
+    mockedPostCoordinatorAction.mockResolvedValue({ status: stopped });
+
+    const poll = useCoordinatorStore.getState().loadStatus();
+    await useCoordinatorStore.getState().runAction('stop');
+    finishPoll({ ...coordinatorStatus, running: true });
+    await poll;
+
+    expect(useCoordinatorStore.getState().status).toEqual(stopped);
+  });
+
   it('refreshes status after an action when the API omits a snapshot', async () => {
     mockedPostCoordinatorAction.mockResolvedValue({ resumed: true });
     mockedGetStatus.mockResolvedValue(coordinatorStatus);

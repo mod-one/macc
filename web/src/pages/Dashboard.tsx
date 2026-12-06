@@ -1,3 +1,4 @@
+import { coordinatorActionUnavailable, coordinatorDisplay, coordinatorIsRunning } from '../coordinatorState';
 import { PreviousSupervisorDiagnosis, SupervisorDiagnosis } from '../components/SupervisorDiagnosis';
 import React from 'react';
 import { getConfig, getDoctorReport, getSnapshot, getWorktrees, ApiClientError } from '../api/client';
@@ -103,23 +104,6 @@ function formatResultSummary(action: ApiCoordinatorAction, result: ApiCoordinato
     return result.resumed ? 'Coordinator resumed.' : 'Coordinator was already active.';
   }
   return `${action} completed successfully.`;
-}
-
-function statusLabel(status: ApiCoordinatorStatus | null): string {
-  if (!status) return 'Unknown';
-  if (status.paused) return 'Paused';
-  if (status.active > 0) return 'Running';
-  if (status.todo > 0) return 'Idle';
-  return 'Complete';
-}
-
-function statusTone(status: ApiCoordinatorStatus | null): StatusTone {
-  if (!status) return 'todo';
-  if (status.paused) return 'paused';
-  if (status.blocked > 0) return 'blocked';
-  if (status.active > 0) return 'active';
-  if (status.todo > 0) return 'todo';
-  return 'merged';
 }
 
 function failureSummary(report: ApiFailureReport | null): string | null {
@@ -353,8 +337,7 @@ const Dashboard: React.FC = () => {
   );
 
   const summary = failureSummary(status?.failure_report ?? null);
-  const currentStatusLabel = statusLabel(status);
-  void statusTone(status);
+  const currentStatusLabel = coordinatorDisplay(status).label;
   const isBusy = pendingAction !== null;
 
   const worktreeMetrics = React.useMemo(() => {
@@ -421,9 +404,9 @@ const Dashboard: React.FC = () => {
     return null;
   }, [snapshot, status, worktreeMetrics.total]);
 
-  const isRunning = snapshot?.coordinator.running ?? (status ? !status.paused && status.active > 0 : false);
-  const isPaused = snapshot?.coordinator.paused ?? status?.paused ?? false;
-  const pauseReason = snapshot?.coordinator.pause_reason ?? status?.pause_reason ?? summary;
+  const isRunning = status ? coordinatorIsRunning(status) : snapshot?.coordinator.running ?? false;
+  const isPaused = status?.paused ?? snapshot?.coordinator.paused ?? false;
+  const pauseReason = status?.pause_reason ?? snapshot?.coordinator.pause_reason ?? summary;
 
   // Workers: prefer snapshot workers, fallback to worktrees
   const hasSnapshotWorkers = (snapshot?.workers.length ?? 0) > 0;
@@ -509,7 +492,10 @@ const Dashboard: React.FC = () => {
 
           {ACTIONS.map((actionCfg) => {
             const isPending = pendingAction === actionCfg.action;
-            const viewerDisabled = !isOwner;
+            const disabledReason = !isOwner
+              ? 'Viewer mode — request takeover to take control'
+              : loadError ? 'Coordinator status is unavailable.'
+                : coordinatorActionUnavailable(actionCfg.action, status);
             return (
               <Button
                 key={actionCfg.action}
@@ -519,9 +505,9 @@ const Dashboard: React.FC = () => {
                     ? 'border-transparent bg-[var(--accent)] text-white hover:brightness-110'
                     : 'border-transparent bg-[var(--error)] text-white hover:brightness-110',
                 )}
-                disabled={isBusy || isLoadingStatus || isLoadingAux || viewerDisabled}
+                disabled={isBusy || !!disabledReason}
                 onClick={() => void handleAction(actionCfg.action)}
-                title={viewerDisabled ? 'Viewer mode — request takeover to take control' : undefined}
+                title={disabledReason}
                 type="button"
               >
                 {isPending ? 'Working...' : actionCfg.label}

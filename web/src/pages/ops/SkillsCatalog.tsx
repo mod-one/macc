@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useMemo } from 'react';
+import { skillSupportsTool } from '../../api/catalog';
 import {
   getCatalogSkillsAvailable,
   getCatalogSkillsStatus,
@@ -108,7 +109,7 @@ function AvailableView({
         e.id.includes(search) ||
         e.name.toLowerCase().includes(search.toLowerCase()) ||
         e.tags.some((t) => t.includes(search));
-      const matchTool = !toolFilter || e.tools.includes(toolFilter);
+      const matchTool = !toolFilter || skillSupportsTool(e.tools, toolFilter);
       return matchSearch && matchTool;
     });
   }, [entries, search, toolFilter]);
@@ -135,6 +136,7 @@ function AvailableView({
           className="rounded-md border border-[var(--border)] bg-[var(--bg-secondary)] px-3 py-1.5 text-sm text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
         />
         <select
+          aria-label="Filter by tool"
           value={toolFilter}
           onChange={(e) => setToolFilter(e.target.value)}
           className="rounded-md border border-[var(--border)] bg-[var(--bg-secondary)] px-3 py-1.5 text-sm text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"

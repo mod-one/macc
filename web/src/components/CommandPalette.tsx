@@ -1,3 +1,5 @@
+import { coordinatorActionUnavailable } from '../coordinatorState';
+import { useIsOwner } from '../stores/ownershipStore';
 import React from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { useNavigate } from 'react-router-dom';
@@ -75,6 +77,10 @@ interface CommandPaletteProps {
 const CommandPalette: React.FC<CommandPaletteProps> = ({ open, onOpenChange }) => {
   const navigate = useNavigate();
   const runCoordinatorAction = useCoordinatorStore((state) => state.runAction);
+  const status = useCoordinatorStore((state) => state.status);
+  const loadError = useCoordinatorStore((state) => state.loadError);
+  const pendingAction = useCoordinatorStore((state) => state.pendingAction);
+  const isOwner = useIsOwner();
   const [query, setQuery] = React.useState('');
   const [selectedIndex, setSelectedIndex] = React.useState(0);
   const [skills, setSkills] = React.useState<ApiSkillItem[]>([]);
@@ -90,7 +96,7 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({ open, onOpenChange }) =
     const nav = (path: string) => () => navigate(path);
     const coordinator = (action: ApiCoordinatorAction) => () => runCoordinatorAction(action);
 
-    return [
+    const items: CommandItem[] = [
       { id: 'nav-dashboard', label: 'Go to Dashboard', group: 'Navigation', keywords: ['home', 'overview'], shortcut: 'G D', run: nav('/dashboard') },
       { id: 'nav-welcome', label: 'Go to Welcome', group: 'Navigation', keywords: ['setup'], shortcut: 'G W', run: nav('/welcome') },
       { id: 'nav-init', label: 'Go to Init', group: 'Navigation', keywords: ['bootstrap'], shortcut: 'G I', run: nav('/init') },
@@ -110,10 +116,6 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({ open, onOpenChange }) =
       { id: 'nav-settings', label: 'Go to Settings', group: 'Navigation', keywords: ['config'], shortcut: 'G E', run: nav('/config/settings') },
       { id: 'nav-help', label: 'Go to Help', group: 'Navigation', keywords: ['docs'], shortcut: 'G ?', run: nav('/help') },
       { id: 'nav-about', label: 'Go to About', group: 'Navigation', keywords: ['info'], shortcut: 'G A', run: nav('/about') },
-
-      { id: 'coord-run', label: 'Run Coordinator', group: 'Coordinator', keywords: ['start'], shortcut: 'R', run: coordinator('run') },
-      { id: 'coord-stop', label: 'Stop Coordinator', group: 'Coordinator', keywords: ['halt', 'pause'], shortcut: 'S', run: coordinator('stop') },
-      { id: 'coord-resume', label: 'Resume Coordinator', group: 'Coordinator', keywords: ['continue'], shortcut: 'U', run: coordinator('resume') },
 
       { id: 'config-open-prd', label: 'Open PRD', group: 'Config', keywords: ['requirements'], shortcut: 'P', run: nav('/prd') },
       {
@@ -190,7 +192,16 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({ open, onOpenChange }) =
         run: () => navigate(`/ops/skill-runner`),
       })),
     ];
-  }, [navigate, runCoordinatorAction, skills]);
+    if (isOwner && !pendingAction && !loadError) {
+      const coordinatorItems: Array<CommandItem & { action: ApiCoordinatorAction }> = [
+        { action: 'run', id: 'coord-run', label: 'Run Coordinator', group: 'Coordinator', keywords: ['start'], shortcut: 'R', run: coordinator('run') },
+        { action: 'stop', id: 'coord-stop', label: 'Stop Coordinator', group: 'Coordinator', keywords: ['halt', 'pause'], shortcut: 'S', run: coordinator('stop') },
+        { action: 'resume', id: 'coord-resume', label: 'Resume Coordinator', group: 'Coordinator', keywords: ['continue'], shortcut: 'U', run: coordinator('resume') },
+      ];
+      items.push(...coordinatorItems.filter(({ action }) => !coordinatorActionUnavailable(action, status)));
+    }
+    return items;
+  }, [isOwner, loadError, navigate, pendingAction, runCoordinatorAction, skills, status]);
 
   const filteredCommands = React.useMemo(() => {
     const rows = commands

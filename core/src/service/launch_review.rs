@@ -50,6 +50,9 @@ pub fn inspect<E: Engine + ?Sized>(engine: &E, paths: &ProjectPaths) -> Result<L
         .inspect_reference_preflight(paths, &resolved.reference_branch, &policy)
         .map_err(|e| invalid(e.to_string()))?;
     let mut blockers = Vec::new();
+    if super::coordinator::coordinator_is_running(paths)? {
+        blockers.push("The coordinator is already running for this project.".into());
+    }
     let missing = crate::git::missing_git_identity_fields(&paths.root);
     if !missing.is_empty() {
         blockers.push(format!("Configure Git identity: {}", missing.join(", ")));

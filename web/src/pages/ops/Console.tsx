@@ -1,3 +1,4 @@
+import { coordinatorActionUnavailable, coordinatorDisplay } from '../../coordinatorState';
 import { PreviousSupervisorDiagnosis, SupervisorDiagnosis } from '../../components/SupervisorDiagnosis';
 import { DiagnosticDeliveryStatus } from '../../components/DiagnosticDeliveryStatus';
 /**
@@ -60,13 +61,6 @@ function isError(s: string | null | undefined): boolean {
   return l === 'failed' || l === 'error';
 }
 
-function fmtTime(seconds: number): string {
-  const h = Math.floor(seconds / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  const s = seconds % 60;
-  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-  return `${m}:${String(s).padStart(2, '0')}`;
-}
 
 function relativeTime(timestamp: string): string {
   const parsed = new Date(timestamp).getTime();
@@ -528,7 +522,7 @@ const SectionLabel: React.FC<{ children: React.ReactNode }> = ({ children }) => 
 const Console: React.FC = () => {
   const navigate = useNavigate();
   const status = useCoordinatorStore((s) => s.status);
-  const loadStatus = useCoordinatorStore((s) => s.loadStatus);
+  const loadError = useCoordinatorStore((s) => s.loadError);
   const runAction = useCoordinatorStore((s) => s.runAction);
   const pendingAction = useCoordinatorStore((s) => s.pendingAction);
   const isOwner = useIsOwner();
@@ -536,18 +530,15 @@ const Console: React.FC = () => {
   const [tasks, setTasks] = useState<ApiRegistryTask[]>([]);
   const [worktrees, setWorktrees] = useState<ApiWorktree[]>([]);
   const [resumeMessage, setResumeMessage] = useState<string | null>(null);
-  const [ownerErr, setOwnerErr] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [stopConfirm, setStopConfirm] = useState(false);
   const [workerFilter, setWorkerFilter] = useState<'active' | 'errors' | 'all'>('active');
   const [toolFilter, setToolFilter] = useState('all');
   const [taskFilter, setTaskFilter] = useState<'active' | 'queue' | 'all'>('all');
-  const [elapsed, setElapsed] = useState(0);
-  const startRef = useRef<number>(0);
 
   // Poll data
   useEffect(() => {
     const fetchAll = async () => {
-      await loadStatus().catch(() => null);
       await Promise.all([
         getRegistryTasks().then(setTasks).catch(() => null),
         getWorktrees().then(setWorktrees).catch(() => null),
@@ -556,28 +547,26 @@ const Console: React.FC = () => {
     void fetchAll();
     const id = setInterval(fetchAll, POLL_MS);
     return () => clearInterval(id);
-  }, [loadStatus]);
-
-  // Elapsed clock — initialize startRef on mount (avoids impure Date.now() during render)
-  useEffect(() => {
-    startRef.current = Date.now();
-    const id = setInterval(() => setElapsed(Math.floor((Date.now() - startRef.current) / 1000)), 1000);
-    return () => clearInterval(id);
   }, []);
 
   const isBusy = pendingAction !== null;
   const viewerHint = !isOwner ? 'Viewer mode — request control to take actions' : undefined;
 
+  const actionHint = (action: ApiCoordinatorAction) =>
+    viewerHint ?? (loadError ? 'Coordinator status is unavailable.' : coordinatorActionUnavailable(action, status));
+
   const handleAction = async (action: ApiCoordinatorAction) => {
+    if (isBusy || actionHint(action)) return;
+    setActionError(null);
     try {
       setResumeMessage(null);
       const result = await runAction(action);
       setResumeMessage(result.resume_message ?? null);
     } catch (err) {
-      if (err instanceof ApiClientError && err.status === 403) {
-        setOwnerErr('Viewer mode — request control, then retry.');
-        setTimeout(() => setOwnerErr(null), 5000);
-      }
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setActionError(err instanceof ApiClientError && err.status === 403
+        ? 'Viewer mode — request control, then retry.'
+        : err instanceof Error ? err.message : 'Coordinator action failed.');
     }
   };
 
@@ -625,12 +614,9 @@ const Console: React.FC = () => {
     return ordered.slice(0, 30);
   }, [tasks, taskFilter]);
 
-  const coordRunning = (status?.active ?? 0) > 0 && !status?.paused;
-  const coordPaused  = status?.paused;
-
-  const coordLabel =
-    coordPaused  ? 'Paused'  :
-    coordRunning ? 'Running' : 'Idle';
+  const coordState = coordinatorDisplay(status);
+  const coordRunning = coordState.tone === 'active';
+  const coordPaused = coordState.tone === 'paused';
 
   return (
     <>
@@ -708,7 +694,7 @@ const Console: React.FC = () => {
             <span style={{ width: 8, height: 8, borderRadius: '50%', background: 'var(--text-muted)', flexShrink: 0 }} />
           )}
           <h1 style={{ fontSize: '16px', fontWeight: 600, color: 'var(--text-primary)', letterSpacing: '-0.01em', margin: 0 }}>
-            {coordLabel}
+            {coordState.label}
           </h1>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--text-muted)' }}>
             {status && (
@@ -722,15 +708,13 @@ const Console: React.FC = () => {
                 <span style={{ color: 'var(--success)' }}>{status.merged} merged</span>
               </>
             )}
-            <span style={{ color: 'var(--border)' }}>·</span>
-            <span>{fmtTime(elapsed)}</span>
           </div>
         </div>
 
         {/* Right: header actions (compact) */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          {ownerErr && (
-            <span style={{ fontSize: '11px', color: 'var(--warning)', marginRight: 8 }}>{ownerErr}</span>
+          {(actionError || loadError) && (
+            <span style={{ fontSize: '11px', color: 'var(--warning)', marginRight: 8 }} role="alert">{actionError ?? loadError}</span>
           )}
           {isBusy && <RefreshIcon className="h-4 w-4 animate-spin" style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
         </div>
@@ -952,9 +936,9 @@ const Console: React.FC = () => {
           <SectionLabel>Actions</SectionLabel>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
             {resumeMessage && <p role="status" style={{ whiteSpace: 'pre-line' }}>{resumeMessage}</p>}
-            <ActionBtn label="Run coordinator" variant="primary" onClick={() => handleAction('run')} disabled={isBusy || !isOwner} title={viewerHint} loading={pendingAction === 'run'} />
-            <ActionBtn label="Stop" variant="danger" onClick={() => setStopConfirm(true)} disabled={isBusy || !isOwner} title={viewerHint} />
-            <ActionBtn label="Resume" onClick={() => handleAction('resume')} disabled={isBusy || !isOwner} title={viewerHint} loading={pendingAction === 'resume'} />
+            <ActionBtn label="Run coordinator" variant="primary" onClick={() => handleAction('run')} disabled={isBusy || !!actionHint('run')} title={actionHint('run')} loading={pendingAction === 'run'} />
+            <ActionBtn label="Stop" variant="danger" onClick={() => setStopConfirm(true)} disabled={isBusy || !!actionHint('stop')} title={actionHint('stop')} />
+            <ActionBtn label={coordRunning ? 'Signal resume' : 'Resume'} onClick={() => handleAction('resume')} disabled={isBusy || !!actionHint('resume')} title={actionHint('resume') ?? (coordRunning ? 'Send a resume signal to the existing coordinator.' : undefined)} loading={pendingAction === 'resume'} />
           </div>
 
           <div className="divider" />
@@ -963,7 +947,7 @@ const Console: React.FC = () => {
           <SectionLabel>Control plane</SectionLabel>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
             {(['dispatch', 'advance', 'reconcile', 'sync', 'cleanup'] as ApiCoordinatorAction[]).map((a) => (
-              <ActionBtn key={a} label={a.charAt(0).toUpperCase() + a.slice(1)} variant="ghost" onClick={() => handleAction(a)} disabled={isBusy || !isOwner} title={viewerHint} loading={pendingAction === a} />
+              <ActionBtn key={a} label={a.charAt(0).toUpperCase() + a.slice(1)} variant="ghost" onClick={() => handleAction(a)} disabled={isBusy || !!actionHint(a)} title={actionHint(a)} loading={pendingAction === a} />
             ))}
           </div>
 

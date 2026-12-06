@@ -1,4 +1,5 @@
 import { ownershipRecord, type OwnershipWire } from './ownershipWire';
+import { catalogSkillEntry, type CatalogSkillWire } from './catalog';
 import type {
   ApiActionResult,
   ApiApprovalsResponse,
@@ -795,11 +796,12 @@ export async function listSkills(
 export async function getCatalogSkillsAvailable(
   options: ApiRequestOptions & { refresh?: boolean } = {},
 ): Promise<{ skills: ApiCatalogSkillEntry[]; checking?: boolean }> {
-  return requestJson<{ skills: ApiCatalogSkillEntry[]; checking?: boolean }>(
+  const result = await requestJson<{ skills: CatalogSkillWire[]; checking?: boolean }>(
     `/catalog/skills/available${options.refresh ? '?refresh=true' : ''}`,
     { method: 'GET', signal: options.signal },
     options.baseUrl,
   );
+  return { ...result, skills: result.skills.map(catalogSkillEntry) };
 }
 
 export async function getCatalogMcpAvailable(

@@ -153,6 +153,7 @@ export interface ApiCoordinatorRunSummary {
 }
 
 export interface ApiCoordinatorStatus {
+  running?: boolean;
   total: number;
   todo: number;
   active: number;

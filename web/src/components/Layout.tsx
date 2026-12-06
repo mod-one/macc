@@ -1,3 +1,4 @@
+import { coordinatorDisplay } from '../coordinatorState';
 import React, { useEffect, useRef, useState } from 'react';
 import { Link, Outlet, useLocation } from 'react-router-dom';
 import { Icons } from './NavIcons';
@@ -189,26 +190,7 @@ const Layout: React.FC = () => {
       .catch(() => { /* silent */ });
   };
 
-  // When the coordinator is neither running nor paused, distinguish *how* the
-  // last run ended: a normal stop (all tasks done / dispatch limit) vs a
-  // degraded stop (crashed). The reason is surfaced as a tooltip.
-  const lastRunStatus = status?.last_run_status;
-  const stopReason = status?.last_run_stop_reason ?? undefined;
-  const idleState =
-    lastRunStatus === 'blocked'
-      ? { label: 'Blocked', tone: 'failed' as const, title: stopReason }
-      : lastRunStatus === 'failed' || lastRunStatus === 'crashed'
-      ? { label: 'Stopped (error)', tone: 'failed' as const, title: stopReason }
-      : lastRunStatus === 'stopped_by_user' || lastRunStatus === 'stopped' || lastRunStatus === 'force_stopping'
-        ? { label: 'Stopped', tone: 'todo' as const, title: stopReason }
-        : lastRunStatus === 'success'
-          ? { label: 'Completed', tone: 'merged' as const, title: stopReason }
-        : { label: 'Idle', tone: 'todo' as const, title: undefined };
-
-  const coordState =
-    status?.paused         ? { label: 'Paused',  tone: 'paused' as const, title: status?.pause_reason ?? undefined } :
-    (status?.active ?? 0) > 0 ? { label: 'Running', tone: 'active' as const, title: undefined } :
-                              idleState;
+  const coordState = coordinatorDisplay(status);
 
   const activeWorkers  = status?.active ?? 0;
   const throttledCount = status?.throttled_tools?.length ?? 0;

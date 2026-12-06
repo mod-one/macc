@@ -250,6 +250,7 @@ pub struct ToolCooldownEntry {
 
 #[derive(Debug, Clone, Default)]
 pub struct CoordinatorStatus {
+    pub running: bool,
     pub total: usize,
     pub todo: usize,
     pub active: usize,
@@ -1611,7 +1612,10 @@ pub fn get_coordinator_status(paths: &ProjectPaths) -> Result<CoordinatorStatus>
     let reader = crate::coordinator_storage::CoordinatorReader::for_project(paths)?;
     let sqlite = &reader.sqlite;
     let registry = reader.registry()?;
-    let mut status = CoordinatorStatus::default();
+    let mut status = CoordinatorStatus {
+        running: super::coordinator::coordinator_is_running(paths)?,
+        ..Default::default()
+    };
     let (total, todo, active, blocked, merged) = registry.counts();
     status.total = total;
     status.todo = todo;

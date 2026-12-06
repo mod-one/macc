@@ -1,4 +1,5 @@
 import React from 'react';
+import { skillSupportsTool } from '../../api/catalog';
 import {
   ApiClientError,
   getCatalogMcpAvailable,
@@ -156,7 +157,7 @@ const Skills: React.FC = () => {
     const search = searchTerm.trim().toLowerCase();
     return catalog.filter((item) => {
       if (kindFilter !== 'all' && item.kind !== kindFilter) return false;
-      if (toolFilter !== 'all' && !item.tools.includes(toolFilter)) return false;
+      if (toolFilter !== 'all' && (item.kind !== 'skill' || !skillSupportsTool(item.tools, toolFilter))) return false;
       if (installedFilter === 'installed' && !item.installed) return false;
       if (installedFilter === 'not-installed' && item.installed) return false;
       if (search.length === 0) return true;

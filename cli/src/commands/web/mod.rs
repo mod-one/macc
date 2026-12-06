@@ -740,6 +740,7 @@ async fn health_handler(
         "build_version": macc_core::build_version(),
         "uptime_seconds": uptime_seconds,
         "db_ok": db_ok,
+        "project_root": state.paths.root,
         "coordinator": {
             "active": active,
             "mode": mode,

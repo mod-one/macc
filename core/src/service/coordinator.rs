@@ -96,6 +96,23 @@ fn active_managed_command(
     Ok(list_managed_commands(paths)?.into_iter().next())
 }
 
+/// Observe the coordinator without consuming a managed command's exit result.
+pub(crate) fn coordinator_is_running(paths: &ProjectPaths) -> Result<bool> {
+    if crate::engine::active_coordinator_pid(paths).is_some() {
+        return Ok(true);
+    }
+    for record in list_managed_commands(paths)? {
+        let running = record
+            .group
+            .as_ref()
+            .map_or_else(|| Ok(pid_is_alive(record.pid)), |group| group.is_running())?;
+        if running {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn coordinator_start_managed_command_process(
     paths: &ProjectPaths,
     command: &str,
@@ -141,6 +158,11 @@ fn start_managed_inner(
     client_id: Option<&str>,
 ) -> Result<i32> {
     let key = handle_key(paths, command);
+    if command == "run" && crate::engine::active_coordinator_pid(paths).is_some() {
+        return Err(MaccError::Validation(
+            "The coordinator is already running for this project.".into(),
+        ));
+    }
     if let CoordinatorManagedCommandPoll::Running { command, .. } =
         coordinator_poll_managed_command_process(paths)?
     {
@@ -805,6 +827,19 @@ mod managed_command_result_tests {
         managed_command_result_dir, managed_command_result_path, upsert_managed_command_with_result,
     };
     use crate::ProjectPaths;
+
+    #[test]
+    fn read_only_status_detects_a_live_managed_run_before_dispatch() {
+        let root = tempfile::tempdir().expect("temp project");
+        let paths = ProjectPaths::from_root(root.path());
+        upsert_managed_command_with_result(&paths, "run", std::process::id() as i32)
+            .expect("managed record");
+
+        let status = super::super::coordinator_workflow::get_coordinator_status(&paths)
+            .expect("read coordinator status");
+        assert!(status.running);
+        assert_eq!(status.active, 0);
+    }
 
     #[test]
     fn fallback_poll_reads_persisted_exit_code() {

@@ -1,6 +1,8 @@
+import { coordinatorDisplay, coordinatorIsRunning } from '../coordinatorState';
+import { useCoordinatorStore } from '../store';
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { getHealth, getStatus, getSnapshot } from '../api/client';
+import { getHealth, getSnapshot } from '../api/client';
 import type { ApiHealthResponse, ApiCoordinatorStatus, ApiRuntimeSnapshot } from '../api/models';
 import { CheckIcon, XIcon, ArrowRightIcon } from '../components/icons';
 import { cn } from '../components/styles';
@@ -56,7 +58,7 @@ function computeReadiness(
   const hasTask =
     snapshot != null &&
     (snapshot.queue.todo + snapshot.queue.ready + snapshot.queue.in_progress) > 0;
-  const coordinatorRunning = status != null && status.active > 0;
+  const coordinatorRunning = coordinatorIsRunning(status);
   const hasTool = snapshot?.workers != null && snapshot.workers.length > 0;
 
   return [
@@ -92,32 +94,24 @@ function computeReadiness(
       label: 'Coordinator running',
       done: coordinatorRunning,
       detail: coordinatorRunning ? `${status?.active} active` : undefined,
-      action: coordinatorRunning ? undefined : { label: 'Start', href: '/ops/live' },
+      action: coordinatorRunning ? undefined : { label: status?.paused ? 'Resume' : 'Open console', href: '/ops/console' },
     },
   ];
 }
 
 const Welcome: React.FC = () => {
   const [health, setHealth] = useState<ApiHealthResponse | null>(null);
-  const [status, setStatus] = useState<ApiCoordinatorStatus | null>(null);
+  const status = useCoordinatorStore((state) => state.status);
   const [snapshot, setSnapshot] = useState<ApiRuntimeSnapshot | null>(null);
 
   useEffect(() => {
     getHealth().then(setHealth).catch(() => null);
-    getStatus().then(setStatus).catch(() => null);
     getSnapshot().then(setSnapshot).catch(() => null);
   }, []);
 
-  const isRunning = status ? !status.paused && status.active > 0 : false;
+  const isRunning = coordinatorIsRunning(status);
   const isPaused = status?.paused ?? false;
-
-  const coordinatorLabel = status
-    ? isPaused
-      ? 'Paused'
-      : status.active > 0
-        ? 'Running'
-        : 'Idle'
-    : 'Unknown';
+  const coordinatorLabel = coordinatorDisplay(status).label;
 
   const readiness = computeReadiness(health, status, snapshot);
   const blockingCount = readiness.filter((r) => !r.done).length;

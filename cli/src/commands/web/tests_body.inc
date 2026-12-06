@@ -230,6 +230,7 @@ async fn health_endpoint_returns_ok_status() {
     assert_eq!(payload["status"], "ok");
     assert_eq!(payload["version"], macc_core::version());
     assert_eq!(payload["build_sha"], macc_core::build_sha());
+    assert_eq!(payload["project_root"], serde_json::json!(root));
     assert_eq!(payload["build_version"], macc_core::build_version());
     assert!(payload.get("uptime_seconds").is_some());
     assert!(payload["uptime_seconds"].is_number());
@@ -2441,6 +2442,7 @@ async fn coordinator_run_endpoint_returns_envelope() {
     fs::create_dir_all(&root).expect("create root");
     let result = CoordinatorCommandResult {
         status: Some(CoordinatorStatus {
+            running: true,
             total: 5,
             todo: 2,
             active: 1,
@@ -2644,6 +2646,7 @@ async fn coordinator_dispatch_endpoint_returns_envelope() {
     write_test_config(&root);
     let result = CoordinatorCommandResult {
         status: Some(CoordinatorStatus {
+            running: true,
             total: 3,
             todo: 1,
             active: 1,
@@ -3162,6 +3165,7 @@ async fn coordinator_advance_endpoint_returns_envelope() {
     fs::create_dir_all(&root).expect("create root");
     let result = CoordinatorCommandResult {
         status: Some(CoordinatorStatus {
+            running: true,
             total: 3,
             todo: 1,
             active: 1,
