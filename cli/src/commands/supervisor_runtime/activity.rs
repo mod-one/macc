@@ -46,8 +46,13 @@ pub(super) fn record(
             .cloned()
             .unwrap_or(Value::Null)
     };
+    let last_heartbeat = if matches!(state, "spawned" | "running" | "prompt_delivered") {
+        Some(observed_at.clone())
+    } else {
+        timestamp("last_heartbeat", false)
+    };
     let activity = json!({"phase":phase,"pid":pid,"elapsed_seconds":elapsed,"state":state,"stdout_bytes":stdout,"stderr_bytes":stderr,"observed_at":observed_at,
-        "process_identity":process_identity,
+        "process_identity":process_identity, "last_heartbeat":last_heartbeat,
         "spawned_at":timestamp("spawned_at", state == "spawned"),
         "prompt_delivered_at":timestamp("prompt_delivered_at", state == "prompt_delivered"),
         "notice":"Process liveness and output size do not prove repair progress or success"});

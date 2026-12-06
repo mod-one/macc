@@ -263,6 +263,7 @@ fn phase_output(
     attempts_started: &std::cell::Cell<usize>,
     command: &mut std::process::Command,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
+    mut heartbeat: impl FnMut(),
 ) -> std::io::Result<std::process::Output> {
     use std::io::Read;
     use std::process::Stdio;
@@ -277,6 +278,8 @@ fn phase_output(
         .stdin(Stdio::null());
     let mut child = command.spawn()?;
     attempts_started.set(attempts_started.get() + 1);
+    heartbeat();
+    let mut last_beat = std::time::Instant::now();
     std::thread::scope(|scope| {
         let mut stdout = child.stdout.take().expect("piped stdout");
         let mut stderr = child.stderr.take().expect("piped stderr");
@@ -315,7 +318,13 @@ fn phase_output(
             }
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Ok(None) => {
+                    if last_beat.elapsed() >= std::time::Duration::from_secs(2) {
+                        heartbeat();
+                        last_beat = std::time::Instant::now();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
                 Err(error) => {
                     #[cfg(unix)]
                     unsafe {
@@ -617,7 +626,27 @@ impl coordinator_runtime::PhaseExecutor for NativePhaseExecutor<'_> {
                 "MACC_PROVIDER_TRACE_FILE",
                 evidence_dir.join("provider.log"),
             );
-            let output = phase_output(&self.attempts_started, &mut command, self.cancelled);
+            let storage = crate::coordinator_storage::SqliteStorage::new(
+                crate::coordinator_storage::CoordinatorStoragePaths::from_project_paths(
+                    &crate::ProjectPaths::from_root(self.repo_root),
+                ),
+            );
+            let mut warned = false;
+            let output = phase_output(&self.attempts_started, &mut command, self.cancelled, || {
+                if let Err(error) = storage.record_worker_heartbeat(
+                    task_id,
+                    task.task_runtime.claim_id.as_deref().unwrap_or_default(),
+                    task.task_runtime.run_id.as_deref().unwrap_or_default(),
+                    mode,
+                    &event_source,
+                    chrono::Utc::now(),
+                ) {
+                    if !warned {
+                        tracing::warn!(%task_id, phase=mode, %error, "Cannot record worker heartbeat");
+                        warned = true;
+                    }
+                }
+            });
             let Ok(out) = output else {
                 last_reason = format!(
                     "phase '{}' failed to execute runner '{}'",
@@ -1028,7 +1057,7 @@ mod cancellation_tests {
         let worker = std::thread::spawn(move || {
             let mut command = Command::new("sh");
             command.arg("-c").arg("trap 'printf released > \"$2\"; printf \"cleanup evidence\\n\"; exit 143' TERM; touch \"$1\"; sleep 30 & wait").arg("fixture").arg(marker).arg(released);
-            phase_output(&Default::default(), &mut command, Some(&flag)).unwrap()
+            phase_output(&Default::default(), &mut command, Some(&flag), || {}).unwrap()
         });
         for _ in 0..100 {
             if ready.exists() {
@@ -1058,7 +1087,7 @@ mod cancellation_tests {
                 .arg("sleep 30 & printf '%s %s' \"$$\" \"$!\" > \"$1\"; wait")
                 .arg("phase-test")
                 .arg(pid_file);
-            phase_output(&Default::default(), &mut command, Some(&cancel)).unwrap()
+            phase_output(&Default::default(), &mut command, Some(&cancel), || {}).unwrap()
         });
         for _ in 0..100 {
             if pids.exists()
@@ -1109,7 +1138,7 @@ mod cancellation_tests {
                 .arg("sleep 30 & printf '%s' \"$$\" > \"$1\"; exit 0")
                 .arg("phase-test")
                 .arg(file);
-            phase_output(&Default::default(), &mut command, Some(&cancel)).unwrap()
+            phase_output(&Default::default(), &mut command, Some(&cancel), || {}).unwrap()
         });
         for _ in 0..100 {
             let pid = std::fs::read_to_string(&parent)
@@ -1135,7 +1164,7 @@ mod cancellation_tests {
         command
             .arg("-c")
             .arg("head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2; exit 7");
-        let output = phase_output(&Default::default(), &mut command, None).unwrap();
+        let output = phase_output(&Default::default(), &mut command, None, || {}).unwrap();
         assert_eq!(output.status.code(), Some(7));
         assert_eq!(output.stdout.len(), 131072);
         assert_eq!(output.stderr.len(), 131072);

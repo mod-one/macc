@@ -1,3 +1,4 @@
+import { elapsedLabel } from '../../components/elapsedLabel';
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useLocation } from 'react-router-dom';
 import { 
@@ -143,9 +144,17 @@ const Registry: React.FC = () => {
       cell: info => info.getValue() || 0,
       size: 60,
     }),
+    columnHelper.accessor('startedAt', {
+      header: 'Age',
+      cell: info => elapsedLabel(info.getValue() ?? null),
+    }),
+    columnHelper.accessor('phaseStartedAt', {
+      header: 'Phase age',
+      cell: info => elapsedLabel(info.getValue() ?? null),
+    }),
     columnHelper.accessor('heartbeat', {
-      header: 'Heartbeat',
-      cell: info => info.getValue() ? new Date(info.getValue()!).toLocaleTimeString() : '-',
+      header: 'HB',
+      cell: info => elapsedLabel(info.getValue()),
       size: 120,
     }),
     columnHelper.accessor('delayedUntil', {

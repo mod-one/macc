@@ -716,7 +716,8 @@ fn apply_dispatch_claim_typed(task: &mut Task, update: &DispatchClaimUpdate) {
         .remove(crate::coordinator::scoped_prd::RECOVERY_KEY);
     runtime.set_status(RuntimeStatus::Dispatched);
     runtime.current_phase = Some(update.phase.clone());
-    runtime.started_at = Some(update.now.clone());
+    runtime.start_attempt(&update.now);
+    runtime.phase_started_at = Some(update.now.clone());
     runtime.run_id = Some(update.run_id.clone());
     runtime.coordinator_epoch = Some(update.coordinator_epoch);
     runtime.claim_id = Some(update.session_id.clone());

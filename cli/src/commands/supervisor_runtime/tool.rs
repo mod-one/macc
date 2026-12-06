@@ -194,28 +194,36 @@ impl Agent {
             "spawned",
         )?;
         let execution = async {
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(prompt.as_bytes())
-                    .await
-                    .map_err(|e| io(cwd, e))?;
-                stdin.shutdown().await.map_err(|e| io(cwd, e))?;
-            }
-            // Only a successful spawn with argv, or a completed stdin write,
-            // establishes delivery. It is not acknowledgement or successful work.
-            super::activity::record(
-                &self.root,
-                &self.config,
-                log_dir,
-                phase,
-                agent_pid,
-                started.elapsed().as_secs(),
-                "prompt_delivered",
-            )?;
-            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            let run = async {
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin
+                        .write_all(prompt.as_bytes())
+                        .await
+                        .map_err(|e| io(cwd, e))?;
+                    stdin.shutdown().await.map_err(|e| io(cwd, e))?;
+                }
+                // Only a successful spawn with argv, or a completed stdin write,
+                // establishes delivery. It is not acknowledgement or successful work.
+                super::activity::record(
+                    &self.root,
+                    &self.config,
+                    log_dir,
+                    phase,
+                    agent_pid,
+                    started.elapsed().as_secs(),
+                    "prompt_delivered",
+                )?;
+                child.wait().await.map_err(|e| io(cwd, e))
+            };
+            tokio::pin!(run);
+            let period = Duration::from_secs(2);
+            let mut interval =
+                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let status = loop {
                 tokio::select! {
-                    result=child.wait()=>break result.map_err(|e|io(cwd,e))?,
+                    biased;
+                    result=&mut run=>break result?,
                     _=interval.tick()=>super::activity::record(&self.root,&self.config,log_dir,phase,agent_pid,started.elapsed().as_secs(),"running")?,
                 }
             };

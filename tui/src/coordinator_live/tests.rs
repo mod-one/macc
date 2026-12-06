@@ -44,6 +44,7 @@ fn state_with_worker_and_intervention() -> (tempfile::TempDir, AppState) {
             model: "test-model".into(),
             effort: "high".into(),
             age: Duration::from_secs(80),
+            phase_age: None,
             heartbeat_age: Some(Duration::from_secs(3)),
             last_event_age: None,
             current_message: Some("Running documentation checks".into()),
@@ -154,7 +155,7 @@ fn live_preserves_field_order_and_stacks_full_width_panes() {
         let headings: Vec<_> = lines[list + 1].split_whitespace().collect();
         let header = headings.join(" ");
         assert!(
-            header.contains("Health Worker Task ID Status Tool Model Effort Age HB"),
+            header.contains("Health Worker Task ID Status Tool Model Effort Age Phase age HB"),
             "{screen}"
         );
         assert!(buffer.content.iter().any(|c| c.symbol() == "●"
@@ -191,7 +192,16 @@ fn supervisor_selection_changes_detail_and_disables_worker_commands() {
     export_buffer("live-supervisor", &s, 120, 36);
     let compact = text(&render(&s, 48, 40));
     for label in [
-        "Health", "Worker", "Task ID", "Status", "Tool", "Model", "Effort", "Age", "HB",
+        "Health",
+        "Worker",
+        "Task ID",
+        "Status",
+        "Tool",
+        "Model",
+        "Effort",
+        "Age",
+        "Phase age",
+        "HB",
     ] {
         assert!(compact.contains(label), "{compact}");
     }

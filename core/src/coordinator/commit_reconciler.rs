@@ -323,7 +323,7 @@ pub fn apply_reconcile_report(registry: &mut TaskRegistry, report: &ReconcileRep
             // Reset runtime to idle
             task.task_runtime.status = Some("idle".to_string());
             task.task_runtime.pid = None;
-            task.task_runtime.started_at = None;
+            task.task_runtime.clear_attempt_start();
             task.task_runtime.current_phase = None;
             task.task_runtime.merge_result_pending = Some(false);
         }

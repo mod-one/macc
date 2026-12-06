@@ -207,7 +207,7 @@ pub fn coordinator_state_set_runtime(
     if runtime_status == RuntimeStatus::Running.as_str()
         && runtime.started_at.as_deref().unwrap_or_default().is_empty()
     {
-        runtime.started_at = Some(now.clone());
+        runtime.start_attempt(&now);
     }
     let phase_changed = !phase.is_empty() && phase != old_phase;
     let status_became_running = old_status != RuntimeStatus::Running.as_str()
@@ -673,7 +673,7 @@ fn reset_runtime_to_idle_typed(task: &mut crate::coordinator::model::Task) {
     let runtime = &mut task.task_runtime;
     runtime.status = Some(RuntimeStatus::Idle.as_str().to_string());
     runtime.pid = None;
-    runtime.started_at = None;
+    runtime.clear_attempt_start();
     runtime.current_phase = None;
     runtime.clear_last_error_details();
     runtime.merge_result_pending = Some(false);

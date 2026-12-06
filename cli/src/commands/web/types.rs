@@ -785,6 +785,8 @@ pub(crate) struct ApiRegistryTask {
     pub review_summary: Option<String>,
     /// Current attempt count.
     pub attempts: Option<i64>,
+    pub started_at: Option<String>,
+    pub phase_started_at: Option<String>,
     /// Most recent heartbeat timestamp.
     pub heartbeat: Option<String>,
     /// Backoff timestamp before redispatch is allowed.

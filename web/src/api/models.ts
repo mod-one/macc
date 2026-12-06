@@ -742,6 +742,8 @@ export interface ApiRegistryEvent {
 }
 
 export interface ApiRegistryTask {
+  startedAt?: string | null;
+  phaseStartedAt?: string | null;
   model?: string | null;
   effort?: string | null;
   id: string;
@@ -912,6 +914,8 @@ export interface ApiBlockedBreakdown {
 }
 
 export interface ApiWorkerRuntime {
+  started_at?: string | null;
+  phase_started_at?: string | null;
   id: string;
   worktree_path: string;
   tool: string;

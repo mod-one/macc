@@ -1316,23 +1316,17 @@ fn render_watch_screen(f: &mut Frame, state: &AppState, area: Rect) {
 
                         let phase = w.phase.as_deref().unwrap_or("-");
                         let task = w.task_id.as_deref().unwrap_or("-");
-                        let hb_age = w
-                            .last_heartbeat
-                            .as_deref()
-                            .and_then(|hb| chrono::DateTime::parse_from_rfc3339(hb).ok())
-                            .map(|hb| {
-                                let secs = (now_rfc - hb.with_timezone(&chrono::Utc)).num_seconds();
-                                if secs < 60 {
-                                    format!("{}s", secs)
-                                } else {
-                                    format!("{}m", secs / 60)
-                                }
-                            })
-                            .unwrap_or_else(|| "-".to_string());
-
+                        let age = |ts: Option<&str>| supervisor::elapsed_label(ts, now_rfc);
                         let text = format!(
-                            "{} {}  {}  {}  {}  hb {}",
-                            symbol, w.id, task, phase, w.runtime_status, hb_age
+                            "{} {}  {}  {}  {}  Age {}  Phase age {}  HB {}",
+                            symbol,
+                            w.id,
+                            task,
+                            phase,
+                            w.runtime_status,
+                            age(w.started_at.as_deref()),
+                            age(w.phase_started_at.as_deref()),
+                            age(w.last_heartbeat.as_deref())
                         );
                         let style = if sel {
                             Style::default()

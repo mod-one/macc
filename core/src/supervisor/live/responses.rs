@@ -125,7 +125,7 @@ fn from_job(
         plan_id: Some(job.plan_id.clone()),
         spawned_at: agent_text("spawned_at"),
         prompt_delivered_at: agent_text("prompt_delivered_at"),
-        last_heartbeat: agent_text("observed_at"),
+        last_heartbeat: agent_text("last_heartbeat").or_else(|| agent_text("observed_at")),
         running, active, status: status.into(), attempt: u64::from(job.attempts),
         incident_id: String::new(), task_ids,
         tool: activity.map(|a| a.tool.clone()), model: activity.map(|a| a.model.clone()), effort: activity.map(|a| a.effort.clone()),

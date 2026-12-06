@@ -9,12 +9,21 @@ use macc_core::{
     supervisor::live::SupervisorLive,
 };
 
-const HEADERS: [&str; 9] = [
-    "Health", "Worker", "Task ID", "Status", "Tool", "Model", "Effort", "Age", "HB",
+const HEADERS: [&str; 10] = [
+    "Health",
+    "Worker",
+    "Task ID",
+    "Status",
+    "Tool",
+    "Model",
+    "Effort",
+    "Age",
+    "Phase age",
+    "HB",
 ];
 
 struct TaskRow {
-    values: [String; 9],
+    values: [String; 10],
     health: Color,
     status: Color,
 }
@@ -63,6 +72,9 @@ fn worker(task: &LiveTaskRow) -> TaskRow {
             value(&task.model),
             value(&task.effort),
             task.age_label(),
+            task.phase_age
+                .map(LiveTaskRow::format_duration)
+                .unwrap_or_else(|| "—".into()),
             value(&task.heartbeat_age_label()),
         ],
         health,
@@ -76,7 +88,7 @@ impl TaskRow {
         Style::default().fg(match index {
             0 => self.health,
             3 => self.status,
-            7 | 8 => theme.muted,
+            7..=9 => theme.muted,
             _ => theme.foreground,
         })
     }

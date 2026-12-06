@@ -20,9 +20,11 @@ pub(super) struct RegistryTaskActionBody {
 pub(super) async fn list_registry_tasks_handler(
     State(state): State<WebState>,
 ) -> std::result::Result<Json<Vec<ApiRegistryTask>>, ApiError> {
-    let snapshot = state
+    let mut snapshot = state
         .engine
         .coordinator_state_snapshot(&state.paths.root, &BTreeMap::new())
+        .map_err(ApiError::from)?;
+    macc_core::coordinator_storage::refresh_worker_heartbeats(&state.paths, &mut snapshot.registry)
         .map_err(ApiError::from)?;
     let events_by_task = collect_registry_events(&snapshot.events);
     let canonical = state
@@ -227,8 +229,7 @@ fn reset_task_runtime(task: &mut Task) {
     runtime.last_error = None;
     runtime.clear_last_error_details();
     runtime.last_heartbeat = None;
-    runtime.started_at = None;
-    runtime.phase_started_at = None;
+    runtime.clear_attempt_start();
     runtime.attempt = None;
     runtime.completion_kind = None;
     runtime.merge_result_pending = Some(false);
@@ -253,6 +254,8 @@ pub(super) fn task_to_api(task: &Task, events: &[ApiRegistryEvent]) -> ApiRegist
             .review_usage
             .as_ref()
             .map(|usage| usage.summary()),
+        started_at: task.task_runtime.task_started_at().map(str::to_owned),
+        phase_started_at: task.task_runtime.phase_started_at.clone(),
         heartbeat: task.task_runtime.last_heartbeat.clone(),
         delayed_until: task.task_runtime.delayed_until.clone(),
         current_phase: task.task_runtime.current_phase.clone(),

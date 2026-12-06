@@ -198,7 +198,7 @@ pub(super) fn mark_task_merged_from_merge_gate(
     let runtime = task.ensure_runtime();
     runtime.status = Some("idle".to_string());
     runtime.pid = None;
-    runtime.started_at = None;
+    runtime.clear_attempt_start();
     runtime.current_phase = None;
     runtime.merge_result_pending = Some(false);
     task.touch_state_changed(now);
@@ -1262,7 +1262,9 @@ async fn advance_owned(
                 phase_runner_max_attempts,
             )?;
         }
-        stored.task_runtime.current_phase = Some((*mode).into());
+        stored
+            .task_runtime
+            .start_phase(mode, &now_iso_coordinator());
         *task = stored.clone();
         registry = current.to_value()?;
     }
@@ -1945,9 +1947,10 @@ fn apply_pending_runtime_events(
                     ));
                 }
                 let update = runtime_updates.entry(event.task_id.clone()).or_default();
-                update.last_heartbeat = Some(event.ts.clone());
                 match event.kind {
-                    CoordinatorRuntimeEventKind::Heartbeat { .. } => {}
+                    CoordinatorRuntimeEventKind::Heartbeat { .. } => {
+                        update.last_heartbeat = Some(event.ts)
+                    }
                     CoordinatorRuntimeEventKind::TaskDispatched { .. }
                     | CoordinatorRuntimeEventKind::TaskCompleted { .. } => {}
                     CoordinatorRuntimeEventKind::Progress {
@@ -2327,6 +2330,10 @@ pub fn apply_stale_heartbeat_policy(
         crate::coordinator::state::coordinator_state_registry_load(repo_root, &BTreeMap::new())?;
     let mut registry = TaskRegistry::from_value(&registry_value)?;
 
+    crate::coordinator_storage::refresh_worker_heartbeats(
+        &crate::ProjectPaths::from_root(repo_root),
+        &mut registry,
+    )?;
     let mut stale_ids = Vec::new();
     for task in &mut registry.tasks {
         if task.runtime_status() != crate::coordinator::RuntimeStatus::Running {

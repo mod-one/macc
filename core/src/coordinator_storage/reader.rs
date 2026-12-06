@@ -67,7 +67,7 @@ impl CoordinatorReader {
     }
 
     pub fn registry(&self) -> Result<TaskRegistry> {
-        self.read(
+        let mut registry = self.read(
             SqliteStorage::load_registry,
             |paths| {
                 read_registry_or_default(
@@ -76,7 +76,15 @@ impl CoordinatorReader {
                 )
             },
             default_registry,
-        )
+        )?;
+        // A JSON registry can still serve its saved timestamps when its
+        // optional SQLite telemetry is unavailable, including in fallback mode.
+        if let Err(error) = self.sqlite.overlay_worker_heartbeats(&mut registry) {
+            if self.mode != CoordinatorStorageMode::Json && !self.fallback {
+                return Err(error);
+            }
+        }
+        Ok(registry)
     }
 
     /// Includes the previous attempt's phase result for legacy checkpoint preflight failures.
@@ -162,6 +170,26 @@ pub(crate) fn retained_performer_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_registry_remains_readable_when_heartbeat_storage_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPaths::from_root(dir.path());
+        let storage = CoordinatorStoragePaths::from_project_paths(&paths);
+        fs::create_dir_all(storage.sqlite_path.parent().unwrap()).unwrap();
+        fs::write(&storage.sqlite_path, b"not a database").unwrap();
+        fs::create_dir_all(storage.registry_json_path.parent().unwrap()).unwrap();
+        fs::write(&storage.registry_json_path, r#"{"tasks":[{"id":"A"}]}"#).unwrap();
+        for mode in ["json", "sqlite"] {
+            let env = CoordinatorEnvConfig {
+                storage_mode: Some(mode.into()),
+                legacy_json_fallback: Some(true),
+                ..Default::default()
+            };
+            let reader = CoordinatorReader::configured(&paths, None, &env).unwrap();
+            assert_eq!(reader.registry().unwrap().tasks[0].id, "A");
+        }
+    }
 
     #[test]
     fn sqlite_poll_does_not_create_or_migrate_storage() {

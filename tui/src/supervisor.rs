@@ -39,7 +39,7 @@ pub fn live(paths: &ProjectPaths, coordinator_running: bool) -> Option<Superviso
 /// Worker-column label that sets the row apart from coordinator workers.
 pub const WORKER_LABEL: &str = "SUPERVISOR";
 
-fn elapsed_label(since: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> String {
+pub(crate) fn elapsed_label(since: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> String {
     let Some(start) = since.and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok()) else {
         return "-".into();
     };
@@ -52,8 +52,8 @@ fn elapsed_label(since: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> Str
 }
 
 /// Cells of the supervisor row, in the LIVE TASKS column order:
-/// health, worker, task, status, tool, model, effort, age, phase age.
-pub fn row_cells(live: &SupervisorLive, now: chrono::DateTime<chrono::Utc>) -> [String; 9] {
+/// health, worker, task, status, tool, model, effort, age, phase age, heartbeat.
+pub fn row_cells(live: &SupervisorLive, now: chrono::DateTime<chrono::Utc>) -> [String; 10] {
     let marker = if live.active {
         "● SUP"
     } else if live.status == "recovered" {
@@ -70,14 +70,8 @@ pub fn row_cells(live: &SupervisorLive, now: chrono::DateTime<chrono::Utc>) -> [
         live.model.clone().unwrap_or_else(|| "-".into()),
         live.effort.clone().unwrap_or_else(|| "-".into()),
         elapsed_label(live.started_at.as_deref(), now),
-        elapsed_label(
-            if live.kind == SupervisorWorkKind::Response {
-                live.last_heartbeat.as_deref()
-            } else {
-                live.phase_started_at.as_deref()
-            },
-            now,
-        ),
+        elapsed_label(live.phase_started_at.as_deref(), now),
+        elapsed_label(live.last_heartbeat.as_deref(), now),
     ]
 }
 
@@ -243,6 +237,10 @@ mod tests {
         assert_eq!(&cells[4..7], &["claude", "review-model", "high"]);
         assert_eq!(cells[7], "21m");
         assert_eq!(cells[8], "4m");
+        assert_eq!(cells[9], "-");
+        let mut repair = sample(true);
+        repair.last_heartbeat = Some("2026-10-12T02:21:28Z".into());
+        assert_eq!(row_cells(&repair, now())[9], "2s");
         assert_eq!(row_cells(&sample(false), now())[0], "▲ SUP");
     }
 
@@ -302,7 +300,7 @@ mod tests {
         live.prompt_delivered_at = Some("2026-10-12T02:17:01Z".into());
         let cells = row_cells(&live, now());
         assert_eq!(cells[2], "response WEB-BFF-002");
-        assert_eq!(cells[8], "5s");
+        assert_eq!(cells[9], "5s");
         let lines = detail(&live, now());
         assert!(lines[0].1.contains("response job-1"));
         assert!(lines.iter().any(|(label, _, _)| *label == "Prompt sent:"));

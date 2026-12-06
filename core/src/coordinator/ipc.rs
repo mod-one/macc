@@ -339,6 +339,40 @@ fn process_ipc_event(
             }
         }
     }
+    if event.event_type == "heartbeat" {
+        let store = coordinator_storage::SqliteStorage::new(
+            coordinator_storage::CoordinatorStoragePaths::from_project_paths(project_paths),
+        );
+        let attempt = format!(
+            "{}:{}",
+            event.source,
+            event
+                .payload
+                .get("attempt")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default()
+        );
+        let result = event
+            .ts
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .map_err(|e| MaccError::Validation(format!("Invalid heartbeat timestamp: {e}")))
+            .and_then(|ts| {
+                store.record_worker_heartbeat(
+                    event.task_id.as_deref().unwrap_or_default(),
+                    event.claim_id.as_deref().unwrap_or_default(),
+                    event.run_id.as_deref().unwrap_or_default(),
+                    event.phase.as_deref().unwrap_or_default(),
+                    &attempt,
+                    ts,
+                )
+            });
+        return PerformerIpcAck {
+            ok: result.is_ok(),
+            retryable: result.is_err(),
+            event_id,
+            error: result.err().map(|e| e.to_string()),
+        };
+    }
     match coordinator_storage::append_event_record_sqlite(project_paths, &event) {
         Ok(false) => {
             return PerformerIpcAck {
@@ -466,6 +500,37 @@ jq -nc \
             .expect("utf8 event line")
             .trim()
             .to_string()
+    }
+
+    #[test]
+    fn dev_heartbeat_is_visible_without_appending_log_or_replay_events() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ProjectPaths::from_root(root.path());
+        let (bus, _) = tokio::sync::broadcast::channel(16);
+        let mut registry =
+            crate::coordinator::model::TaskRegistry::from_value(&serde_json::json!({
+                "tasks":[{"id":"A","task_runtime":{"claim_id":"c","run_id":"r"}}]
+            }))
+            .unwrap();
+        for sec in [0, 2, 4] {
+            let time = format!("2026-03-15T00:00:0{sec}Z");
+            let ack = process_ipc_event(&serde_json::json!({
+                "schema_version":"1","source":"coordinator-worktree:A:123","coordinator_epoch":i64::MAX,
+                "claim_id":"c","run_id":"r","event_id":format!("hb-{sec}"),"task_id":"A","ts":time,
+                "type":"heartbeat","status":"running","phase":"dev","payload":{"attempt":2}
+            }).to_string(), &paths, &bus);
+            assert!(ack.ok, "{ack:?}");
+        }
+        crate::coordinator_storage::refresh_worker_heartbeats(&paths, &mut registry).unwrap();
+        assert_eq!(
+            registry.tasks[0].task_runtime.last_heartbeat.as_deref(),
+            Some("2026-03-15T00:00:04+00:00")
+        );
+        let storage =
+            crate::coordinator_storage::CoordinatorStoragePaths::from_project_paths(&paths);
+        assert!(!storage.events_jsonl_path.exists());
+        let db = crate::coordinator_storage::SqliteStorage::new(storage);
+        assert!(db.load_recent_events(10).unwrap().is_empty());
     }
 
     #[test]

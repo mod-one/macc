@@ -44,7 +44,7 @@ describe('SupervisorRow', () => {
   it('shows real response execution metadata independently of repair reports', () => {
     render(<ul><SupervisorRow supervisor={{ ...base, kind: 'response', status: 'analyzing', spawned_at: '2026-10-12T02:17:00Z', prompt_delivered_at: '2026-10-12T02:17:01Z', last_heartbeat: '2026-10-12T02:21:25Z', model: 'test-model', effort: 'high' }} now={now} /></ul>);
     expect(screen.getByText('Model: test-model / high')).toBeInTheDocument();
-    expect(screen.getByText('Heartbeat: 5s ago')).toBeInTheDocument();
+    expect(screen.getByText('HB 5s')).toBeInTheDocument();
     expect(screen.getByText(/Prompt sent: 2026-10-12T02:17:01Z/)).toBeInTheDocument();
   });
 
@@ -55,7 +55,9 @@ describe('SupervisorRow', () => {
     expect(screen.getByText('repair WEB-BFF-002')).toBeInTheDocument();
     expect(screen.getByText('validating')).toBeInTheDocument();
     expect(screen.getByText('Doing: Validation 3/5: pnpm run test')).toBeInTheDocument();
-    expect(screen.getByText('4m / 21m')).toBeInTheDocument();
+    expect(screen.getByText('Age 21m')).toBeInTheDocument();
+    expect(screen.getByText('Phase age 4m')).toBeInTheDocument();
+    expect(screen.getByText('HB -')).toBeInTheDocument();
     expect(screen.queryByText(/^Reason:/)).not.toBeInTheDocument();
   });
 

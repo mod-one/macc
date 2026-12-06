@@ -26,6 +26,17 @@ pub struct Activity {
     pub worker: Option<String>,
 }
 
+impl Activity {
+    pub fn matches_task(&self, task: &super::model::Task) -> bool {
+        self.task == task.id
+            && self
+                .worker
+                .as_deref()
+                .is_none_or(|worker| Some(worker) == task.worktree_path())
+            && !matches!(task.state.as_str(), "blocked" | "merged" | "abandoned")
+    }
+}
+
 impl TickProgress {
     pub fn live_activity(self) -> Option<Activity> {
         let activity = self.activity?;

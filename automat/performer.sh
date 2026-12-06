@@ -291,7 +291,12 @@ emit_performer_event() {
   [[ -n "$EVENT_SOURCE" ]] || EVENT_SOURCE="performer:${tool}:${EVENT_RUN_ID}"
   [[ -n "$EVENT_TASK_ID" ]] || EVENT_TASK_ID="$task_id"
   local seq
-  seq="$(next_event_seq)"
+  if [[ "$event_type" == heartbeat ]]; then
+    # This replaceable observation has no replay cursor or shared sequence lock.
+    seq="$(date +%s%N)"
+  else
+    seq="$(next_event_seq)"
+  fi
   if [[ -z "$payload_json" ]]; then payload_json="{}"; elif ! jq -e 'type == "object"' <<<"$payload_json" >/dev/null 2>&1; then
     payload_json="$(jq -nc --arg value "$payload_json" '{value:$value}')"
   fi
@@ -352,6 +357,11 @@ emit_performer_event() {
     fi
   fi
   if [[ -n "$EVENT_FILE" ]]; then
+    if [[ "$event_type" == heartbeat ]]; then
+      local snapshot="${HEARTBEAT_FILE:?missing heartbeat destination}"
+      printf '%s\n' "$event_line" >"${snapshot}.tmp" && mv -- "${snapshot}.tmp" "$snapshot"
+      return $?
+    fi
     printf '%s\n' "$event_line" >>"$EVENT_FILE"
     return $?
   fi
@@ -523,21 +533,15 @@ build_error_payload() {
 }
 
 heartbeat_start() {
-  local tool_runner_pid="${1:-}"
+  local runner_pid="$1" attempt="$2"
   [[ -n "$EVENT_FILE" || -n "$EVENT_IPC_ADDR" ]] || return 0
-  heartbeat_stop
+  local payload
+  payload="$(jq -nc --argjson attempt "$attempt" '{attempt:$attempt}')"
+  HEARTBEAT_FILE="${EVENT_FILE}.heartbeat.${runner_pid}.${attempt}.json"
+  soft_emit_performer_event heartbeat "$CURRENT_PHASE" running "$payload"
   (
-    while true; do
-      # When tracking a tool runner PID, verify it is still alive.
-      # If the runner exited but the performer shell has not yet reaped it,
-      # emit a final "stale" heartbeat and stop — this lets the coordinator's
-      # stale-heartbeat policy detect the zombie state promptly.
-      if [[ -n "$tool_runner_pid" ]] && ! kill -0 "$tool_runner_pid" 2>/dev/null; then
-        soft_emit_performer_event "heartbeat" "$CURRENT_PHASE" "stale" '{"reason":"tool_runner_exited"}'
-        break
-      fi
-      soft_emit_performer_event "heartbeat" "$CURRENT_PHASE" "running" '{}'
-      sleep 2
+    while sleep 2 && kill -0 "$runner_pid" 2>/dev/null; do
+      emit_performer_event heartbeat "$CURRENT_PHASE" running "$payload" || continue
     done
   ) &
   HEARTBEAT_PID=$!
@@ -932,18 +936,14 @@ run_tool() {
 
   # Restart heartbeat with runner PID tracking — stops emitting if the
   # runner exits unexpectedly, so stale-heartbeat detection works.
-  heartbeat_stop
-  heartbeat_start "$runner_pid"
+  heartbeat_start "$runner_pid" "$attempt"
 
   wait "$runner_pid"
   local status=$?
+  heartbeat_stop
 
   # Append captured output to the task log (replaces the previous tee pipe).
   cat "$output_capture" >>"$task_log_file" 2>/dev/null
-
-  # Restore plain heartbeat (no PID tracking) between tasks.
-  heartbeat_stop
-  heartbeat_start
 
   spinner_stop "Runner finished (${tool})"
   set -e
@@ -1363,7 +1363,6 @@ log_task_line "- Coordinator IPC address: $(ipc_addr_display)"
 log_task_line "- Started: $(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 log_task_line ""
 soft_emit_performer_event "started" "$CURRENT_PHASE" "started" "$(jq -nc --arg tool "$tool" --arg worktree "$worktree" '{tool:$tool, worktree:$worktree}')"
-heartbeat_start
 
 # Snapshot the work list. Progress belongs to this invocation, never to the PRD.
 assigned=""

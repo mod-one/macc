@@ -598,7 +598,16 @@ async fn health_handler(
             .map(|r| r.started_at.clone())
             .unwrap_or_default();
 
-        let snapshot = sqlite.load_snapshot().ok();
+        let snapshot = sqlite
+            .load_snapshot()
+            .and_then(|mut snap| {
+                macc_core::coordinator_storage::refresh_worker_heartbeats(
+                    &paths,
+                    &mut snap.registry,
+                )?;
+                Ok(snap)
+            })
+            .ok();
         let (active_tasks, stale_tasks, blocked_tasks) = if let Some(ref snap) = snapshot {
             let mut active_count = 0;
             let mut stale_count = 0;

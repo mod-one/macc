@@ -695,12 +695,42 @@ mod tests {
         .await
         .expect("fixture script must start");
         assert!(!state.phase_job.as_ref().unwrap().is_finished());
+        let reader = crate::coordinator_storage::CoordinatorReader::for_project(
+            &crate::ProjectPaths::from_root(root.path()),
+        )
+        .unwrap();
+        let heartbeat = || {
+            reader.registry().unwrap().tasks[0]
+                .task_runtime
+                .last_heartbeat
+                .clone()
+        };
+        let first = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(first) = heartbeat() {
+                    break first;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("native runner publishes on spawn");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while heartbeat().is_none_or(|value| value == first) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("a silent child keeps its attempt alive");
         tokio::time::timeout(
             Duration::from_secs(1),
             state.phase_job.as_mut().unwrap().cancel_and_wait(),
         )
         .await
         .expect("stop must reap the external test");
+        let final_beat = heartbeat();
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        assert_eq!(heartbeat(), final_beat);
     }
 
     #[tokio::test]

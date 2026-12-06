@@ -233,7 +233,7 @@ fn reset_task_to_todo(task: &mut Task, now: &str) {
     let runtime = &mut task.task_runtime;
     runtime.status = Some("idle".to_string());
     runtime.pid = None;
-    runtime.started_at = None;
+    runtime.clear_attempt_start();
     runtime.current_phase = None;
     runtime.merge_result_pending = Some(false);
     runtime.merge_result_file = None;

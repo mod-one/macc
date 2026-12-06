@@ -1,3 +1,4 @@
+import { RuntimeAges } from '../components/RuntimeAges';
 import { coordinatorActionUnavailable, coordinatorDisplay, coordinatorIsRunning } from '../coordinatorState';
 import { PreviousSupervisorDiagnosis, SupervisorDiagnosis } from '../components/SupervisorDiagnosis';
 import React from 'react';
@@ -664,7 +665,8 @@ const Dashboard: React.FC = () => {
                     {worker.task_id ?? worker.id}
                   </span>
                   <span className="shrink-0 text-xs text-[var(--text-secondary)]">{worker.tool}</span>
-                  <span className="shrink-0 text-[11px] text-[var(--text-muted)]">{worker.runtime_status}</span>
+                  <span className="shrink-0 text-[11px] text-[var(--text-muted)]">{worker.runtime_status} {worker.phase}</span>
+                  <RuntimeAges start={worker.started_at} phase={worker.phase_started_at} heartbeat={worker.last_heartbeat} />
                 </li>
               ))}
             </ul>

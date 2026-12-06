@@ -9,8 +9,12 @@ impl RuntimeSnapshotBuilder {
     pub fn build(paths: &ProjectPaths) -> Result<RuntimeSnapshot> {
         let reader = CoordinatorReader::for_project(paths)?;
         let registry = reader.registry()?;
+        let activity = crate::coordinator::tick_progress::read(&paths.root)
+            .ok()
+            .flatten()
+            .and_then(|tick| tick.live_activity());
         let (queue, workers, tasks, throttled_tools, mut coordinator) =
-            build_from_registry(&registry);
+            build_from_registry(&registry, activity.as_ref());
 
         // Spec §6.3 / §4.5: populate CoordinatorStatus from the pause file and the
         // active coordinator_runs row so the snapshot faithfully reflects live state.
@@ -90,6 +94,7 @@ impl RuntimeSnapshotBuilder {
 
 fn build_from_registry(
     registry: &crate::coordinator::model::TaskRegistry,
+    activity: Option<&crate::coordinator::tick_progress::Activity>,
 ) -> (
     QueueSummary,
     Vec<WorkerRuntime>,
@@ -131,7 +136,15 @@ fn build_from_registry(
         }
 
         let runtime = &task.task_runtime;
-        let runtime_status = runtime.status.as_deref().unwrap_or("idle").to_string();
+        let executing = activity.filter(|entry| entry.matches_task(task));
+        let phase = executing
+            .map(|a| a.phase.clone())
+            .or_else(|| runtime.current_phase.clone());
+        let runtime_status = if executing.is_some() {
+            "running".into()
+        } else {
+            runtime.status.clone().unwrap_or_else(|| "idle".into())
+        };
 
         let is_active = matches!(
             runtime_status.as_str(),
@@ -144,29 +157,47 @@ fn build_from_registry(
             workflow_state: state.clone(),
             runtime_status: runtime_status.clone(),
             tool: runtime.tool.clone(),
-            phase: runtime.current_phase.clone(),
+            phase: phase.clone(),
             worker_id: runtime.worker_id.clone(),
             worktree: runtime.worktree.clone(),
             branch: runtime.branch.clone(),
             message: runtime.message.clone(),
             last_heartbeat: runtime.last_heartbeat.clone(),
-            started_at: runtime.started_at.clone(),
+            started_at: runtime.task_started_at().map(str::to_owned),
             last_error: runtime.last_error.clone(),
             last_error_code: runtime.last_error_code.clone(),
         };
         tasks.push(task_summary);
 
         if is_active {
-            if let Some(wt_path) = runtime.worktree.as_deref() {
+            if let Some(wt_path) = task.worktree_path().or(runtime.worktree.as_deref()) {
                 let worker = WorkerRuntime {
-                    id: runtime.worker_id.clone().unwrap_or_else(|| task.id.clone()),
+                    id: runtime
+                        .worker_id
+                        .clone()
+                        .or_else(|| {
+                            std::path::Path::new(wt_path)
+                                .file_name()?
+                                .to_str()
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_else(|| task.id.clone()),
                     worktree_path: std::path::PathBuf::from(wt_path),
-                    tool: runtime.tool.clone().unwrap_or_default(),
+                    tool: runtime
+                        .tool
+                        .as_deref()
+                        .or(task.task_tool())
+                        .unwrap_or_default()
+                        .into(),
                     task_id: Some(task.id.clone()),
                     branch: runtime.branch.clone(),
                     base_branch: None,
-                    phase: runtime.current_phase.clone(),
+                    phase: phase.clone(),
                     runtime_status: runtime_status.clone(),
+                    started_at: runtime.task_started_at().map(str::to_owned),
+                    phase_started_at: (phase == runtime.current_phase)
+                        .then(|| runtime.phase_started_at.clone())
+                        .flatten(),
                     last_heartbeat: runtime.last_heartbeat.clone(),
                     git_status: GitStatusSummary::default(),
                     retry_count: runtime.attempt.unwrap_or(0) as u32,

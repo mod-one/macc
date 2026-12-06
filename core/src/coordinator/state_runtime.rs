@@ -177,6 +177,10 @@ pub fn cleanup_dead_runtime_tasks_in_typed_registry(
             heartbeat_grace_seconds,
             logger,
         )?;
+        crate::coordinator_storage::refresh_worker_heartbeats(
+            &crate::ProjectPaths::from_root(root),
+            registry,
+        )?;
         if refreshed > 0 {
             registry.set_updated_at(now.clone());
         }
@@ -575,6 +579,8 @@ pub fn execute_startup_recovery_sweep(
     let mut snapshot = sqlite
         .load_snapshot()
         .unwrap_or_else(|_| crate::coordinator_storage::CoordinatorSnapshot::empty());
+
+    sqlite.overlay_worker_heartbeats(&mut snapshot.registry)?;
 
     // ── Step 9 — deterministic PRD reconciliation from commit history ──────
     let commits =

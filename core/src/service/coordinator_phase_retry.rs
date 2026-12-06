@@ -159,6 +159,8 @@ pub fn coordinator_retry_phase<E: crate::engine::Engine + ?Sized>(
             .unwrap_or_default()
             .saturating_add(1),
     );
+    task.task_runtime
+        .start_phase(&phase, &crate::coordinator::helpers::now_iso_coordinator());
     task.set_workflow_state(retry_state);
     let assignment = task.clone();
     crate::coordinator::state::replace_phase_task(paths, &state_args, &before_retry, &assignment)?;
@@ -206,6 +208,9 @@ pub fn coordinator_retry_phase<E: crate::engine::Engine + ?Sized>(
     let expected = task.clone();
     if let (Some(0), Ok(Err(reason))) = (review_attempts, &result) {
         task.state = before_retry.state;
+        task.task_runtime.current_phase = before_retry.task_runtime.current_phase;
+        task.task_runtime.first_started_at = before_retry.task_runtime.first_started_at;
+        task.task_runtime.phase_started_at = before_retry.task_runtime.phase_started_at;
         task.task_runtime.retries = before_retry.task_runtime.retries;
         task.task_runtime.review_usage = before_retry.task_runtime.review_usage;
         crate::coordinator::state::replace_phase_task(paths, &state_args, &expected, task)?;

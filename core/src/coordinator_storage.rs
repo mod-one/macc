@@ -1,9 +1,11 @@
+mod heartbeats;
 pub(crate) mod performer_outbox;
 mod reader;
 use crate::coordinator::model::{ResourceLock, Task, TaskRegistry};
 use crate::coordinator::{CoordinatorCursor, CoordinatorEventPayload, CoordinatorEventRecord};
 use crate::{MaccError, ProjectPaths, Result};
 use chrono::Utc;
+pub use heartbeats::refresh_worker_heartbeats;
 pub(crate) use reader::retained_performer_result;
 pub use reader::CoordinatorReader;
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -18,7 +20,7 @@ use std::str::FromStr;
 /// Stored in SQLite's `user_version` once `init_schema` has run. Bump it
 /// whenever `init_schema` gains a table or an index, so existing databases
 /// pick the change up.
-const SQLITE_SCHEMA_VERSION: i64 = 2;
+const SQLITE_SCHEMA_VERSION: i64 = 3;
 
 /// Event types emitted on every performer or coordinator heartbeat. They are
 /// most of the event log and never carry a result, an error or a decision.
@@ -800,6 +802,12 @@ impl SqliteStorage {
         }
         conn.execute_batch(
             "
+            CREATE TABLE IF NOT EXISTS worker_heartbeats (
+              task_id TEXT NOT NULL, claim_id TEXT NOT NULL, run_id TEXT NOT NULL,
+              phase TEXT NOT NULL, attempt TEXT NOT NULL, started_ms INTEGER NOT NULL, observed_ms INTEGER NOT NULL,
+              UNIQUE(task_id,claim_id,run_id,phase,attempt)
+            );
+            CREATE INDEX IF NOT EXISTS idx_worker_heartbeat_assignment ON worker_heartbeats(task_id,claim_id,run_id,started_ms);
             CREATE TABLE IF NOT EXISTS metadata (
               key TEXT PRIMARY KEY,
               value TEXT NOT NULL,
@@ -1375,7 +1383,7 @@ impl SqliteStorage {
             task.worktree = None;
             task.task_runtime.status = Some("idle".to_string());
             task.task_runtime.pid = None;
-            task.task_runtime.started_at = None;
+            task.task_runtime.clear_attempt_start();
             task.task_runtime.current_phase = None;
             task.task_runtime.merge_result_pending = Some(false);
             task.task_runtime.merge_result_file = None;
@@ -1433,6 +1441,9 @@ impl SqliteStorage {
             .map_err(sql_err)?;
         let mut task = parse_task_payload(&change.task_id, &task_raw)?;
 
+        let phase_changed = !change.phase.is_empty()
+            && task.task_runtime.current_phase.as_deref() != Some(&change.phase);
+        let became_running = task.task_runtime.status.as_deref() != Some("running");
         task.task_runtime.status = Some(change.runtime_status.clone());
         if !change.phase.is_empty() {
             task.task_runtime.current_phase = Some(change.phase.clone());
@@ -1497,14 +1508,16 @@ impl SqliteStorage {
                 .unwrap_or_default()
                 .is_empty()
         {
-            task.task_runtime.started_at = Some(change.now.clone());
+            task.task_runtime.start_attempt(&change.now);
         }
         if matches!(
             change.runtime_status.as_str(),
             "idle" | "phase_done" | "failed" | "stale"
         ) {
             task.task_runtime.phase_started_at = None;
-        } else if change.runtime_status == "running" {
+        } else if change.runtime_status == "running"
+            && (phase_changed || became_running || task.task_runtime.phase_started_at.is_none())
+        {
             task.task_runtime.phase_started_at = Some(change.now.clone());
         }
 

@@ -1,5 +1,5 @@
 import type { ApiSupervisorLive } from '../api/models';
-import { elapsedLabel } from './elapsedLabel';
+import { RuntimeAges } from './RuntimeAges';
 
 export interface SupervisorRowProps {
   supervisor: ApiSupervisorLive;
@@ -42,9 +42,7 @@ export function SupervisorRow({ supervisor, now }: SupervisorRowProps) {
         <span className="shrink-0 text-[11px] font-medium" style={{ color: tone }}>
           {supervisor.status}
         </span>
-        <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
-          {elapsedLabel(supervisor.phase_started_at, now)} / {elapsedLabel(supervisor.started_at, now)}
-        </span>
+        <RuntimeAges start={supervisor.started_at} phase={supervisor.phase_started_at} heartbeat={supervisor.last_heartbeat} now={now} />
       </div>
       {supervisor.cleanup_notice && (
         <p className="mt-1 break-words text-xs text-[var(--text-primary)]">{supervisor.cleanup_notice}</p>
@@ -58,7 +56,6 @@ export function SupervisorRow({ supervisor, now }: SupervisorRowProps) {
         <div className="mt-1 text-xs text-[var(--text-muted)]">
           {supervisor.model && <p>Model: {supervisor.model}{supervisor.effort ? ` / ${supervisor.effort}` : ''}</p>}
           <p>AI started: {supervisor.spawned_at ?? 'not observed'} | Prompt sent: {supervisor.prompt_delivered_at ?? 'not confirmed'}</p>
-          {supervisor.last_heartbeat && <p>Heartbeat: {elapsedLabel(supervisor.last_heartbeat, now)} ago</p>}
           <p>Heartbeat is process liveness, not proof of progress or success.</p>
         </div>
       )}

@@ -81,6 +81,8 @@ pub struct WorkerRuntime {
     pub base_branch: Option<String>,
     pub phase: Option<String>,
     pub runtime_status: String,
+    pub started_at: Option<String>,
+    pub phase_started_at: Option<String>,
     pub last_heartbeat: Option<String>,
     pub git_status: GitStatusSummary,
     pub retry_count: u32,

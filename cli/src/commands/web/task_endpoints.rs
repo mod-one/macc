@@ -67,9 +67,11 @@ pub(super) async fn get_registry_task_handler(
     State(state): State<WebState>,
     Path(task_id): Path<String>,
 ) -> std::result::Result<Json<ApiRegistryTask>, ApiError> {
-    let snapshot = state
+    let mut snapshot = state
         .engine
         .coordinator_state_snapshot(&state.paths.root, &BTreeMap::new())
+        .map_err(ApiError::from)?;
+    macc_core::coordinator_storage::refresh_worker_heartbeats(&state.paths, &mut snapshot.registry)
         .map_err(ApiError::from)?;
     let task = snapshot
         .registry
@@ -538,8 +540,7 @@ pub(super) async fn task_run_testing_handler(
         runtime.last_error = None;
         runtime.clear_last_error_details();
         runtime.last_heartbeat = None;
-        runtime.started_at = None;
-        runtime.phase_started_at = None;
+        runtime.clear_attempt_start();
 
         task.touch_state_changed(&now);
         task.clone()
@@ -605,8 +606,7 @@ pub(super) async fn task_run_review_handler(
         runtime.last_error = None;
         runtime.clear_last_error_details();
         runtime.last_heartbeat = None;
-        runtime.started_at = None;
-        runtime.phase_started_at = None;
+        runtime.clear_attempt_start();
 
         task.touch_state_changed(&now);
         task.clone()

@@ -1,3 +1,4 @@
+import { RuntimeAges } from '../../components/RuntimeAges';
 import { coordinatorActionUnavailable, coordinatorDisplay } from '../../coordinatorState';
 import { PreviousSupervisorDiagnosis, SupervisorDiagnosis } from '../../components/SupervisorDiagnosis';
 import { DiagnosticDeliveryStatus } from '../../components/DiagnosticDeliveryStatus';
@@ -221,6 +222,7 @@ const WorkerTile: React.FC<{
               {task.title ?? task.id}
             </p>
           )}
+          {task && <RuntimeAges start={task.startedAt} phase={task.phaseStartedAt} heartbeat={task.heartbeat} />}
           {task && (
             <p className="text-[10px] text-[var(--text-muted)] break-words" aria-label="Model and effort">
               Model: {task.model ?? '-'} · Effort: {task.effort ?? '-'}

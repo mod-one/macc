@@ -200,7 +200,8 @@ fn from_report(report: &Value, running: bool) -> Option<SupervisorLive> {
             .and_then(Value::as_str)
             .map(str::to_owned),
         last_heartbeat: report
-            .pointer("/agent_activity/observed_at")
+            .pointer("/agent_activity/last_heartbeat")
+            .or_else(|| report.pointer("/agent_activity/observed_at"))
             .and_then(Value::as_str)
             .map(str::to_owned),
         running,

@@ -85,7 +85,7 @@ Split coordinator into logical loops:
 - persists cursor in `.macc/state/coordinator.cursor`:
   - `path`, `inode`, `offset`, `last_event_id`, `updated_at`
 
-Current implementation note: heartbeat events are consumed in the native control-plane to update `task_runtime.last_heartbeat` using an in-memory cursor (not yet persisted).
+During dev, fix, review and test, the runner records a heartbeat at process launch and every two seconds while the child runs. SQLite keeps the last observation for each task assignment, phase and attempt in `worker_heartbeats`. Live clients and stale-worker detection read these observations independently of the event replay cursor.
 
 3) Runtime monitor loop:
 - heartbeat timeout detection (`running` with stale heartbeat -> `stale` action).

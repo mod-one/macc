@@ -582,6 +582,9 @@ pub struct TaskRuntime {
     pub last_heartbeat: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
+    /// First dispatch across retries. Older registries carry only the current dispatch start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase_started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1298,6 +1301,34 @@ impl Task {
 }
 
 impl TaskRuntime {
+    pub fn task_started_at(&self) -> Option<&str> {
+        self.first_started_at
+            .as_deref()
+            .or(self.started_at.as_deref())
+    }
+
+    pub fn clear_attempt_start(&mut self) {
+        if self.first_started_at.is_none() {
+            self.first_started_at = self.started_at.take();
+        } else {
+            self.started_at = None;
+        }
+        self.phase_started_at = None;
+    }
+
+    pub(crate) fn start_phase(&mut self, phase: &str, now: &str) {
+        self.first_started_at
+            .get_or_insert_with(|| self.started_at.clone().unwrap_or_else(|| now.into()));
+        self.current_phase = Some(phase.into());
+        self.phase_started_at = Some(now.into());
+    }
+
+    pub(crate) fn start_attempt(&mut self, now: &str) {
+        self.first_started_at
+            .get_or_insert_with(|| self.started_at.clone().unwrap_or_else(|| now.into()));
+        self.started_at = Some(now.into());
+    }
+
     pub fn status(&self) -> RuntimeStatus {
         self.status
             .as_deref()

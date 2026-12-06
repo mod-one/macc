@@ -145,6 +145,8 @@ pub struct LiveTaskRow {
     pub age: Duration,
     #[serde(with = "serde_opt_duration_secs")]
     pub heartbeat_age: Option<Duration>,
+    #[serde(default, with = "serde_opt_duration_secs")]
+    pub phase_age: Option<Duration>,
     #[serde(with = "serde_opt_duration_secs")]
     pub last_event_age: Option<Duration>,
     pub current_message: Option<String>,
@@ -191,7 +193,7 @@ impl LiveTaskRow {
         let task_id = task.id.clone();
         let tool = task.tool.clone().unwrap_or_else(|| "-".to_string());
 
-        let age = parse_age_to_duration(task.task_runtime.started_at.as_deref(), now)
+        let age = parse_age_to_duration(task.task_runtime.task_started_at(), now)
             .unwrap_or(Duration::from_secs(0));
 
         let heartbeat_age = parse_age_to_duration(task.task_runtime.last_heartbeat.as_deref(), now);
@@ -256,6 +258,7 @@ impl LiveTaskRow {
             effort: String::new(),
             age,
             heartbeat_age,
+            phase_age: parse_age_to_duration(task.task_runtime.phase_started_at.as_deref(), now),
             last_event_age,
             current_message,
             worktree,

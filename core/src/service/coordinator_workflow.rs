@@ -1351,7 +1351,8 @@ pub fn coordinator_execute_command<E: crate::engine::Engine + ?Sized>(
             let storage_paths =
                 crate::coordinator_storage::CoordinatorStoragePaths::from_project_paths(paths);
             let sqlite = crate::coordinator_storage::SqliteStorage::new(storage_paths);
-            let registry = sqlite.load_registry()?;
+            let mut registry = sqlite.load_registry()?;
+            sqlite.overlay_worker_heartbeats(&mut registry)?;
             let mut processes = Vec::new();
 
             let db_pids: Vec<i64> = registry
@@ -1536,8 +1537,6 @@ pub fn coordinator_execute_command<E: crate::engine::Engine + ?Sized>(
             if let Some(task) = snapshot.registry.find_task_mut(&task_id) {
                 task.state = "in_progress".to_string();
                 task.task_runtime.status = Some("running".to_string());
-                task.task_runtime.last_heartbeat =
-                    Some(crate::coordinator::helpers::now_iso_coordinator());
                 sqlite.save_snapshot(&snapshot)?;
                 if let Some(logger) = request.logger {
                     let _ = logger.note(format!(

@@ -951,13 +951,7 @@ impl AppState {
                 .unwrap_or_default()
         });
         for task in &root.tasks {
-            let executing = activity.filter(|a| {
-                a.task == task.id
-                    && a.worker
-                        .as_deref()
-                        .is_none_or(|worker| Some(worker) == task.worktree_path())
-                    && !matches!(task.state.as_str(), "blocked" | "merged" | "abandoned")
-            });
+            let executing = activity.filter(|a| a.matches_task(task));
             let state = if task.state.is_empty() {
                 "todo".to_string()
             } else {
@@ -991,6 +985,9 @@ impl AppState {
                     model,
                 );
                 if let Some(activity) = executing {
+                    if task.current_phase() != activity.phase {
+                        row.phase_age = None;
+                    }
                     row.phase = activity.phase.clone().into();
                     row.runtime_status = macc_core::coordinator::RuntimeStatus::Running;
                 }
