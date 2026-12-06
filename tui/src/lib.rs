@@ -1318,7 +1318,7 @@ fn render_watch_screen(f: &mut Frame, state: &AppState, area: Rect) {
                         let task = w.task_id.as_deref().unwrap_or("-");
                         let age = |ts: Option<&str>| supervisor::elapsed_label(ts, now_rfc);
                         let text = format!(
-                            "{} {}  {}  {}  {}  Age {}  Phase age {}  HB {}",
+                            "{} {}  {}  {}  {}  Age {}  Phase {}  HB {}",
                             symbol,
                             w.id,
                             task,

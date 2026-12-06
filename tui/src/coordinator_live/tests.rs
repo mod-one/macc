@@ -155,7 +155,7 @@ fn live_preserves_field_order_and_stacks_full_width_panes() {
         let headings: Vec<_> = lines[list + 1].split_whitespace().collect();
         let header = headings.join(" ");
         assert!(
-            header.contains("Health Worker Task ID Status Tool Model Effort Age Phase age HB"),
+            header.contains("Health Worker Task ID Status Tool Model Effort Age Phase HB"),
             "{screen}"
         );
         assert!(buffer.content.iter().any(|c| c.symbol() == "●"
@@ -200,7 +200,7 @@ fn supervisor_selection_changes_detail_and_disables_worker_commands() {
         "Model",
         "Effort",
         "Age",
-        "Phase age",
+        "Phase",
         "HB",
     ] {
         assert!(compact.contains(label), "{compact}");

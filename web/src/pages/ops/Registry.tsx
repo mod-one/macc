@@ -149,7 +149,7 @@ const Registry: React.FC = () => {
       cell: info => elapsedLabel(info.getValue() ?? null),
     }),
     columnHelper.accessor('phaseStartedAt', {
-      header: 'Phase age',
+      header: 'Phase',
       cell: info => elapsedLabel(info.getValue() ?? null),
     }),
     columnHelper.accessor('heartbeat', {

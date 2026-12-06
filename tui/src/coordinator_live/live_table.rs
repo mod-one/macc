@@ -18,7 +18,7 @@ const HEADERS: [&str; 10] = [
     "Model",
     "Effort",
     "Age",
-    "Phase age",
+    "Phase",
     "HB",
 ];
 

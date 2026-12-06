@@ -56,7 +56,7 @@ describe('SupervisorRow', () => {
     expect(screen.getByText('validating')).toBeInTheDocument();
     expect(screen.getByText('Doing: Validation 3/5: pnpm run test')).toBeInTheDocument();
     expect(screen.getByText('Age 21m')).toBeInTheDocument();
-    expect(screen.getByText('Phase age 4m')).toBeInTheDocument();
+    expect(screen.getByText('Phase 4m')).toBeInTheDocument();
     expect(screen.getByText('HB -')).toBeInTheDocument();
     expect(screen.queryByText(/^Reason:/)).not.toBeInTheDocument();
   });
