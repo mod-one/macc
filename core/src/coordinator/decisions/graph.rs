@@ -40,6 +40,17 @@ pub(super) fn task<'a>(graph: &'a Value, id: &str) -> crate::Result<&'a Value> {
         .find(|t| t["id"].as_str() == Some(id))
         .ok_or_else(|| error(format!("Unknown task '{id}'")))
 }
+impl Plan {
+    /// Signature of each governed task, excluding mutable scheduler state.
+    pub fn repair_contracts(
+        &self,
+        ids: &[String],
+    ) -> crate::Result<std::collections::BTreeMap<String, String>> {
+        ids.iter()
+            .map(|id| Ok((id.clone(), digest(&contract(task(&self.graph, id)?)))))
+            .collect()
+    }
+}
 pub(crate) fn contract(task: &Value) -> Value {
     let mut v = task.clone();
     if let Some(o) = v.as_object_mut() {

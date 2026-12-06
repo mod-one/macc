@@ -814,7 +814,8 @@ pub fn worktree_content_tree(worktree: &Path) -> Result<String> {
     } else {
         worktree.join(index)
     };
-    let scratch = index.with_extension("content-snapshot");
+    // Dispatch, acknowledgement and supervisor evidence can inspect the same worker concurrently.
+    let scratch = index.with_extension(format!("content-snapshot-{}", uuid::Uuid::new_v4()));
     let io = |source: std::io::Error| MaccError::Io {
         path: scratch.display().to_string(),
         action: "prepare scratch index".into(),

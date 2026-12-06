@@ -130,6 +130,14 @@ pub(super) fn apply_state_transitions(
     if !is_availability_outcome(strategy) {
         clear_stale_throttle(task);
     }
+    if matches!(
+        strategy,
+        RetryStrategy::PhaseDone { .. } | RetryStrategy::Merge { .. }
+    ) {
+        task.task_runtime
+            .extra
+            .remove(crate::coordinator::repair_handoff::CANDIDATE_KEY);
+    }
     match strategy {
         RetryStrategy::Retry {
             same_worktree,

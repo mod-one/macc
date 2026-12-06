@@ -85,6 +85,15 @@ pub fn inspect_with_config(
     paths: &ProjectPaths,
     config: Option<&crate::config::CoordinatorConfig>,
 ) -> Result<Option<Incident>> {
+    inspect_with_retained_roots(paths, config, |_| Ok(vec![]))
+}
+
+/// Keep a verified publication visible while its original worker is already queued.
+pub fn inspect_with_retained_roots(
+    paths: &ProjectPaths,
+    config: Option<&crate::config::CoordinatorConfig>,
+    retained: impl FnOnce(&str) -> Result<Vec<String>>,
+) -> Result<Option<Incident>> {
     let mut storage_paths = CoordinatorStoragePaths::from_project_paths(paths);
     if let Some(registry) = config.and_then(|c| c.task_registry_file.as_ref()) {
         storage_paths.registry_json_path = paths.root.join(registry);
@@ -111,6 +120,12 @@ pub fn inspect_with_config(
     }) {
         return Ok(None);
     }
+    let retained = match &run {
+        Some(r) if matches!(r.status.as_str(), "blocked" | "failed" | "crashed") => {
+            retained(&format!("{}-{}", r.run_id, r.epoch))?
+        }
+        _ => vec![],
+    };
     let waits = crate::coordinator::wait_attribution::DecisionWaits::new(&registry);
     let tasks: Vec<_> = registry
         .tasks
@@ -119,6 +134,9 @@ pub fn inspect_with_config(
         .map(|task| waits.reported_task(task))
         .filter(|task| {
             diagnostic_candidate(task)
+                || (task.state == "todo"
+                    && retained.contains(&task.id)
+                    && !task.is_human_approval_gate())
                 || (crate::coordinator::scoped_prd::requeued(task)
                     && run.as_ref().is_some_and(|r| {
                         task.task_runtime.run_id.as_deref() == Some(r.run_id.as_str())

@@ -145,6 +145,32 @@ impl Store {
         policy: &Policy,
     ) -> crate::Result<ContextPackage> {
         let node = super::graph::task(&plan.graph, task)?;
+        let registry = registry_for_plan(&self.root, plan).ok();
+        let task_state = registry.as_ref().and_then(|r| r.find_task(task));
+        let repair = self.repair_binding(plan, task_state, attempt, phase)?;
+        if let Some(repair) = repair.as_ref().filter(|_| !policy.enabled) {
+            let mut context = ContextPackage {
+                repair: Some(repair.clone()),
+                schema_version: 5,
+                plan_id: plan.id.clone(),
+                task_id: task.to_owned(),
+                attempt_id: attempt.to_owned(),
+                phase: phase.to_owned(),
+                contract_digest: digest(&super::graph::contract(node)),
+                policy: policy.clone(),
+                graph_version: plan.graph_version,
+                decision_epoch: plan.decision_epoch,
+                plan_context: None,
+                planning: None,
+                artifacts: Vec::new(),
+                bindings: Vec::new(),
+                dependency_contracts: Default::default(),
+                plan_reconciliations: Vec::new(),
+                context_digest: String::new(),
+            };
+            context.context_digest = context_hash(&context);
+            return Ok(context);
+        }
         if node.get("decision_disposition").is_some() {
             return Err(error(
                 "DM_STALE: task was retired/quarantined by a graph decision; preserve its work",
@@ -287,6 +313,7 @@ impl Store {
             }
         }
         let mut context = ContextPackage {
+            repair,
             artifacts: evidence.into_values().collect(),
             planning: if planning_requests.is_empty() {
                 None
@@ -319,7 +346,7 @@ impl Store {
                 let mut value = plan.graph.clone();
                 value.as_object_mut().unwrap().remove("tasks");
                 value.as_object_mut().unwrap().remove("tasks_done");
-                if let Ok(registry) = registry_for_plan(&self.root, plan) {
+                if let Some(registry) = &registry {
                     if let Some(evidence) = registry
                         .find_task(task)
                         .and_then(|task| task.task_runtime.extra.get("unblock_control"))
@@ -352,6 +379,9 @@ impl Store {
     ) -> crate::Result<(ContextPackage, PathBuf)> {
         super::validate_context_identity(task, attempt, phase)?;
         let mut context = self.context(plan, task, attempt, phase, policy)?;
+        if let Some(repair) = &context.repair {
+            repair.verify_worker(worktree)?;
+        }
         if let Some(planning) = &mut context.planning {
             planning.worktree = worktree.to_string_lossy().into();
             planning.artifact_digest =
@@ -440,7 +470,19 @@ impl Store {
                 "Mandatory decision text is missing from the actual runner prompt",
             ));
         }
+        let repair_start_tree = if context.repair.is_some() {
+            let registry = registry_for_plan(&self.root, &current)?;
+            let worker = registry
+                .find_task(&context.task_id)
+                .and_then(|task| task.worktree_path())
+                .ok_or_else(|| error("No assigned worker for the verified repair"))?;
+            Some(crate::git::worktree_content_tree(Path::new(worker))?)
+        } else {
+            None
+        };
         let receipt = ContextReceipt {
+            repair_start_tree,
+            repair_ack_at: None,
             diagnostic_delivery: None,
             context_digest: context.context_digest.clone(),
             prompt_digest: digest(&prompt),
@@ -561,7 +603,11 @@ impl Store {
         receipt.diagnostic_delivery = None;
         receipt.compliance.clear();
         receipt.reviewed_commit = None;
-        let mut verification_error = if !receipt.acknowledged {
+        let mut verification_error = if context.repair.is_some() && receipt.repair_ack_at.is_none()
+        {
+            receipt.acknowledged = false;
+            Some(format!("{REPAIR_HANDOFF_CODE}: Missing start acknowledgement for the verified repair revision"))
+        } else if !receipt.acknowledged {
             let projected_acks: Vec<_> = projected_output
                 .lines()
                 .filter_map(|l| l.strip_prefix("MACC_DECISION_ACK:"))

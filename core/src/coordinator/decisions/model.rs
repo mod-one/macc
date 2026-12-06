@@ -416,6 +416,8 @@ pub struct Patch {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ContextPackage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<super::RepairBinding>,
     /// Contains bytes only for artifacts explicitly released by an operator.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<EvidenceArtifact>,
@@ -444,6 +446,10 @@ pub struct ContextPackage {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ContextReceipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_ack_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_start_tree: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic_delivery: Option<super::DiagnosticDelivery>,
     pub context_digest: String,

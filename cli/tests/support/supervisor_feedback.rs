@@ -106,9 +106,9 @@ case "$1" in
  *"Diagnose first"*) printf '%s' '{"summary":"defect.txt is broken; repair it","repairable":true,"task_ids":["ROOT"]}' > .macc/supervisor-diagnosis.json ;;
  *"Independently verify"*) printf 'verification\n' >> "$log"
    if test "$(cat defect.txt)" = fixed; then
-     printf '%s' '{"verified":true,"explanation":"defect corrected"}' > .macc/supervisor-verification.json
+     printf '%s' '{"candidate_verdict":"verified","explanation":"defect corrected"}' > .macc/supervisor-verification.json
    else
-     printf '%s' '{"verified":false,"explanation":"defect.txt is only partial; write fixed"}' > .macc/supervisor-verification.json
+     printf '%s' '{"candidate_verdict":"defective","explanation":"defect.txt is only partial; write fixed"}' > .macc/supervisor-verification.json
    fi ;;
  *"authorized MACC supervisor repair agent"*) printf 'repair\n' >> "$log"
    case "$1" in
@@ -165,7 +165,7 @@ set -eu
 log="$(dirname "$0")/calls.log"
 case "$1" in
  *"Diagnose first"*) printf '%s' '{"summary":"defect.txt is broken; repair it","repairable":true,"task_ids":["ROOT"]}' > .macc/supervisor-diagnosis.json ;;
- *"Independently verify"*) printf '%s' '{"verified":false,"requires_human":true,"explanation":"the repair reverses a deliberate access rule"}' > .macc/supervisor-verification.json ;;
+ *"Independently verify"*) printf '%s' '{"candidate_verdict":"needs_decision","explanation":"the repair reverses a deliberate access rule"}' > .macc/supervisor-verification.json ;;
  *"authorized MACC supervisor repair agent"*) printf 'repair\n' >> "$log"; printf 'fixed\n' > defect.txt ;;
  *) exit 9 ;;
 esac

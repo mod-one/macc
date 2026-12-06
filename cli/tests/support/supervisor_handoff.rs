@@ -193,3 +193,205 @@ fn supervisor_deletes_merged_repair_branches_by_default() {
     });
     drop(supervisor);
 }
+
+#[test]
+fn publication_wait_and_worker_start_ack_use_the_same_verified_candidate() {
+    use macc_core::coordinator::decisions as dm;
+    let tmp = fixture(false);
+    let root = tmp.path();
+    edit_config(root,"    reference_branch: master","    reference_branch: master\n    prd_file: prd.json\n    decisions:\n      enabled: true\n      human_question_min_risk: low");
+    edit_config(
+        root,
+        "    tool: fake",
+        "    tool: fake\n    auto_restart: false\n    max_repair_rounds: 1",
+    );
+    std::fs::write(
+        root.join("prd.json"),
+        r#"{"tasks":[{"id":"ROOT","title":"Repair prerequisite","dependencies":[]}]}"#,
+    )
+    .unwrap();
+    git(root, &["commit", "-am", "Bind task plan"]);
+    let worker = attach_worker(root);
+    let old = git_out(root, &["rev-parse", "HEAD"]);
+    let _supervisor = start(root);
+    let waiting = settled(root, "awaiting_approval");
+    let commit = waiting["intervention"]["commit"].as_str().unwrap();
+    assert_eq!(git_out(root, &["rev-parse", "HEAD"]), old);
+    assert_eq!(git_out(&worker, &["rev-parse", "HEAD"]), old);
+    let (mut store, plan) = dm::active_plan(root).unwrap();
+    let policy = dm::policy(root).unwrap();
+    let d = store
+        .decisions(&plan.id)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.request.idempotency_key.contains(commit))
+        .unwrap();
+    assert_eq!(d.status, "pending_human");
+    // Operators can have requeued a retained worker by the time publication is approved.
+    let paths = ProjectPaths::from_root(root);
+    let db = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+    let mut snapshot = db.load_snapshot().unwrap();
+    snapshot.registry.find_task_mut("ROOT").unwrap().state = "todo".into();
+    db.save_snapshot(&snapshot).unwrap();
+    std::fs::write(root.join("parallel.txt"), "separate delivery").unwrap();
+    git(root, &["add", "parallel.txt"]);
+    git(root, &["commit", "-qm", "Independent delivery"]);
+    store
+        .answer_structured(
+            &d.id,
+            d.version,
+            "Publish this verified version",
+            Some(format!("publish-{commit}")),
+            "Operator",
+            false,
+            &policy,
+        )
+        .unwrap();
+    let deferred = settled(root, "integration_deferred");
+    assert_eq!(deferred["intervention"]["commit"], commit);
+    assert_eq!(git_out(root, &["show", "HEAD:defect.txt"]), "broken");
+    git(root, &["merge", "--no-edit", commit]);
+    let integrated = settled(root, "repair_integrated");
+    assert_eq!(integrated["intervention"]["commit"], commit);
+    assert_eq!(integrated["intervention"]["repair_rounds"], 1);
+    assert_eq!(git_out(&worker, &["show", "HEAD:defect.txt"]), "fixed");
+    assert!(worker.join("pending.txt").exists());
+    let (unack, _) = store
+        .issue(&plan, "ROOT", "no-start-ack", "dev", &worker, &policy)
+        .unwrap();
+    store
+        .issued(&plan.id, "no-start-ack", "dev", &unack.render(), &policy)
+        .unwrap();
+    assert!(store
+        .complete(
+            &plan.id,
+            "no-start-ack",
+            "dev",
+            &format!("MACC_DECISION_ACK: {}", unack.context_digest),
+            &policy
+        )
+        .is_err());
+    let (ctx, _) = store
+        .issue(&plan, "ROOT", "fresh-attempt", "dev", &worker, &policy)
+        .unwrap();
+    assert_eq!(ctx.repair.as_ref().unwrap().candidate, commit);
+    assert!(ctx.render().contains("decisions acknowledge-repair"));
+    store
+        .issued(&plan.id, "fresh-attempt", "dev", &ctx.render(), &policy)
+        .unwrap();
+    assert!(store
+        .acknowledge_repair_start(&plan.id, "fresh-attempt", "dev", "wrong-digest")
+        .is_err());
+    std::fs::write(worker.join("defect.txt"), "stale").unwrap();
+    assert!(store
+        .acknowledge_repair_start(&plan.id, "fresh-attempt", "dev", &ctx.context_digest)
+        .is_err());
+    git(&worker, &["restore", "--", "defect.txt"]);
+    std::fs::write(
+        worker.join("premature.txt"),
+        "work started before acknowledgement",
+    )
+    .unwrap();
+    assert!(store
+        .acknowledge_repair_start(&plan.id, "fresh-attempt", "dev", &ctx.context_digest)
+        .is_err());
+    std::fs::remove_file(worker.join("premature.txt")).unwrap();
+    store
+        .acknowledge_repair_start(&plan.id, "fresh-attempt", "dev", &ctx.context_digest)
+        .unwrap();
+    let receipt = store
+        .complete(
+            &plan.id,
+            "fresh-attempt",
+            "dev",
+            &format!("MACC_DECISION_ACK: {}", ctx.context_digest),
+            &policy,
+        )
+        .unwrap();
+    assert!(receipt.repair_ack_at.is_some() && receipt.acknowledged);
+}
+
+#[test]
+fn disabled_decision_policy_still_delivers_and_checks_the_worker_handoff() {
+    use macc_core::coordinator::decisions as dm;
+    let tmp = fixture(false);
+    let root = tmp.path();
+    edit_config(
+        root,
+        "    tool: fake",
+        "    tool: fake\n    auto_restart: false",
+    );
+    std::fs::write(
+        root.join("prd.json"),
+        r#"{"tasks":[{"id":"ROOT","title":"Repair prerequisite","dependencies":[]}]}"#,
+    )
+    .unwrap();
+    git(root, &["commit", "-am", "Bind task plan"]);
+    let worker = attach_worker(root);
+    let _supervisor = start(root);
+    let report = settled(root, "repair_integrated");
+    let (context, _) = dm::prepare_context(root, "ROOT", "dev", &worker, "resumed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        context.repair.as_ref().unwrap().candidate,
+        report["intervention"]["commit"]
+    );
+    assert!(!context.policy.enabled);
+    assert!(!context.render().contains("decisions request"));
+    let prompt = worker.join(".macc/prompt.txt");
+    std::fs::write(&prompt, context.render()).unwrap();
+    let command = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_macc"))
+            .current_dir(&worker)
+            .env("MACC_DECISION_ROOT", root)
+            .env("MACC_DECISION_PLAN", &context.plan_id)
+            .env("MACC_DECISION_ATTEMPT", "resumed")
+            .env("MACC_DECISION_PHASE", "dev")
+            .arg("decisions")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        vec!["receipt", "--prompt-file", prompt.to_str().unwrap()],
+        vec!["acknowledge-repair", &context.context_digest],
+    ] {
+        let out = command(&args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // A failed launch in the next coordinator epoch still owns this same
+    // publication. Recover its handoff without invoking repair or verification.
+    let paths = ProjectPaths::from_root(root);
+    let db = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+    let mut snapshot = db.load_snapshot().unwrap();
+    let task = snapshot.registry.find_task_mut("ROOT").unwrap();
+    task.state = "blocked".into();
+    task.task_runtime.last_error = Some(format!(
+        "{}: worker revision changed",
+        dm::REPAIR_HANDOFF_CODE
+    ));
+    db.save_snapshot(&snapshot).unwrap();
+    let mut run = db.get_latest_coordinator_run().unwrap().unwrap();
+    run.epoch += 1;
+    db.upsert_coordinator_run(&run).unwrap();
+    wait_for(|| {
+        super::report(root).is_some_and(|r| {
+            r["intervention"]["incident"]["epoch"] == run.epoch
+                && r["intervention"]["status"] == "repair_integrated"
+        })
+    });
+    let resumed = super::report(root).unwrap();
+    assert_eq!(
+        resumed["intervention"]["commit"],
+        context.repair.as_ref().unwrap().candidate
+    );
+    let log = Path::new(resumed["intervention"]["log_dir"].as_str().unwrap());
+    assert!(!log.join("repair-prompt.txt").exists());
+    assert!(!log.join("verification-prompt.txt").exists());
+    assert!(dm::active_plan(root).is_err());
+}

@@ -188,6 +188,10 @@ pub enum Action {
         #[arg(long)]
         render: bool,
     },
+    /// Confirm delivery of the exact supervisor repair before beginning retained work
+    AcknowledgeRepair {
+        digest: String,
+    },
     /// Read a bounded page of an exact plan/prerequisite source pinned to this invocation
     ContextSource {
         #[arg(long, conflicts_with = "plan", required_unless_present = "plan")]
@@ -513,6 +517,27 @@ fn execute(root: &Path, action: &Action) -> Result<Value> {
         macc_core::prd_queue::revocation_plan(root, id)?
     } else if let Action::Show { id } | Action::Revise { id, .. } = action {
         macc_core::prd_queue::decision_plan(root, id)?
+    } else if matches!(
+        action,
+        Action::Receipt { .. }
+            | Action::Complete { .. }
+            | Action::Context { .. }
+            | Action::AcknowledgeRepair { .. }
+    ) && !dm::policy(root)?.enabled
+    {
+        let store = dm::Store::open(root)?;
+        let plan = store.plan(&env("MACC_DECISION_PLAN")?)?;
+        let context = store.read_context(
+            &plan.id,
+            &env("MACC_DECISION_ATTEMPT")?,
+            &env("MACC_DECISION_PHASE")?,
+        )?;
+        if context.policy.enabled || context.repair.is_none() {
+            return Err(dm::error(
+                "Disabled decision management permits only the issued repair handoff",
+            ));
+        }
+        (store, plan)
     } else if matches!(
         action,
         Action::Show { .. }
@@ -1225,6 +1250,18 @@ fn execute(root: &Path, action: &Action) -> Result<Value> {
             Ok(json!(applied))
         }
         Action::ContextBudget { .. } => unreachable!("handled before active context dispatch"),
+        Action::AcknowledgeRepair { digest } => {
+            if env("MACC_DECISION_PLAN")? != plan.id {
+                return Err(dm::error("Repair acknowledgement requires the active plan"));
+            }
+            store.acknowledge_repair_start(
+                &plan.id,
+                &env("MACC_DECISION_ATTEMPT")?,
+                &env("MACC_DECISION_PHASE")?,
+                digest,
+            )?;
+            Ok(json!({"acknowledged":true,"context_digest":digest}))
+        }
         Action::ContextSource {
             dependency,
             pointer,

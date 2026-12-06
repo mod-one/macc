@@ -80,8 +80,8 @@ fn human_gate_wins_over_contradictory_verification_acceptance() {
     let root = temp.path();
     let script = root.join(".macc/fake-agent.sh");
     let text = std::fs::read_to_string(&script).unwrap().replace(
-        "\"verified\":true",
-        "\"verified\":true,\"requires_human\":true",
+        "\"candidate_verdict\":\"verified\"",
+        "\"candidate_verdict\":\"verified\",\"requires_human\":true",
     );
     std::fs::write(script, text).unwrap();
     let head = git_out(root, &["rev-parse", "HEAD"]);
@@ -90,7 +90,7 @@ fn human_gate_wins_over_contradictory_verification_acceptance() {
     assert!(r["intervention"]["detail"]
         .as_str()
         .unwrap()
-        .contains("human decision"));
+        .contains("unknown field"));
     assert_eq!(git_out(root, &["rev-parse", "HEAD"]), head);
     assert!(r["intervention"]["restart_pid"].is_null());
     drop(supervisor);

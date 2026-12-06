@@ -58,10 +58,10 @@ set -eu
 case "$1" in
  *"Diagnose first"*) printf '%s' '{{"summary":"defect.txt is broken; repair it","repairable":true,"task_ids":["ROOT"],"macc_findings":["Normalized logs masked the precondition"]}}' > .macc/supervisor-diagnosis.json ;;
  *"authorized MACC supervisor repair agent"*) printf 'fixed\n' > defect.txt ;;
- *"Independently verify"*) printf '%s' '{{"verified":{},"explanation":"fixture root corrected and regression command passed"}}' > .macc/supervisor-verification.json ;;
+ *"Independently verify"*) printf '%s' '{{"candidate_verdict":"{}","explanation":"fixture root corrected and regression command passed"}}' > .macc/supervisor-verification.json ;;
  *) exit 9 ;;
 esac
-"#,if reject{"false"}else{"true"})).unwrap();
+"#,if reject{"defective"}else{"verified"})).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(root.join(".macc/tools.d/fake.tool.yaml"),format!("api_version: v1\nid: fake\ndisplay_name: Fake\nfields: []\nperformer:\n  command: {}\n  runner: unused\n  args: []\n  prompt:\n    mode: arg\n",script.display())).unwrap();

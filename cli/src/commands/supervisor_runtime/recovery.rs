@@ -1,8 +1,8 @@
-use super::io;
 use super::repair;
 use super::report::{write_json, Intervention};
 use super::task_requeue::requeue;
 use super::tool;
+use super::{candidate::Candidate, io};
 use macc_core::config::CanonicalConfig;
 use macc_core::supervisor::{incident, SupervisorConfig};
 use macc_core::{MaccError, ProjectPaths, Result};
@@ -18,7 +18,7 @@ pub(super) async fn intervene(
     lock: &macc_core::fs_lock::AdvisoryLock,
     restart_allowed: bool,
 ) -> Result<()> {
-    let current = incident::inspect_with_config(paths, canonical.automation.coordinator.as_ref())?
+    let current = super::candidate::inspect(paths, canonical.automation.coordinator.as_ref())?
         .ok_or_else(|| {
             MaccError::Validation("Coordinator incident changed before intervention".into())
         })?;
@@ -63,6 +63,9 @@ pub(super) async fn intervene(
         let detail = diagnosis.summary.clone();
         report.diagnosis = Some(diagnosis);
         return Err(MaccError::Validation(detail));
+    }
+    if let Some(candidate) = Candidate::for_incident(&paths.root, &report.incident)? {
+        return deliver(paths, canonical, report, &progress, lock, candidate).await;
     }
     let publications = macc_core::coordinator::decisions::recover_target_publications(&paths.root)?;
     let mut candidates = report
@@ -330,8 +333,9 @@ pub(super) async fn intervene(
         return Err(MaccError::Validation("Native source prerequisite recovery requires independent AI verification; no external decision will be cleared by tests alone".into()));
     }
     report.validation = repair::validation_commands(&paths.root, config)?;
+    let scope = super::candidate::Scope::capture(&paths.root, &diagnosis.task_ids)?;
     let proof = repair::fix(&agent, &progress, &worktree, &diagnosis, report).await?;
-    report.detail = format!(
+    let proof = format!(
         "{proof}; tests={}; AI verification={}",
         if config.tests_enabled {
             "enabled"
@@ -344,38 +348,100 @@ pub(super) async fn intervene(
             "skipped by configuration"
         }
     );
-    let destination = target.branch.as_deref().unwrap_or("the project HEAD");
+    let candidate = Candidate::retain(
+        &paths.root,
+        &target,
+        report,
+        proof,
+        source_repair_refs,
+        scope,
+        config,
+    )?;
+    deliver(paths, canonical, report, &progress, lock, candidate).await
+}
+
+async fn deliver(
+    paths: &ProjectPaths,
+    canonical: &CanonicalConfig,
+    report: &mut Intervention,
+    progress: &super::report::Progress<'_>,
+    lock: &macc_core::fs_lock::AdvisoryLock,
+    mut candidate: Candidate,
+) -> Result<()> {
+    let config = progress.config;
+    report.repair_rounds = candidate.rounds;
+    report.validation = candidate.validation.clone();
+    report.preexisting_failures = candidate.preexisting.clone();
+    report.diagnosis = Some(candidate.diagnosis.clone());
+    report.commit = Some(candidate.commit.clone());
+    report.worktree = candidate
+        .owns_worktree()
+        .then(|| candidate.worktree.clone());
+    report.target_branch = candidate.branch.clone();
+    report.repair_evidence = Some(candidate.source.clone());
+    report.detail = candidate.proof.clone();
+    ensure_not_stopped(paths)?;
+    if let Err(e) = candidate.check(&paths.root, config) {
+        report.status = "integration_deferred".into();
+        report.detail = e.to_string();
+        return Ok(());
+    }
     progress.enter(
         report,
         "integrating",
-        format!("Committing the repair and publishing it to {destination}"),
+        "Checking publication authority for the verified candidate",
     )?;
-    ensure_not_stopped(paths)?;
-    report.commit = Some(repair::integrate(
-        &paths.root,
-        &worktree,
-        &target,
-        &report.incident,
-        report.repair_evidence.as_ref().ok_or_else(|| {
-            MaccError::Validation("Missing native verified repair source snapshot".into())
-        })?,
-    )?);
+    let authorization = if candidate.was_published() {
+        None
+    } else {
+        Some(match candidate.authorize(&paths.root) {
+            Ok(super::candidate::Authority::Granted(authority, guard)) => (authority, guard),
+            Ok(super::candidate::Authority::Waiting(reason)) => {
+                report.status = "awaiting_approval".into();
+                report.detail = reason;
+                return Ok(());
+            }
+            Err(e) => {
+                report.status = "integration_deferred".into();
+                report.detail = e.to_string();
+                return Ok(());
+            }
+        })
+    };
+    if let Some((authority, _)) = &authorization {
+        write_json(&progress.dir.join("publication-authority.json"), authority)?;
+    }
+    let target = super::workspace::target(&paths.root, canonical.automation.coordinator.as_ref())?;
+    if let Err(e) = candidate.publish(&paths.root, &target) {
+        report.status = "integration_deferred".into();
+        report.detail = e.to_string();
+        return Ok(());
+    }
+    if let Some((authority, _guard)) = authorization {
+        candidate.record_publication(&paths.root, authority)?;
+    }
     progress.enter(
         report,
         "requeuing",
-        format!("Requeuing {}", diagnosis.task_ids.join(", ")),
+        "Checking verified files and reconciling retained workers",
     )?;
     ensure_not_stopped(paths)?;
-    if !source_repair_refs.is_empty() {
-        let mut store = macc_core::coordinator::decisions::Store::open(&paths.root)?;
-        store.complete_source_repairs(
-            &source_repair_refs,
-            &target.base,
-            report.commit.as_deref().expect("published repair"),
-            &proof,
-        )?;
+    let handoff = (|| -> Result<()> {
+        if !candidate.decisions.is_empty() {
+            macc_core::coordinator::decisions::Store::open(&paths.root)?.complete_source_repairs(
+                &candidate.decisions,
+                &candidate.base,
+                &candidate.commit,
+                &candidate.proof,
+            )?;
+        }
+        super::task_requeue::resume_published(paths, canonical, &candidate)
+    })();
+    if let Err(e) = handoff {
+        report.status = "resume_pending".into();
+        report.detail = e.to_string();
+        return Ok(());
     }
-    requeue(paths, canonical, &diagnosis.task_ids, &report.detail)?;
     if !config.auto_restart {
         report.status = "repair_integrated".into();
         report.next_action = Some("Repair integrated and retained work reconciled. Automatic restart is disabled; start `macc coordinator run` when ready.".into());
@@ -386,7 +452,12 @@ pub(super) async fn intervene(
         )?;
         return Ok(());
     }
-    restart(paths, canonical, report, lock, &progress).await
+    if let Err(e) = restart(paths, canonical, report, lock, progress).await {
+        ensure_not_stopped(paths)?;
+        report.status = "resume_pending".into();
+        report.detail = e.to_string();
+    }
+    Ok(())
 }
 
 /// Recovery without a source repair: requeue the incident's roots (tasks

@@ -288,13 +288,38 @@ pub fn prepare_context(
     worktree: &Path,
     attempt: &str,
 ) -> Result<Option<(ContextPackage, PathBuf)>> {
+    let mut registry = registry(root)?;
+    let repair = registry
+        .find_task(task_id)
+        .map(RepairBinding::from_task)
+        .transpose()?
+        .flatten();
     let p = policy(root)?;
-    if !p.enabled {
+    if !p.enabled && repair.is_none() {
         return Ok(None);
     }
     validate_context_identity(task_id, attempt, phase)?;
-    let (mut store, plan) = active_plan(root)?;
+    let (mut store, plan) = if p.enabled {
+        active_plan(root)?
+    } else {
+        // Only register the task's PRD to issue its handoff receipt. Do not
+        // import, project or enable decision requests for this project.
+        let config =
+            crate::load_canonical_config(&crate::ProjectPaths::from_root(root).config_path)?;
+        let coordinator = config.automation.coordinator.as_ref();
+        let prd = crate::prd_queue::active_path(root, coordinator, None)?;
+        let reference =
+            crate::config::CoordinatorConfigResolved::resolve(coordinator).reference_branch;
+        let mut store = Store::open(root)?;
+        let plan = store.ensure_plan(root, &prd, &reference, &registry)?;
+        (store, plan)
+    };
     let context = store.context(&plan, task_id, attempt, phase, &p)?;
+    if context.repair != repair {
+        return Err(error(
+            "DM_STALE: decision plan differs from the active worker repair binding",
+        ));
+    }
     let semantic_digest = digest(&json!([
         context.contract_digest,
         context.bindings,
@@ -303,7 +328,10 @@ pub fn prepare_context(
         context.dependency_contracts,
         context.artifacts
     ]));
-    let mut registry = registry(root)?;
+    let semantic_digest = repair
+        .as_ref()
+        .map(|r| digest(&json!([semantic_digest, r])))
+        .unwrap_or(semantic_digest);
     if registry
         .find_task(task_id)
         .and_then(|t| t.task_runtime.extra.get("decision_bindings_digest"))
@@ -343,7 +371,7 @@ pub fn prepare_context(
     )?;
     Ok(Some(issued))
 }
-fn blocks_task(status: &str) -> bool {
+pub(super) fn blocks_task(status: &str) -> bool {
     matches!(
         status,
         "pending_human"

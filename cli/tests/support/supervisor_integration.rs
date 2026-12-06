@@ -137,31 +137,24 @@ fn unrelated_local_changes_no_longer_block_and_overlapping_ones_are_preserved() 
     std::fs::write(root.join("notes.txt"), "scratch\n").unwrap();
     std::fs::write(root.join("defect.txt"), "operator edit\n").unwrap();
     let supervisor = start(root);
-    let r = settled(root, "escalated");
-    let detail = r["intervention"]["detail"].as_str().unwrap();
-    assert!(detail.contains("integration deferred"), "{detail}");
-    assert!(r["intervention"]["next_action"]
-        .as_str()
-        .unwrap()
-        .contains("Commit or stash"));
+    let r = settled(root, "integration_deferred");
+    let candidate = r["intervention"]["commit"].as_str().unwrap();
+    assert_eq!(
+        git_out(root, &["show", &format!("{candidate}:defect.txt")]),
+        "fixed"
+    );
     assert_eq!(
         std::fs::read_to_string(root.join("defect.txt")).unwrap(),
         "operator edit\n"
     );
     assert_eq!(git_out(root, &["show", "master:defect.txt"]), "broken");
-    // The verified repair stays staged on its base for the next attempt.
-    let slot = Path::new(r["intervention"]["worktree"].as_str().unwrap());
-    assert_eq!(
-        git_out(slot, &["rev-parse", "HEAD"]),
-        git_out(root, &["rev-parse", "master"])
-    );
-    assert_eq!(
-        git_out(slot, &["diff", "--cached", "--name-only"]),
-        "defect.txt"
-    );
     // Removing the overlap is new evidence: the same slot is integrated.
     git(root, &["checkout", "--", "defect.txt"]);
     let r = settled(root, "recovered");
+    assert_eq!(r["intervention"]["commit"], candidate);
+    let resumed = Path::new(r["intervention"]["log_dir"].as_str().unwrap());
+    assert!(!resumed.join("repair-prompt.txt").exists());
+    assert!(!resumed.join("verification-prompt.txt").exists());
     assert_eq!(
         std::fs::read_to_string(root.join("defect.txt")).unwrap(),
         "fixed\n"
@@ -186,9 +179,10 @@ fn explicit_retry_rediagnoses_in_a_slot_that_still_holds_the_repair() {
     let script = root.join(".macc/fake-agent.sh");
     std::fs::write(
         &script,
-        std::fs::read_to_string(&script)
-            .unwrap()
-            .replace("\"verified\":false", "\"verified\":true"),
+        std::fs::read_to_string(&script).unwrap().replace(
+            "\"candidate_verdict\":\"defective\"",
+            "\"candidate_verdict\":\"verified\"",
+        ),
     )
     .unwrap();
     let supervisor = Supervisor(

@@ -31,96 +31,131 @@ pub(super) fn validate_source_path(path: &str) -> crate::Result<()> {
     }
     Ok(())
 }
+/// Immutable publication subject for the final native authority check.
+pub struct RepairPublication<'a> {
+    pub plan_id: &'a str,
+    pub tasks: &'a [String],
+    pub changed: &'a [String],
+    pub commit: &'a str,
+}
+
 impl Store {
-    /// No CLI command exposes this authority to a performer. Called by the
-    /// stopped supervisor only after independent verification and publication.
-    pub fn complete_source_repairs(
-        &mut self,
+    /// Recheck native authority while holding the same fence as an answer or revocation.
+    /// The caller holds the returned guard until the Git compare-and-swap completes.
+    pub fn repair_publication_guard(
+        &self,
+        subject: RepairPublication<'_>,
+        approvals: &[DecisionRef],
+        sources: &[DecisionRef],
+        expected_policy: &Policy,
+    ) -> crate::Result<crate::fs_lock::AdvisoryLock> {
+        let RepairPublication {
+            plan_id,
+            tasks,
+            changed,
+            commit,
+        } = subject;
+        let guard = self.mutation_lock()?;
+        let current = policy(&self.root)?;
+        if &current != expected_policy || !current.enabled {
+            return Err(error(
+                "Publication policy changed; recheck candidate authority",
+            ));
+        }
+        let plan = self.plan(plan_id)?;
+        if approvals.len() != tasks.len() {
+            return Err(error("Missing task publication authority"));
+        }
+        let option = format!("publish-{commit}");
+        for (reference, task) in approvals.iter().zip(tasks) {
+            let d = self.decision(&reference.id)?;
+            self.verify_human_binding(&d, &current)?;
+            if d.plan_id != plan.id
+                || d.request.task_id != *task
+                || d.version != reference.version
+                || d.status != "resolved"
+                || d.subject_digest
+                    != digest(&super::graph::contract(super::graph::task(
+                        &plan.graph,
+                        task,
+                    )?))
+                || !d.resolution.as_ref().is_some_and(|r| {
+                    !r.advisory
+                        && r.conditions.is_empty()
+                        && r.selected_option_id.as_deref() == Some(option.as_str())
+                })
+            {
+                return Err(error(format!(
+                    "Publication decision {} no longer authorizes {commit}",
+                    d.id
+                )));
+            }
+        }
+        for d in self.applicable_decisions(&plan)? {
+            if !super::runtime::blocks_task(&d.status)
+                || sources
+                    .iter()
+                    .any(|r| r.id == d.id && r.version == d.version)
+                || self.project_instruction_reconciled_for_plan(&d, &plan)?
+            {
+                continue;
+            }
+            for task in tasks {
+                if self.decision_applies(&plan, &d, task)? {
+                    return Err(error(format!(
+                        "Publication awaits decision {} v{} ({})",
+                        d.id, d.version, d.status
+                    )));
+                }
+            }
+        }
+        if !sources.is_empty() {
+            self.authorize_source_repairs(sources, changed, commit)?;
+        }
+        Ok(guard)
+    }
+    /// Check the same decision scope and governance rules before moving a Git ref.
+    fn authorize_source_repairs(
+        &self,
         refs: &[DecisionRef],
-        base: &str,
+        changed: &[String],
         commit: &str,
-        proof: &str,
-    ) -> crate::Result<Vec<String>> {
-        let _controller = controller_lock(&self.root)?;
-        let ownership = crate::process_ownership::OwnershipStore::load(&self.root)?;
-        if ownership.records.iter().any(|record| {
-            record.process.kind == crate::process_ownership::ProcessKind::Coordinator
-                && record
-                    .process
-                    .pid
-                    .is_some_and(|pid| crate::coordinator::helpers::is_pid_running(pid as i64))
-        }) {
-            return Err(error(
-                "Stop the coordinator before reconciling a supervised source repair",
-            ));
-        }
-        let _lock = self.mutation_lock()?;
-        let p = policy(&self.root)?;
-        if !p.enabled
-            || p.human_question_min_risk != Consultation::NeverAsk
-            || proof.trim().is_empty()
-        {
-            return Err(error(
-                "Source recovery requires explicit never_ask delegation and verified evidence",
-            ));
-        }
-        if ![base, commit]
-            .iter()
-            .all(|id| id.len() == 40 && id.bytes().all(|c| c.is_ascii_hexdigit()))
-            || base == commit
-        {
-            return Err(error("Source recovery requires distinct exact Git commits"));
-        }
-        let ancestry = crate::git::run_git_output_mapped(
-            &self.root,
-            &["merge-base", "--is-ancestor", base, commit],
-            "verify repair ancestry",
-        )?;
-        if !ancestry.status.success() {
-            return Err(error("Repair is not descended from its reviewed base"));
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        let output = crate::git::run_git_output_mapped(
-            &self.root,
-            &["diff", "--name-only", base, commit],
-            "inspect published source repair",
-        )?;
-        if !output.status.success() {
-            return Err(error("Cannot verify published repair diff"));
-        }
-        let changed =
-            String::from_utf8(output.stdout).map_err(|_| error("Non UTF-8 repair paths"))?;
+    ) -> crate::Result<()> {
         let config =
             crate::load_canonical_config(&crate::ProjectPaths::from_root(&self.root).config_path)?;
-        let supervisor = config
-            .automation
-            .supervisor
-            .as_ref()
-            .cloned()
-            .unwrap_or_default();
-        if !supervisor.repair_enabled || !supervisor.ai_verification_enabled {
-            return Err(error("Source recovery is not authorized without enabled repair and independent verification"));
+        let p = policy(&self.root)?;
+        if !p.enabled || p.human_question_min_risk != Consultation::NeverAsk {
+            return Err(error("Source recovery requires current native delegation"));
         }
-        let reference = crate::config::CoordinatorConfigResolved::resolve(
-            config.automation.coordinator.as_ref(),
-        )
-        .reference_branch;
-        let published = crate::git::run_git_output_mapped(
-            &self.root,
-            &["merge-base", "--is-ancestor", commit, &reference],
-            "verify published supervisor repair",
-        )?;
-        if !published.status.success() {
-            return Err(error(
-                "Source repair is not published to the reference branch",
-            ));
-        }
+        self.check_source_repair_authority(refs, changed, &p, &config, commit)?;
+        Ok(())
+    }
+
+    fn check_source_repair_authority(
+        &self,
+        refs: &[DecisionRef],
+        changed: &[String],
+        p: &Policy,
+        config: &crate::config::CanonicalConfig,
+        commit: &str,
+    ) -> crate::Result<Vec<Decision>> {
+        let mut seen = std::collections::BTreeSet::new();
         let mut decisions = vec![];
         for reference in refs {
             if !seen.insert(&reference.id) {
                 return Err(error("Duplicate source recovery decision"));
             }
             let d = self.decision(&reference.id)?;
+            if d.status == "resolved"
+                && d.version == reference.version + 1
+                && d.resolution.as_ref().is_some_and(|r| {
+                    r.origin == "supervisor_source_repair"
+                        && r.source_revision.as_deref() == Some(commit)
+                        && r.answered_version == Some(reference.version)
+                })
+            {
+                continue;
+            }
             if d.version != reference.version
                 || d.status != "blocked_external"
                 || d.request.kind != "intervention"
@@ -161,7 +196,7 @@ impl Store {
             }
             let mut authority = d.request.clone();
             authority.kind = "question".into();
-            let triage = self.triage(&plan, &mut authority, &p)?;
+            let triage = self.triage(&plan, &mut authority, p)?;
             if triage.mandatory || !triage.report.missing_sources.is_empty() {
                 return Err(error(
                     "Current governance requires separate authority or evidence",
@@ -178,7 +213,7 @@ impl Store {
                     "External actions cannot be satisfied by a source repair",
                 ));
             }
-            let mut protected = crate::collect_context_targets(&self.root, &config);
+            let mut protected = crate::collect_context_targets(&self.root, config);
             protected.push(plan.source.clone());
             if let Some(coordinator) = &config.automation.coordinator {
                 protected.extend(coordinator.prd_files.iter().cloned());
@@ -198,7 +233,7 @@ impl Store {
                     return Err(error(format!("Source recovery scope includes a configured context or task contract: {path}")));
                 }
                 if !changed
-                    .lines()
+                    .iter()
                     .any(|c| c == path || c.starts_with(&format!("{path}/")))
                 {
                     return Err(error(format!("No published repair evidence for {path}")));
@@ -206,6 +241,95 @@ impl Store {
             }
             decisions.push(d);
         }
+        Ok(decisions)
+    }
+    /// No CLI command exposes this authority to a performer. Called by the
+    /// stopped supervisor only after independent verification and publication.
+    pub fn complete_source_repairs(
+        &mut self,
+        refs: &[DecisionRef],
+        base: &str,
+        commit: &str,
+        proof: &str,
+    ) -> crate::Result<Vec<String>> {
+        let _controller = controller_lock(&self.root)?;
+        let ownership = crate::process_ownership::OwnershipStore::load(&self.root)?;
+        if ownership.records.iter().any(|record| {
+            record.process.kind == crate::process_ownership::ProcessKind::Coordinator
+                && record
+                    .process
+                    .pid
+                    .is_some_and(|pid| crate::coordinator::helpers::is_pid_running(pid as i64))
+        }) {
+            return Err(error(
+                "Stop the coordinator before reconciling a supervised source repair",
+            ));
+        }
+        let _lock = self.mutation_lock()?;
+        let p = policy(&self.root)?;
+        if !p.enabled
+            || p.human_question_min_risk != Consultation::NeverAsk
+            || proof.trim().is_empty()
+        {
+            return Err(error(
+                "Source recovery requires explicit never_ask delegation and verified evidence",
+            ));
+        }
+        if ![base, commit]
+            .iter()
+            .all(|id| matches!(id.len(), 40 | 64) && id.bytes().all(|c| c.is_ascii_hexdigit()))
+            || base == commit
+        {
+            return Err(error("Source recovery requires distinct exact Git commits"));
+        }
+        let ancestry = crate::git::run_git_output_mapped(
+            &self.root,
+            &["merge-base", "--is-ancestor", base, commit],
+            "verify repair ancestry",
+        )?;
+        if !ancestry.status.success() {
+            return Err(error("Repair is not descended from its reviewed base"));
+        }
+        let output = crate::git::run_git_output_mapped(
+            &self.root,
+            &["diff", "--no-renames", "--name-only", "-z", base, commit],
+            "inspect published source repair",
+        )?;
+        if !output.status.success() {
+            return Err(error("Cannot verify published repair diff"));
+        }
+        let changed =
+            String::from_utf8(output.stdout).map_err(|_| error("Non UTF-8 repair paths"))?;
+        let config =
+            crate::load_canonical_config(&crate::ProjectPaths::from_root(&self.root).config_path)?;
+        let supervisor = config
+            .automation
+            .supervisor
+            .as_ref()
+            .cloned()
+            .unwrap_or_default();
+        if !supervisor.repair_enabled || !supervisor.ai_verification_enabled {
+            return Err(error("Source recovery is not authorized without enabled repair and independent verification"));
+        }
+        let reference = crate::config::CoordinatorConfigResolved::resolve(
+            config.automation.coordinator.as_ref(),
+        )
+        .reference_branch;
+        let published = crate::git::run_git_output_mapped(
+            &self.root,
+            &["merge-base", "--is-ancestor", commit, &reference],
+            "verify published supervisor repair",
+        )?;
+        if !published.status.success() {
+            return Err(error(
+                "Source repair is not published to the reference branch",
+            ));
+        }
+        let changed = changed
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let decisions = self.check_source_repair_authority(refs, &changed, &p, &config, commit)?;
         let tx = sql(self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate))?;
@@ -365,6 +489,10 @@ mod tests {
                 .unwrap(),
             vec![d.id.clone()]
         );
+        assert!(store
+            .complete_source_repairs(&refs, &base, &commit, "Retry after publication")
+            .unwrap()
+            .is_empty());
         let repaired = store.decision(&d.id).unwrap();
         assert_eq!(repaired.version, d.version + 1);
         assert_eq!(repaired.status, "resolved");

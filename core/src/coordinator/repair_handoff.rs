@@ -3,6 +3,8 @@ use crate::coordinator::model::Task;
 use crate::{MaccError, Result};
 use std::path::Path;
 
+pub const CANDIDATE_KEY: &str = "verified_repair_candidate";
+
 pub const RESUME_KEY: &str = "repair_resume";
 
 pub(super) fn git(path: &Path, args: &[&str]) -> Result<String> {

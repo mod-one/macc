@@ -149,15 +149,16 @@ pub fn record_shutdown(paths: &ProjectPaths) -> Result<()> {
         .pointer("/intervention/status")
         .and_then(|v| v.as_str())
         .is_some_and(|s| {
-            !matches!(
-                s,
-                "recovered"
-                    | "repair_integrated"
-                    | "ready_to_resume"
-                    | "escalated"
-                    | "interrupted"
-                    | "waiting_condition"
-            )
+            !super::candidate::pending(s)
+                && !matches!(
+                    s,
+                    "recovered"
+                        | "repair_integrated"
+                        | "ready_to_resume"
+                        | "escalated"
+                        | "interrupted"
+                        | "waiting_condition"
+                )
         })
     {
         value["intervention"]["status"] = json!("interrupted");

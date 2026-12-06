@@ -5,9 +5,11 @@ mod backup;
 pub use backup::*;
 mod compliance;
 mod context;
+mod repair_context;
 pub use compliance::{
     review_compliance_for_task, ComplianceFinding, ReviewComplianceBlock, COMPLIANCE_BLOCK_KEY,
 };
+pub use repair_context::{RepairBinding, REPAIR_HANDOFF_CODE};
 mod delegation;
 mod diagnostic;
 pub(crate) use delegation::verified as verified_delegated_gates;
@@ -58,6 +60,7 @@ mod presentation;
 mod reconciliation;
 mod runtime;
 mod source_recovery;
+pub use source_recovery::RepairPublication;
 mod waiting;
 pub(crate) use waiting::record_refresh_failure;
 pub(crate) use waiting::{check_unblock_owner, pending_owned_intervention};

@@ -141,6 +141,9 @@ pub fn context(
         "tools":canonical.tools,"supervisor":canonical.automation.supervisor,
         "prd_queue":canonical.automation.coordinator.as_ref().map(|c|json!({"files":c.prd_files,"entries":macc_core::prd_queue::validate(&paths.root,&c.prd_files).ok(),"progress":macc_core::prd_queue::load(&paths.root).ok()})),
         "decision_gates":macc_core::coordinator::decisions::gate_revision(&paths.root,&incident.tasks.iter().map(|t|t.id.clone()).collect::<Vec<_>>())?,"availability":availability,"decision_policy":canonical.automation.coordinator.as_ref().and_then(|c|c.decisions.as_ref()),"checkpoint_revision":macc_core::session_store::checkpoints::recovery::revision(&paths.root,&incident.tasks.iter().map(|t|t.id.clone()).collect::<Vec<_>>())?});
+    if let Some(candidate) = super::candidate::Candidate::load(&paths.root, &incident.id)? {
+        context["verified_candidate"] = json!(candidate.commit);
+    }
     if !scoped_prds.is_empty() {
         context["scoped_prds"] = json!(scoped_prds);
     }
@@ -201,6 +204,9 @@ pub fn ready(pending: &mut Pending, context: Value, now: i64, max_attempts: u32)
             ..Default::default()
         };
     }
+    if super::candidate::pending(&pending.status) {
+        return pending.next_check.is_none_or(|t| now >= t);
+    }
     if pending.status == "waiting" {
         if pending.next_check.is_some_and(|time| now >= time) && !pending.reset_rechecked {
             pending.trigger = json!({"reason":"quota_reset","at":now});
@@ -243,6 +249,11 @@ pub fn settle(
     delay: u64,
 ) {
     pending.diagnosis = report.diagnosis.clone();
+    if super::candidate::pending(&report.status) {
+        pending.status = report.status.clone();
+        pending.next_check = Some(now.saturating_add(delay.max(60) as i64));
+        return;
+    }
     if matches!(report.status.as_str(), "recovered" | "repair_integrated") {
         pending.status = report.status.clone();
         return;
@@ -272,6 +283,14 @@ const RETRY: &str = "macc supervisor stop && macc supervisor start --daemon --re
 pub fn next_action(pending: &Pending, report: &Intervention, max_attempts: u32) -> Option<String> {
     if report.status == "recovered" {
         return None;
+    }
+    if super::candidate::pending(&report.status) {
+        let action=match report.status.as_str(){
+            "awaiting_approval"=>"Inspect the recorded publication decision in Inbox. MACC rechecks its authority for this exact candidate.",
+            "integration_deferred"=>"Reconcile the reference branch or overlapping checkout changes. MACC retries publication of the retained commit.",
+            _=>"Inspect the retained worker and checkpoint. MACC retries the handoff using the published commit.",
+        };
+        return Some(format!("{action} {}", report.detail));
     }
     if report.status == "ready_to_resume" {
         return Some("Worker recovery completed. Start `macc coordinator run` when ready.".into());

@@ -11,6 +11,7 @@ pub(super) fn snapshot(path: &Path) -> Result<Value> {
     Ok(json!({
         "worktree":path.canonicalize().map_err(|e|MaccError::Validation(e.to_string()))?,
         "head":git(path,&["rev-parse","HEAD"])?,
+        "head_tree":git(path,&["rev-parse","HEAD^{tree}"])?,
         "branch":git(path,&["branch","--show-current"])?,
         "index_tree":git(path,&["write-tree"])?,
         "content_tree":macc_core::git::worktree_content_tree(path)?,
@@ -36,11 +37,44 @@ pub(super) fn unchanged(
     phase: &str,
 ) -> Result<()> {
     let after = retained(root, incident)?;
+    let root_path = serde_json::to_value(
+        root.canonicalize()
+            .map_err(|e| MaccError::Validation(e.to_string()))?,
+    )
+    .map_err(|e| MaccError::Validation(e.to_string()))?;
+    // A parallel fast-forward of a clean reference checkout is a publication
+    // race. The immutable candidate is still verifiable on its original base.
+    let mut preserved = before.len() == after.len();
+    for (old, new) in before.iter().zip(&after).filter(|(old, new)| old != new) {
+        let clean =
+            |s: &Value| s["index_tree"] == s["head_tree"] && s["content_tree"] == s["head_tree"];
+        if old["worktree"] != root_path
+            || new["worktree"] != root_path
+            || old["branch"] != new["branch"]
+            || old["head"] == new["head"]
+            || !clean(old)
+            || !clean(new)
+        {
+            preserved = false;
+            break;
+        }
+        let ancestry = macc_core::git::run_git_output_mapped(
+            root,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                old["head"].as_str().unwrap_or(""),
+                new["head"].as_str().unwrap_or(""),
+            ],
+            "verify concurrent reference advance",
+        )?;
+        preserved &= ancestry.status.success();
+    }
     write_json(
         &dir.join(format!("{phase}-retained-work.json")),
-        &json!({"before":before,"after":after,"unchanged":before==after,"work_preserved":true}),
+        &json!({"before":before,"after":after,"unchanged":before==after,"concurrent_reference_advance":preserved && before!=after,"work_preserved":true}),
     )?;
-    if before != after {
+    if !preserved {
         return Err(MaccError::Validation(format!("{OUTSIDE}: source or index changed outside the isolated repair worktree; see {phase}-retained-work.json. Original files are preserved. Resume unfinished task corrections in their original workers through the coordinator fix/review cycle; no repair commit or recovery is inferred.")));
     }
     Ok(())
@@ -109,9 +143,35 @@ mod tests {
         };
         let proof = snapshot(&repair).unwrap();
         let error =
-            super::super::repair::integrate(root, &repair, &target, &incident, &proof).unwrap_err();
+            super::super::candidate::freeze(&repair, &target, &incident, &proof).unwrap_err();
         assert!(error.to_string().contains(EMPTY));
         assert_eq!(git(root, &["rev-parse", "HEAD"]).unwrap(), base);
+    }
+    #[test]
+    fn concurrent_clean_reference_advance_keeps_the_candidate_verifiable() {
+        let (tmp, _, incident) = fixture();
+        let root = tmp.path();
+        let before = retained(root, &incident).unwrap();
+        std::fs::write(root.join("other.txt"), "parallel commit").unwrap();
+        git(root, &["add", "other.txt"]).unwrap();
+        git(root, &["commit", "-qm", "Independent work"]).unwrap();
+        unchanged(
+            root,
+            &incident,
+            &before,
+            &root.join(".macc"),
+            "verification",
+        )
+        .unwrap();
+        std::fs::write(root.join("other.txt"), "uncommitted edit").unwrap();
+        assert!(unchanged(
+            root,
+            &incident,
+            &before,
+            &root.join(".macc"),
+            "verification"
+        )
+        .is_err());
     }
     #[test]
     fn edits_in_the_original_worker_are_preserved_and_refuse_the_wrong_transaction() {
@@ -166,12 +226,13 @@ mod tests {
             branch: Some("main".into()),
             base: base.clone(),
         };
-        let commit =
-            super::super::repair::integrate(root, &repair, &target, &incident, &proof).unwrap();
+        let (commit, paths) =
+            super::super::candidate::freeze(&repair, &target, &incident, &proof).unwrap();
         assert_ne!(commit, base);
-        assert_eq!(git(root, &["rev-parse", "main"]).unwrap(), commit);
+        assert_eq!(paths, ["source.txt"]);
+        assert_eq!(git(root, &["rev-parse", "main"]).unwrap(), base);
         assert_eq!(
-            git(root, &["show", "main:source.txt"]).unwrap(),
+            git(root, &["show", &format!("{commit}:source.txt")]).unwrap(),
             "actual correction"
         );
         assert_eq!(

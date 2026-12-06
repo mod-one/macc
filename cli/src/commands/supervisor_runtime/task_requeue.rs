@@ -101,3 +101,68 @@ pub(super) fn requeue(
     }
     Ok(())
 }
+
+/// Reconcile the original worker even when an operator already moved the task
+/// to todo. Replays after a partial handoff keep the original assignment.
+pub(super) fn resume_published(
+    paths: &ProjectPaths,
+    canonical: &CanonicalConfig,
+    candidate: &super::candidate::Candidate,
+) -> Result<()> {
+    use macc_core::coordinator::{model::TaskRegistry, repair_handoff, state};
+    use serde_json::json;
+    use std::path::Path;
+    let config = canonical.automation.coordinator.as_ref();
+    let mut args = std::collections::BTreeMap::new();
+    if let Some(mode) = config.and_then(|c| c.storage_mode.as_ref()) {
+        args.insert("storage-mode".into(), mode.clone());
+    }
+    let reference = macc_core::config::CoordinatorConfigResolved::resolve(config).reference_branch;
+    let load =
+        || TaskRegistry::from_value(&state::coordinator_state_registry_load(&paths.root, &args)?);
+    for id in &candidate.diagnosis.task_ids {
+        let mut registry = load()?;
+        let task = registry
+            .find_task_mut(id)
+            .ok_or_else(|| MaccError::Validation(format!("Unknown repaired task {id}")))?;
+        if let Some(wait) = macc_core::coordinator::decisions::pending_for_task(&paths.root, id)? {
+            return Err(MaccError::Validation(wait.reason()));
+        }
+        let needs_requeue = task.state != "todo";
+        if task.is_merged() {
+            continue;
+        }
+        if task.is_human_approval_gate()
+            || task.blocked_on_external.is_some()
+            || (needs_requeue && !incident::repair_candidate(task))
+        {
+            return Err(MaccError::Validation(format!(
+                "Repaired root {id} is no longer eligible for worker handoff"
+            )));
+        }
+        let revision = if task.has_worktree_attached() {
+            let revision = repair_handoff::reconcile_task(&paths.root, task, &reference)?;
+            let worker = Path::new(task.worktree_path().unwrap());
+            candidate.verify_files(worker, &revision)?;
+            candidate.verify_files(worker, &macc_core::git::worktree_content_tree(worker)?)?;
+            task.ensure_runtime().extra.insert(
+                repair_handoff::RESUME_KEY.into(),
+                json!({"base":revision,"evidence":candidate.proof}),
+            );
+            revision
+        } else {
+            super::workspace::target(&paths.root, config)?.base
+        };
+        task.ensure_runtime().extra.insert(
+            repair_handoff::CANDIDATE_KEY.into(),
+            json!({"incident":candidate.incident,"candidate":candidate.commit,"revision":revision,"paths":candidate.paths}),
+        );
+        state::coordinator_state_registry_save(&paths.root, &args, &registry.to_value()?)?;
+        // Checkpoint recovery during unblock now observes the published files
+        // and their bound context, even when it rejects the first preflight.
+        if needs_requeue {
+            requeue(paths, canonical, std::slice::from_ref(id), &candidate.proof)?;
+        }
+    }
+    Ok(())
+}

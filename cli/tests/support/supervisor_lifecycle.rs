@@ -136,7 +136,7 @@ case "$1" in
    test "$(cat defect.txt)" = partial
    test "$(cat continuation.txt)" = untracked
    printf 'fixed\n' > defect.txt ;;
- *"Independently verify"*) printf '%s' '{"verified":true,"explanation":"continued partial repair validated"}' > .macc/supervisor-verification.json ;;
+ *"Independently verify"*) printf '%s' '{"candidate_verdict":"verified","explanation":"continued partial repair validated"}' > .macc/supervisor-verification.json ;;
  *) exit 9 ;;
 esac
 "#).unwrap();

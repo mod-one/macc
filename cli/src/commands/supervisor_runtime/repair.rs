@@ -61,12 +61,17 @@ impl Diagnosis {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Verification {
-    verified: bool,
+    candidate_verdict: CandidateVerdict,
     explanation: String,
-    /// Acceptance needs a decision the repair agent has no authority to make.
-    #[serde(default)]
-    requires_human: bool,
+}
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum CandidateVerdict {
+    Verified,
+    Defective,
+    NeedsDecision,
 }
 const VERIFICATION_FILE: &str = ".macc/supervisor-verification.json";
 /// Result of one repair round.
@@ -282,7 +287,7 @@ pub async fn fix(
     // A kept slot may hold a repair that an earlier attempt's verification rejected.
     let mut feedback = read_json::<Verification>(&worktree.join(VERIFICATION_FILE))
         .ok()
-        .filter(|previous| !previous.verified)
+        .filter(|previous| previous.candidate_verdict == CandidateVerdict::Defective)
         .map(|previous| previous.explanation);
     let mut round = 1;
     loop {
@@ -405,12 +410,10 @@ async fn repair_round(
     } else if preexisting.is_empty() {
         String::new()
     } else {
-        format!(" These validation commands fail on the unmodified base too and were not used as a gate: {preexisting:?}. For each, compare validation-N.log (with the repair) against baseline-N.log (unmodified base) in that directory, N being the position in {commands:?} counted from 0; use false if the repair adds any failure absent from the baseline, or if the logs cannot establish that it does not.")
+        format!(" These validation commands fail on the unmodified base too and were not used as a gate: {preexisting:?}. For each, compare validation-N.log (with the repair) against baseline-N.log (unmodified base) in that directory, N being the position in {commands:?} counted from 0; report a defect for a new failure and identify it. Report inconclusive evidence separately.")
     };
     let rework_note = feedback.map(|reason| format!(" This is repair round {round}: an earlier state of the repair was rejected for: {reason} Check that each point is resolved and judge the whole repair again; logs of earlier rounds are under round-N/ in that directory.")).unwrap_or_default();
-    let prompt=format!("Independently verify the supervisor repair. Diagnosis: {}. Examine source changes, existing and added regression tests and validation logs at {}. Do not edit files. Confirm the original root causes are corrected; no security checks, assertions, validation scripts or human gates were weakened or bypassed. Write .macc/supervisor-verification.json as {{\"verified\":true,\"explanation\":\"concrete evidence\",\"requires_human\":false}}; use false for unresolved causes, unjustified test changes, or missing proof. When false, the explanation is handed to the repair agent: state exactly what must change. Set requires_human to true only when accepting the repair needs a product, security or access-policy decision that neither the diagnosis nor the project documentation settles.{baseline_note}{rework_note} Task ids: {:?}.",diagnosis.summary,dir.display(),diagnosis.task_ids);
-    let requests = super::external_verification::exact_requirements(root, &diagnosis.task_ids)?;
-    let prompt=format!("{prompt}\nVerify these exact native prerequisites as well: {requests:?}. Approval of source changes is not evidence that a physical action happened. Source prerequisite recovery must cover its declared source paths and actual expected result; use verified=false if the original prerequisite is still missing.");
+    let prompt = format!("Independently verify the supervisor repair candidate BEFORE publication. Inspect the staged tree {} in {} against the diagnosis: {}. Inspect changed documents, tests, validation evidence at {} and applicable safeguards. Never edit source. Assess the exact staged versions, including any source prerequisite contracts below. Report a candidate defect only for an observable shortcoming of these versions. The target and retained workers are expected to contain the old versions. Publication authority, merging, worker reconciliation and delivery/acknowledgement of a fresh decision context are subsequent MACC steps. Their absence cannot reject the candidate. A physical action or human vote must never be inferred. Write .macc/supervisor-verification.json as {{\"candidate_verdict\":\"verified|defective|needs_decision\",\"explanation\":\"concrete evidence\"}}. Use defective only for a specific defect requiring a source change. Use needs_decision for unresolved product intent that prevents assessment. For a sound candidate requiring publication approval return verified. {baseline_note}{rework_note} Task ids: {:?}. Source contracts: {requirements:?}", validated["index_tree"], worktree.display(), diagnosis.summary, dir.display(), diagnosis.task_ids);
     remove_response(&worktree.join(VERIFICATION_FILE))?;
     progress.enter(
         report,
@@ -443,13 +446,18 @@ async fn repair_round(
     verification_result?;
     let verified: Verification = read_json(&worktree.join(VERIFICATION_FILE))?;
     // A human gate always wins, including contradictory AI output.
-    if verified.requires_human {
+    if verified.explanation.trim().is_empty() {
+        return Err(MaccError::Validation(
+            "Missing candidate verification evidence".into(),
+        ));
+    }
+    if verified.candidate_verdict == CandidateVerdict::NeedsDecision {
         return Err(MaccError::Validation(format!(
             "{HUMAN_DECISION}: {}",
             verified.explanation
         )));
     }
-    if verified.verified {
+    if verified.candidate_verdict == CandidateVerdict::Verified {
         super::report::write_json(
             &dir.join("verified-repair.json"),
             &serde_json::json!({"source":validated,"independent_verification":true,"feature_accepted":false,"proof":verified.explanation}),
@@ -462,81 +470,6 @@ async fn repair_round(
         verified.explanation
     ));
     Ok(Round::Rework(verified.explanation, error))
-}
-/// Commit the verified repair and publish it to the reference branch the way
-/// the coordinator publishes task merges. Operator checkouts are never
-/// required to be clean: Git refuses a fast-forward that would overwrite
-/// local changes, and nothing is modified in that case.
-pub fn integrate(
-    root: &Path,
-    worktree: &Path,
-    target: &super::workspace::Target,
-    incident: &Incident,
-    expected: &serde_json::Value,
-) -> Result<String> {
-    use macc_core::coordinator::integration::{publish_commit, PublishOutcome};
-    let base = target.base.as_str();
-    if git(worktree, &["rev-parse", "HEAD"])? != base {
-        return Err(MaccError::Validation(
-            "Repair agent created commits outside the intervention transaction".into(),
-        ));
-    }
-    super::repair_changes::prepare(worktree, incident)?;
-    super::repair_evidence::verified(worktree, expected)?;
-    let changed = git(worktree, &["diff", "--cached", "--name-only"])?;
-    if changed.lines().any(|p| {
-        p == "prd.json"
-            || p.ends_with(".prd.json")
-            || p.starts_with(".macc/")
-            || p == ".env"
-            || p.starts_with(".env.")
-    }) {
-        return Err(MaccError::Validation(
-            "Repair changed protected task/state/secret files".into(),
-        ));
-    }
-    if changed.is_empty() {
-        return Err(MaccError::Validation(super::repair_evidence::EMPTY.into()));
-    }
-    git(
-        worktree,
-        &[
-            "commit",
-            "-m",
-            "fix: resolve coordinator incident through supervisor intervention",
-        ],
-    )?;
-    let commit = git(worktree, &["rev-parse", "HEAD"])?;
-    let refused = match &target.branch {
-        Some(branch) => match publish_commit(root, branch, &commit, base, &[worktree.to_path_buf()])? {
-            PublishOutcome::Published { .. } | PublishOutcome::UpToDate => None,
-            PublishOutcome::PrivateAdditions(paths) => Some(format!("Publication blocked by generated files: {paths:?}")),
-            PublishOutcome::BaseMoved { .. } => Some(format!(
-                "Reference branch '{branch}' moved during intervention; repair retained, integration deferred"
-            )),
-            PublishOutcome::BlockedByCheckout {
-                worktree: holder,
-                git_output,
-            } => Some(format!(
-                "Reference branch '{branch}' is checked out in {} with local changes that overlap the repair; repair retained, integration deferred: {git_output}",
-                holder.display()
-            )),
-        },
-        // Detached project without a reference branch: advance its HEAD only.
-        None if git(root, &["rev-parse", "HEAD"])? != base => Some(
-            "Project HEAD changed during intervention; repair retained, integration deferred"
-                .into(),
-        ),
-        None => git(root, &["merge", "--ff-only", "--no-overwrite-ignore", &commit])
-            .err()
-            .map(|error| error.to_string()),
-    };
-    if let Some(reason) = refused {
-        // Keep the repair staged on the base so a later attempt can resume it.
-        git(worktree, &["reset", "--soft", base])?;
-        return Err(MaccError::Validation(reason));
-    }
-    Ok(commit)
 }
 fn io(path: &Path, source: std::io::Error) -> MaccError {
     MaccError::Io {

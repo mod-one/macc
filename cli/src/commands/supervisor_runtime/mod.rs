@@ -1,5 +1,6 @@
 //! Production supervisor: canonical incidents, durable intervention and managed restart.
 mod activity;
+mod candidate;
 mod checkpoint_recovery;
 mod compliance_review;
 mod decision_budget_recovery;
@@ -42,7 +43,6 @@ pub fn request_retry(paths: &ProjectPaths) -> Result<()> {
 mod tool;
 use macc_core::config::CanonicalConfig;
 use macc_core::coordinator_storage::{CoordinatorStoragePaths, SqliteStorage};
-use macc_core::supervisor::incident;
 use macc_core::{MaccError, ProjectPaths, Result};
 use serde_json::json;
 use std::path::Path;
@@ -204,7 +204,7 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
             .any(|r| macc_core::coordinator::helpers::is_pid_running(r.pid as i64));
         if !running && !managed_running {
             if let Some(incident) =
-                incident::inspect_with_config(&paths, canonical.automation.coordinator.as_ref())?
+                candidate::inspect(&paths, canonical.automation.coordinator.as_ref())?
             {
                 // A previous binary may already have escalated the incident before
                 // creating a wake ticket. Replay native publications independently
@@ -329,7 +329,9 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
                     .await
                     {
                         Ok(()) => {
-                            if report.status != "waiting_condition" {
+                            if report.status != "waiting_condition"
+                                && !candidate::pending(&report.status)
+                            {
                                 ledger.completed.push(report.incident.id.clone());
                             }
                             if report.restart_only {
@@ -371,8 +373,9 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
                     }
                     ledger.last_status = report.status.clone();
                     if let Some(worktree) = report.worktree.as_ref().filter(|path| path.exists()) {
-                        let close = pending.status != "retrying"
-                            || pending.attempts >= config.max_restart_attempts;
+                        let close = !candidate::pending(&report.status)
+                            && (pending.status != "retrying"
+                                || pending.attempts >= config.max_restart_attempts);
                         report.worktree_cleanup = Some(
                             workspace::finish(
                                 &paths.root,

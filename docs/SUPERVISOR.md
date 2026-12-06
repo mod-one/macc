@@ -133,23 +133,33 @@ CLI, TUI and Web show these separately; the supervisor never increases task tota
 
 ## Repair rounds
 
-A repair the independent verification rejects is not abandoned at once. The
-verifier's explanation is handed back to the repair agent, which continues in
-the same worktree; validation and verification then run again. The same applies
-to a validation command that passes on the unmodified base and fails with the
-repair. `automation.supervisor.max_repair_rounds` (default 3, `1` disables the
-loop) bounds the rounds of one attempt, and each AI call or validation command
-stays bounded by `intervention_timeout_seconds`.
+Independent verification inspects the staged candidate on its original base,
+including its changed documents, tests and applicable safeguards. A candidate
+defect or a validation regression sends concrete feedback to the repair agent
+in the same worktree. A verifier that needs a product or security decision to
+assess the candidate returns `needs_decision`. The report retains the work and
+explains the question.
 
-- Logs of later rounds are named `repair-round-N-*` and `verification-round-N-*`;
-  the validation and baseline logs of a rejected round move to `round-N/`.
-- The report records `repair_rounds`.
-- The verifier can answer `requires_human: true` when accepting the repair needs
-  a product, security or access-policy decision. The loop then stops, the
-  intervention waits with the reason "Repair needs a human decision", and the
-  work stays in the worktree.
-- `macc supervisor start --retry` on a kept worktree hands the last rejection to
-  the repair agent as well.
+`automation.supervisor.max_repair_rounds` (default 3) bounds the repair rounds
+per attempt. Each invocation uses `intervention_timeout_seconds`. Later rounds
+write `repair-round-N-*` and `verification-round-N-*` logs. Validation evidence
+from earlier rounds is retained under `round-N/`.
+
+After verification MACC pins the exact Git commit and records a candidate
+receipt for the incident. Subsequent attempts reuse that commit.
+
+- `awaiting_approval` identifies the decision that must authorize publication.
+  When decision management is enabled, the project policy applies to the exact
+  candidate and task contract. The decision is visible in the Inbox when it needs an answer.
+- `integration_deferred` preserves the candidate when the reference branch
+  moves or a checkout has overlapping edits. The report names the commit and
+  reason. MACC recognizes a later integration of that commit after checking the
+  verified paths on the reference.
+- `resume_pending` retains a published candidate while its worker or checkpoint
+  needs reconciliation. MACC checks the installed files even for a worker
+  already returned to `todo`. Even with decision management disabled, the resumed
+  performer must acknowledge its delivered revision-bound context at startup.
+  A final decision acknowledgement alone cannot satisfy that requirement.
 
 ## When an intervention waits
 

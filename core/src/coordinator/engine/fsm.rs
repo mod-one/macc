@@ -827,6 +827,9 @@ pub(crate) fn apply_phase_success_typed(
     }
     task.set_workflow_state(to);
     let runtime = task.ensure_runtime();
+    runtime
+        .extra
+        .remove(crate::coordinator::repair_handoff::CANDIDATE_KEY);
     super::phase_failure::clear(runtime);
     runtime.set_status(RuntimeStatus::PhaseDone);
     runtime.current_phase = Some(transition.runtime_phase.to_string());
@@ -879,6 +882,9 @@ pub(crate) fn apply_review_phase_success_typed(
     task.set_workflow_state(to);
     let runtime = task.ensure_runtime();
     super::phase_failure::clear(runtime);
+    runtime
+        .extra
+        .remove(crate::coordinator::repair_handoff::CANDIDATE_KEY);
     runtime.set_status(RuntimeStatus::PhaseDone);
     runtime.current_phase = Some("review".to_string());
     runtime.pid = None;
