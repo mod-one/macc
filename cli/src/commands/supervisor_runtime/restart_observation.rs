@@ -49,10 +49,16 @@ fn resumed(
     Ok(!ids.is_empty()
         && ids.iter().any(|id| {
             registry.find_task(id).is_some_and(|task| {
+                if task.state == "claimed" {
+                    return macc_core::service::coordinator_readiness::performer_started(
+                        task,
+                        &run.run_id,
+                        run.epoch,
+                    );
+                }
                 matches!(
                     task.state.as_str(),
-                    "claimed"
-                        | "in_progress"
+                    "in_progress"
                         | "implemented"
                         | "testing"
                         | "reviewing"
@@ -124,6 +130,8 @@ mod tests {
             ..Default::default()
         });
         let ids = vec!["ROOT".into()];
+        assert!(!resumed(&run, "old", &registry, &ids).unwrap());
+        registry.tasks[0].state = "claimed".into();
         assert!(!resumed(&run, "old", &registry, &ids).unwrap());
         registry.tasks[0].state = "blocked".into();
         registry.tasks[0].task_runtime.last_error =

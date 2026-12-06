@@ -606,7 +606,7 @@ pub(super) async fn run_dispatch_pipeline(
                 }
             }
         }
-        let Some(candidate) = select_dispatch_candidate(&selection_registry, &config) else {
+        let Some(mut candidate) = select_dispatch_candidate(&selection_registry, &config) else {
             let other_work = !state.active_jobs.is_empty()
                 || registry["tasks"].as_array().is_some_and(|tasks| {
                     tasks.iter().any(|t| {
@@ -629,9 +629,51 @@ pub(super) async fn run_dispatch_pipeline(
         if !super::decision_preflight::ready(repo_root, &mut registry, &candidate.task.id)? {
             continue;
         }
+        let typed = crate::coordinator::model::TaskRegistry::from_value(&registry)?;
+        let selected = typed
+            .find_task(&candidate.task.id)
+            .ok_or_else(|| MaccError::Validation("Selected task disappeared".into()))?;
+        match crate::session_store::checkpoints::recovery::retry_worker(
+            repo_root,
+            &typed,
+            selected,
+            &candidate.task.base_branch,
+        ) {
+            Ok(Some(binding)) => {
+                if !selected.is_awaiting_tool_availability_retry()
+                    && selected.task_runtime.retries_count() > config.max_same_worktree_retries
+                {
+                    super::checkpoint_preflight::block(
+                        repo_root,
+                        &mut registry,
+                        &selected.id,
+                        "Retry budget spent for the retained attempt",
+                    )?;
+                    continue;
+                }
+                candidate.task.resume_worktree = Some(binding);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                super::checkpoint_preflight::block(
+                    repo_root,
+                    &mut registry,
+                    &selected.id,
+                    &error.to_string(),
+                )?;
+                continue;
+            }
+        }
+        let binding_matches = candidate.task.resume_worktree.as_ref().is_none_or(|r| {
+            selected.worktree_path() == Some(r.path.as_str())
+                && selected.branch() == Some(r.branch.as_str())
+        });
         // Merge-gate: for retry tasks, check if the task branch is already
         // cleanly merged — if so, mark merged and skip dispatch.
-        if cfg.merge_gate_on_dispatch && retry_count_for_task(&registry, &candidate.task.id) > 0 {
+        if cfg.merge_gate_on_dispatch
+            && binding_matches
+            && selected.task_runtime.retries_count() > 0
+        {
             let attempt_msg = format!(
                 "merge-gate check started task={} base={}",
                 candidate.task.id, candidate.task.base_branch
@@ -648,11 +690,7 @@ pub(super) async fn run_dispatch_pipeline(
             if let Some(log) = logger {
                 let _ = log.note(format!("- {}", attempt_msg));
             }
-            let typed = crate::coordinator::model::TaskRegistry::from_value(&registry)?;
-            let task = typed
-                .find_task(&candidate.task.id)
-                .ok_or_else(|| MaccError::Validation("Selected retry task missing".into()))?;
-            match merge_gate_check(task, &candidate.task.base_branch, repo_root)? {
+            match merge_gate_check(selected, &candidate.task.base_branch, repo_root)? {
                 MergeGateResult::Merged => {
                     let now = now_iso_coordinator();
                     mark_task_merged_from_merge_gate(&mut registry, &candidate.task.id, &now)?;
@@ -816,8 +854,13 @@ pub(super) async fn run_dispatch_pipeline(
             "dev",
             "started",
             &format!(
-                "task {} dispatched tool={} worktree={} pid={}",
+                "task {} performer {} tool={} worktree={} pid={}",
                 claim.task_id,
+                if claim.resume_attempt > 0 {
+                    "restarted"
+                } else {
+                    "started"
+                },
                 claim.tool,
                 claim.worktree_path.display(),
                 group.leader

@@ -947,27 +947,206 @@ fn retained_transfer_refuses_changed_requirements_and_active_source_leases() {
 }
 
 #[test]
-fn retained_transfer_refuses_tracked_edits_and_symlinks() {
+fn retained_transfer_preserves_tracked_staged_and_unstaged_versions() {
     let (tmp, _, _) = setup();
     let root = tmp.path();
     let old = root.join(".macc/worktree/worker-02");
     let target = root.join(".macc/worktree/worker-01");
-    let tracked = git_state::text(&old, &["ls-files"])
-        .unwrap()
-        .lines()
-        .find(|p| *p != "worktree.prd.json" && !p.starts_with(".macc/"))
-        .unwrap()
-        .to_owned();
-    let before = std::fs::read(target.join(&tracked)).unwrap();
-    std::fs::write(old.join(&tracked), "unfinished edit").unwrap();
-    assert!(preserve_task_work(root, "A").is_err());
-    assert_eq!(std::fs::read(target.join(&tracked)).unwrap(), before);
+    let name = ".gitignore";
+    let original = std::fs::read(old.join(name)).unwrap();
+    let staged = [original.as_slice(), b"first-edit\n"].concat();
+    std::fs::write(old.join(name), &staged).unwrap();
+    git(&old, &["add", "--", name]);
+    // The disk now matches HEAD; only the index reveals the retained work.
+    std::fs::write(old.join(name), &original).unwrap();
+    let receipt = preserve_task_work(root, "A").unwrap();
+    assert_eq!(receipt["copied"][0]["staged"], true);
+    for tree in [&old, &target] {
+        assert_eq!(
+            git_state::git(tree, &["show", ":.gitignore"]).unwrap(),
+            staged
+        );
+        assert_eq!(std::fs::read(tree.join(name)).unwrap(), original);
+    }
+    assert_eq!(preserve_task_work(root, "A").unwrap()["copied"], json!([]));
+    std::fs::write(
+        old.join(name),
+        [staged.as_slice(), b"second-edit\n"].concat(),
+    )
+    .unwrap();
+    preserve_task_work(root, "A").unwrap();
+    assert_eq!(
+        std::fs::read(old.join(name)).unwrap(),
+        std::fs::read(target.join(name)).unwrap()
+    );
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(target.join(&tracked), old.join("linked-file")).unwrap();
+        std::os::unix::fs::symlink(target.join(name), old.join("linked-file")).unwrap();
         assert!(preserve_task_work(root, "A").is_err());
         assert!(!target.join("linked-file").exists());
     }
+}
+
+#[test]
+fn retained_transfer_checks_destination_index_before_copying_any_path() {
+    let (tmp, _, _) = setup();
+    let root = tmp.path();
+    let a = root.join(".macc/worktree/worker-02");
+    let b = root.join(".macc/worktree/worker-01");
+    let name = "prd.json";
+    let orig = std::fs::read(b.join(name)).unwrap();
+    std::fs::write(b.join(name), "target staged").unwrap();
+    git(&b, &["add", name]);
+    std::fs::write(b.join(name), orig).unwrap();
+    std::fs::write(a.join(name), "source edit").unwrap();
+    std::fs::write(a.join("a-first"), "new file").unwrap();
+    let e = preserve_task_work(root, "A").unwrap_err().to_string();
+    assert!(
+        e.contains("conflicts") && e.contains("target staged"),
+        "{e}"
+    );
+    assert!(!b.join("a-first").exists());
+}
+
+#[test]
+fn released_attempt_with_remaining_edits_reuses_only_its_idle_worker() {
+    let (tmp, _, _) = setup();
+    let root = tmp.path();
+    let worker = root.join(".macc/worktree/worker-02");
+    let mut registry = maintenance::registry(root).unwrap();
+    let task = registry.find_task_mut("A").unwrap();
+    task.worktree = None;
+    task.task_runtime.last_worktree_path = Some(worker.display().to_string());
+    task.task_runtime.last_branch = Some("worker-02".into());
+    let task = task.clone();
+    assert!(retry_worker(root, &registry, &task, "main")
+        .unwrap()
+        .is_none());
+    std::fs::write(worker.join("archive.rs"), "retained").unwrap();
+    let binding = retry_worker(root, &registry, &task, "main")
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.path, worker.display().to_string());
+    // Older retry records can have lost both the current and previous bindings.
+    let mut detached = task.clone();
+    detached.task_runtime.last_worktree_path = None;
+    detached.task_runtime.last_branch = None;
+    detached.task_runtime.retries = Some(1);
+    assert_eq!(
+        retry_worker(root, &registry, &detached, "main")
+            .unwrap()
+            .unwrap()
+            .path,
+        binding.path
+    );
+    let mut other = task.clone();
+    other.id = "B".into();
+    other.state = "in_progress".into();
+    other.ensure_worktree().worktree_path = Some(binding.path);
+    registry.tasks.push(other);
+    let error = retry_worker(root, &registry, &task, "main").unwrap_err();
+    assert!(error.to_string().contains("belongs to task B"));
+}
+
+#[test]
+fn prelaunch_recovery_uses_the_original_idle_checkout_and_keeps_attempts() {
+    let (tmp, _, _) = setup();
+    let root = tmp.path();
+    let a = root.join(".macc/worktree/worker-02");
+    let b = root.join(".macc/worktree/worker-01");
+    std::fs::write(a.join("archive.rs"), "local changes").unwrap();
+    let paths = crate::ProjectPaths::from_root(root);
+    let storage = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+    let mut snapshot = storage.load_snapshot().unwrap();
+    let task = snapshot.registry.find_task_mut("A").unwrap();
+    task.task_runtime.current_phase = Some("dev".into());
+    task.task_runtime.last_error_origin = Some("checkpoint_preflight".into());
+    task.task_runtime.completion_kind = Some("error_with_changes".into());
+    task.task_runtime.retries = Some(1);
+    task.task_runtime.claim_id = Some("preflight".into());
+    task.task_runtime.run_id = Some("queue".into());
+    task.task_runtime.coordinator_epoch = Some(1);
+    task.task_runtime.started_at = Some("2026-12-06T10:35:46Z".into());
+    task.task_runtime.result_explanation = Some(
+        "Checkpoint recovery is required before a provider invocation; existing work was preserved"
+            .into(),
+    );
+    let expected = task.clone();
+    storage.save_snapshot(&snapshot).unwrap();
+    for (run, ts, claim, text) in [
+        (
+            "queue",
+            "2026-12-06T10:35:34Z",
+            "old-claim",
+            "Verification still open",
+        ),
+        (
+            "other",
+            "2026-12-06T10:35:41Z",
+            "unrelated",
+            "Unrelated result",
+        ),
+    ] {
+        storage.append_event(&json!({"event_id":claim,"run_id":run,"claim_id":claim,"coordinator_epoch":1,
+            "seq":1,"ts":ts,"task_id":"A","phase":"dev","type":"phase_result","source":"performer","status":"failed",
+            "payload":{"result_kind":"error_with_changes","result_exp":text}})).unwrap();
+    }
+    let receipt = recover_prelaunch(root, &expected).unwrap();
+    assert_eq!(receipt["resumed_worktree"], a.to_str().unwrap());
+    let r = storage.load_registry().unwrap();
+    let task = r.find_task("A").unwrap();
+    assert_eq!(task.worktree_path(), a.to_str());
+    assert!(task.is_awaiting_same_worktree_retry());
+    assert_eq!(task.task_runtime.retries_count(), 1);
+    assert_eq!(
+        task.task_runtime.result_explanation.as_deref(),
+        Some("Verification still open")
+    );
+    assert!(recover_prelaunch(root, &expected).is_err());
+    assert!(!b.join("archive.rs").exists());
+}
+
+#[test]
+fn single_prd_resume_reports_performer_and_conflicting_diff_without_restarting() {
+    let (tmp, _, _) = setup();
+    let paths = crate::ProjectPaths::from_root(tmp.path());
+    let storage = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+    let mut snapshot = storage.load_snapshot().unwrap();
+    let task = snapshot.registry.find_task_mut("A").unwrap();
+    task.task_runtime.current_phase = Some("dev".into());
+    task.task_runtime.last_error_origin = Some("checkpoint_preflight".into());
+    task.task_runtime.result_explanation = Some("RC-03 verification still open".into());
+    storage.save_snapshot(&snapshot).unwrap();
+    for (worker, edit) in [
+        ("worker-02", "source edit"),
+        ("worker-01", "destination edit"),
+    ] {
+        std::fs::write(
+            paths
+                .macc_dir
+                .join("worktree")
+                .join(worker)
+                .join("archive.rs"),
+            edit,
+        )
+        .unwrap();
+    }
+
+    let message = crate::prd_queue::recovery::stopped(&paths, None)
+        .unwrap_err()
+        .to_string();
+    for expected in [
+        "RC-03 verification still open",
+        "archive.rs",
+        "-destination edit",
+        "+source edit",
+    ] {
+        assert!(message.contains(expected), "{message}");
+    }
+    assert_eq!(
+        storage.load_registry().unwrap().tasks,
+        snapshot.registry.tasks
+    );
 }
 
 #[test]

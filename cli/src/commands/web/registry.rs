@@ -34,6 +34,12 @@ pub(super) async fn list_registry_tasks_handler(
     )
     .load_all_with_embedded()
     .0;
+    let reader = macc_core::coordinator_storage::CoordinatorReader::configured(
+        &state.paths,
+        canonical.automation.coordinator.as_ref(),
+        &Default::default(),
+    )
+    .map_err(ApiError::from)?;
     let tasks = snapshot
         .registry
         .tasks
@@ -50,9 +56,11 @@ pub(super) async fn list_registry_tasks_handler(
                 macc_core::coordinator::execution_labels::resolve(task, &canonical, &specs);
             api.model = Some(model);
             api.effort = Some(effort);
-            api
+            api.result_explanation = reader.performer_result(task)?;
+            Ok(api)
         })
-        .collect();
+        .collect::<macc_core::Result<Vec<_>>>()
+        .map_err(ApiError::from)?;
     Ok(Json(tasks))
 }
 
@@ -120,6 +128,8 @@ pub(super) fn requeue_task(
     now: &str,
     _justification: Option<&str>,
 ) -> std::result::Result<(), ApiError> {
+    macc_core::session_store::checkpoints::recovery::guard_fresh_retry(task)
+        .map_err(ApiError::from)?;
     let workflow_state = task.workflow_state();
     let runtime_status = task.runtime_status();
     let can_requeue = matches!(workflow_state, Some(WorkflowState::Blocked))
@@ -197,10 +207,13 @@ fn reassign_task(
         .filter(|tool| !tool.is_empty())
         .ok_or_else(|| ApiError::validation("reassign action requires a non-empty tool"))?;
 
-    // Reassignment changes the dispatch tool. Any stale assignee/worktree
-    // attachment from a previous tool run must be dropped to keep registry
-    // state coherent for operators and later dispatch decisions.
-    task.clear_assignment();
+    // A different adapter can use the retained checkout. Its own session is
+    // selected at dispatch; the previous task's files and attempt remain bound.
+    if task.task_runtime.completion_kind.as_deref() != Some("error_with_changes")
+        && !macc_core::session_store::checkpoints::recovery::prelaunch_block(task)
+    {
+        task.clear_assignment();
+    }
     task.tool = Some(tool.to_string());
     task.updated_at = Some(now.to_string());
     Ok(())
@@ -245,6 +258,10 @@ pub(super) fn task_to_api(task: &Task, events: &[ApiRegistryEvent]) -> ApiRegist
         current_phase: task.task_runtime.current_phase.clone(),
         last_error: task.task_runtime.last_error.clone(),
         last_error_code: task.task_runtime.last_error_code.clone(),
+        retained_attempt: task.retained_attempt_summary(),
+        checkpoint_prelaunch: macc_core::session_store::checkpoints::recovery::prelaunch_block(
+            task,
+        ),
         result_explanation: task.task_runtime.result_explanation.clone(),
         gate_verdict: task
             .task_runtime

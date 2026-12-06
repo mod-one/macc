@@ -1,6 +1,14 @@
 //! Automatic checkpoint migration is limited to idle managed worker slots.
 use std::path::Path;
-fn slot(root: &Path, path: &Path, task_id: &str) -> bool {
+pub(super) fn slot(root: &Path, path: &Path, task_id: &str) -> bool {
+    if path.symlink_metadata().is_ok_and(|m| m.is_symlink())
+        || root
+            .join(".macc/worktree")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_symlink())
+    {
+        return false;
+    }
     let Ok(pool) = root.join(".macc/worktree").canonicalize() else {
         return false;
     };
@@ -22,10 +30,23 @@ fn slot(root: &Path, path: &Path, task_id: &str) -> bool {
     if super::git_state::verify_repository(root, &path).is_err() {
         return false;
     }
-    if let Ok(Some(metadata)) = crate::read_worktree_metadata(&path) {
-        if metadata.id != name {
-            return false;
+    let paths = crate::ProjectPaths::from_root(&path);
+    if [".macc/worktree.json", "worktree.prd.json"]
+        .iter()
+        .any(|name| crate::project_ownership::validate_path(&paths, name).is_err())
+    {
+        return false;
+    }
+    match crate::read_worktree_metadata(&path) {
+        Ok(Some(metadata))
+            if metadata.id != name
+                || crate::git::current_branch_name(&path).ok().as_deref()
+                    != Some(metadata.branch.as_str()) =>
+        {
+            return false
         }
+        Err(_) => return false,
+        _ => {}
     }
     let prd = std::fs::read(path.join("worktree.prd.json"))
         .ok()

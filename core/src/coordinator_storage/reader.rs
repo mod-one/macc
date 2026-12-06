@@ -79,6 +79,14 @@ impl CoordinatorReader {
         )
     }
 
+    /// Includes the previous attempt's phase result for legacy checkpoint preflight failures.
+    pub fn performer_result(
+        &self,
+        task: &crate::coordinator::model::Task,
+    ) -> Result<Option<String>> {
+        retained_performer_result(self.uses_sqlite().then_some(&self.sqlite), task)
+    }
+
     pub fn snapshot(&self) -> Result<CoordinatorSnapshot> {
         self.read(
             |s| s.load_snapshot(),
@@ -97,6 +105,58 @@ impl CoordinatorReader {
             Vec::new,
         )
     }
+}
+
+// Earlier preflights replaced the performer's explanation. Restore it only from
+// the last dev phase result before this claim in the same run and epoch.
+pub(crate) fn retained_performer_result(
+    storage: Option<&SqliteStorage>,
+    task: &Task,
+) -> Result<Option<String>> {
+    const LEGACY: &str =
+        "Checkpoint recovery is required before a provider invocation; existing work was preserved";
+    let rt = &task.task_runtime;
+    if rt.result_explanation.as_deref() != Some(LEGACY) {
+        return Ok(rt.result_explanation.clone());
+    }
+    let (Some(storage), Some(run), Some(epoch), Some(start)) = (
+        storage,
+        &rt.run_id,
+        rt.coordinator_epoch,
+        rt.started_at
+            .as_ref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()),
+    ) else {
+        return Ok(None);
+    };
+    let mut latest = None;
+    storage.scan_events_newest_first(
+        EventQuery {
+            task_id: Some(&task.id),
+            event_type: Some("phase_result"),
+            skip_heartbeats: false,
+        },
+        |event| {
+            if event.run_id.as_ref() == Some(run)
+                && event.coordinator_epoch == Some(epoch)
+                && event.phase.as_deref() == Some("dev")
+                && event.claim_id.is_some()
+                && event.claim_id != rt.claim_id
+            {
+                if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(&event.ts) {
+                    if ts < start && latest.as_ref().is_none_or(|(t, _)| ts > *t) {
+                        let explanation = event
+                            .payload_result_kind()
+                            .filter(|kind| Some(kind.as_str()) == rt.completion_kind.as_deref())
+                            .and_then(|_| event.payload_result_exp());
+                        latest = Some((ts, explanation));
+                    }
+                }
+            }
+            std::ops::ControlFlow::Continue(())
+        },
+    )?;
+    Ok(latest.and_then(|(_, exp)| exp))
 }
 
 #[cfg(test)]

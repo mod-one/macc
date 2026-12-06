@@ -27,41 +27,44 @@ pub(super) fn ready(
     match recovery::ensure_task_ready(root, task_id) {
         Ok(()) => Ok(true),
         Err(error) => {
-            let message = format!("{}: {}", recovery::CODE, error);
-            if let Some(task) = registry.find_task_mut(task_id) {
-                task.set_workflow_state(WorkflowState::Blocked);
-                let runtime = task.ensure_runtime();
-                runtime.set_status(RuntimeStatus::Failed);
-                runtime.pid = None;
-                runtime.set_last_error_details("E903", "checkpoint_preflight", message.clone());
-                runtime.last_error = Some(message.clone());
-                runtime.unmet_preconditions = vec![message.clone()];
-                runtime.result_explanation = Some("Checkpoint recovery is required before a provider invocation; existing work was preserved".into());
-            }
-            *registry_value = registry.to_value()?;
-            crate::coordinator::helpers::recompute_resource_locks_from_tasks(registry_value);
-            crate::coordinator::state::coordinator_state_registry_save(
-                root,
-                &BTreeMap::new(),
-                registry_value,
-            )?;
-            crate::coordinator::helpers::append_coordinator_event_with_severity(
-                root,
-                "checkpoint_context_drift",
-                task_id,
-                "dispatch",
-                "blocked",
-                &message,
-                "warning",
-            )?;
-            tracing::warn!(
-                code = recovery::CODE,
-                task_id,
-                "Dispatch blocked by checkpoint preflight; no performer started"
-            );
+            block(root, registry_value, task_id, &error.to_string())?;
             Ok(false)
         }
     }
+}
+
+pub(super) fn block(
+    root: &Path,
+    value: &mut serde_json::Value,
+    id: &str,
+    reason: &str,
+) -> Result<()> {
+    let mut registry = TaskRegistry::from_value(value)?;
+    let task = registry
+        .find_task_mut(id)
+        .ok_or_else(|| crate::MaccError::Validation(format!("Unknown task {id}")))?;
+    let message = format!("{} · Recovery blocked before performer start: {reason}. Resume with `macc coordinator resume`.", recovery::CODE);
+    task.set_workflow_state(WorkflowState::Blocked);
+    let runtime = task.ensure_runtime();
+    runtime.current_phase = Some("dev".into());
+    runtime.set_status(RuntimeStatus::Failed);
+    runtime.pid = None;
+    runtime.set_last_error_details("E903", "checkpoint_preflight", &message);
+    runtime.last_error = Some(message.clone());
+    runtime.unmet_preconditions = vec![message.clone()];
+    *value = registry.to_value()?;
+    crate::coordinator::helpers::recompute_resource_locks_from_tasks(value);
+    crate::coordinator::state::coordinator_state_registry_save(root, &BTreeMap::new(), value)?;
+    crate::coordinator::helpers::append_coordinator_event_with_severity(
+        root,
+        "checkpoint_context_drift",
+        id,
+        "dispatch",
+        "blocked",
+        &message,
+        "warning",
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

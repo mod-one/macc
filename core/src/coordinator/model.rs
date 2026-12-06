@@ -1100,13 +1100,37 @@ impl Task {
                 .contains_key(crate::coordinator::repair_handoff::RESUME_KEY)
     }
 
+    /// One operator-facing description for a retained performer attempt across clients.
+    pub fn retained_attempt_summary(&self) -> Option<String> {
+        let rt = &self.task_runtime;
+        if rt.completion_kind.as_deref() != Some("error_with_changes") {
+            return None;
+        }
+        let source = rt.last_worktree_path.as_deref().or(self.worktree_path())?;
+        let mut summary = format!("Work retained on {source}");
+        if let Some(target) = self.worktree_path().filter(|target| *target != source) {
+            summary.push_str(&format!(" · resume worker {target}"));
+        }
+        if rt.status() == RuntimeStatus::Running
+            && rt
+                .performer_group
+                .as_ref()
+                .is_some_and(|group| rt.pid == Some(i64::from(group.leader)))
+        {
+            summary.push_str(" · performer restarted");
+        } else if self.is_awaiting_same_worktree_retry() {
+            summary.push_str(" · queued for resume");
+        }
+        Some(summary)
+    }
+
     /// True when the task was parked by the same-worktree retry path and is
     /// waiting to be re-dispatched into the worktree it already holds.
     ///
-    /// A tool that reports `error_with_changes` after committing work is
+    /// A tool that reports `error_with_changes` is
     /// requeued to `todo` with its worktree deliberately *kept* (see
     /// `engine::transitions::apply_state_transitions`), so the retry can resume
-    /// on top of those commits. The dispatcher otherwise skips every `todo`
+    /// with the same index, working files and commits. The dispatcher otherwise skips every `todo`
     /// task that has a worktree attached, which would make such a task
     /// permanently unschedulable — it is neither active nor blocked, so no
     /// recovery path reclaims it either. This predicate is what lets the

@@ -145,8 +145,7 @@ pub(super) fn resolve_retry_strategy(
             .unwrap_or(PerformerCompletionKind::SuccessWithChanges);
         if completion_kind.is_error() {
             let same_worktree = completion_kind == PerformerCompletionKind::ErrorWithChanges
-                && classification.has_commits
-                && is_healthy_worktree;
+                && task.has_worktree_attached();
             if retry_budget_exhausted(task, input) {
                 return RetryStrategy::Block {
                     reason: input.status_text.clone(),

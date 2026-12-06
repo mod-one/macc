@@ -23,7 +23,10 @@ pub(super) fn requeue(
         let task = registry
             .find_task(id)
             .ok_or_else(|| MaccError::Validation(format!("Unknown repaired task {id}")))?;
-        if task.state == "todo" && task.task_runtime.last_error_code.as_deref() == Some("E903") {
+        if task.state == "todo"
+            && (task.task_runtime.last_error_code.as_deref() == Some("E903")
+                || macc_core::session_store::checkpoints::recovery::queued_prelaunch(task))
+        {
             // Already queued: never reset its assignment. Check current authority
             // again before allowing the coordinator to resume this task.
             if let Some(wait) =

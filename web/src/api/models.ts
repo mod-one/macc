@@ -755,6 +755,8 @@ export interface ApiRegistryTask {
   currentPhase: string | null;
   lastError: string | null;
   lastErrorCode: string | null;
+  checkpointPrelaunch?: boolean;
+  retainedAttempt?: string | null;
   resultExplanation: string | null;
   gateVerdict?: string | null;
   gateRequiredVerdict?: string | null;

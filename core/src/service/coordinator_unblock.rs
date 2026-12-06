@@ -95,6 +95,18 @@ pub(crate) fn apply(
             "Task '{task_id}' is blocked by a dependency. Resolve or unblock the root task shown in its error instead."
         )));
     }
+    if task.task_runtime.last_error_code.as_deref() == Some("E902") {
+        let limit = env_cfg
+            .phase_runner_max_attempts
+            .unwrap_or_else(|| {
+                crate::config::CoordinatorConfigResolved::resolve(coordinator_cfg)
+                    .phase_runner_max_attempts
+            })
+            .max(1);
+        if task.task_runtime.retries_count() >= limit {
+            crate::session_store::checkpoints::recovery::guard_fresh_retry(task)?;
+        }
+    }
     crate::coordinator::decisions::check_unblock_owner(&paths.root, task)?;
     let scoped_recovery = crate::coordinator::scoped_prd::is_dispatch_failure(task);
     let release_worker = if scoped_recovery {

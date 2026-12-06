@@ -410,8 +410,12 @@ const TaskRow: React.FC<{ task: ApiRegistryTask; isFeatured?: boolean }> = ({ ta
         </p>
         {err && (
           <p style={{ fontSize: '10px', color: 'var(--error)', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {err}{task.resultExplanation ? ` - ${task.resultExplanation}` : ''}
+            {err}
           </p>
+        )}
+        {task.retainedAttempt && <p className="text-xs">{task.retainedAttempt}</p>}
+        {task.resultExplanation && (
+          <p className="text-xs text-[var(--text-secondary)]">Performer result · {task.resultExplanation}</p>
         )}
       </div>
       <StatusBadge status={task.state} tone={tone} className="text-[10px] px-1.5 py-0.5 shrink-0" />
@@ -780,7 +784,7 @@ const Console: React.FC = () => {
               {status.last_run_summary.status} · {relativeTime(status.last_run_summary.occurred_at)}
             </span>
           </div>
-          <div style={{ marginTop: 4, color: 'var(--text-muted)' }}>
+          <div style={{ marginTop: 4, color: 'var(--text-muted)', whiteSpace: 'pre-wrap' }}>
             {status.last_run_summary.phase && <span>Phase: {status.last_run_summary.phase} · </span>}
             Cause: {status.last_run_summary.cause}
           </div>

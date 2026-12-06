@@ -1,5 +1,8 @@
 //! Reviewed recovery of checkpoint/dispatch context drift. No provider-specific behavior.
 mod active;
+mod assignment;
+pub(crate) use assignment::retry_worker;
+pub use assignment::{guard_fresh_retry, prelaunch_block, queued_prelaunch, recover_prelaunch};
 mod context;
 mod maintenance;
 mod restart;
@@ -409,9 +412,10 @@ pub fn diagnostics(root: &Path) -> Result<Vec<Value>> {
     Ok(diagnostics)
 }
 
-/// Copy only missing untracked retained files, never overwrite or publish task work.
+/// Transfer verified working-copy and index changes, retaining the source checkout.
 /// The supervisor calls this with the coordinator stopped, before reconciliation.
 pub fn preserve_task_work(root: &Path, task: &str) -> Result<Value> {
+    let _roles = crate::coordinator::worktree_roles::lock(root)?;
     let _guard = lock(root)?;
     let (db, a) = db::active(root)?;
     let ownership = crate::process_ownership::OwnershipStore::load(root)?;
@@ -425,7 +429,8 @@ pub fn preserve_task_work(root: &Path, task: &str) -> Result<Value> {
             "Stop the coordinator before transferring checkpoint work",
         ));
     }
-    let mut transfers = Vec::new();
+    let registry = maintenance::registry(root)?;
+    let mut transfers = std::collections::BTreeMap::new();
     for id in task_checkpoint_ids(&db, &a.project_id, task)? {
         let previous = load(&db, &id)?;
         super::lifecycle::idle(&db, &previous.worktree)?;
@@ -437,20 +442,34 @@ pub fn preserve_task_work(root: &Path, task: &str) -> Result<Value> {
             )));
         }
         if previous.worktree != current.worktree {
+            for c in [&previous, &current] {
+                assignment::check_worker(root, &registry, task, Path::new(&c.worktree), &c.branch)?;
+            }
             let (_, retained_sources) =
                 git_state::task_sources(Path::new(&previous.worktree), &previous.task_id)?;
             if retained_sources != previous.source_hashes {
                 return Err(error(format!("{CODE}: retained worker task contract changed or was reassigned; no files copied")));
             }
-            transfers.extend(retained::prepare(
-                Path::new(&previous.worktree),
-                Path::new(&current.worktree),
-            )?);
+            for transfer in
+                retained::prepare(Path::new(&previous.worktree), Path::new(&current.worktree))?
+            {
+                let destination = transfer.destination();
+                if let Some(other) = transfers.insert(destination.clone(), transfer) {
+                    if !other.compatible(&transfers[&destination]) {
+                        return Err(error(format!(
+                            "{CODE}: retained checkpoints disagree about {}; no transfer started",
+                            destination.display()
+                        )));
+                    }
+                }
+            }
         }
     }
     let mut copied = Vec::new();
-    for transfer in transfers {
-        let receipt = transfer.copy()?;
+    for transfer in transfers.into_values() {
+        let Some(receipt) = transfer.copy()? else {
+            continue;
+        };
         db::event(
             &db,
             task,

@@ -197,7 +197,16 @@ impl LiveTaskRow {
         let heartbeat_age = parse_age_to_duration(task.task_runtime.last_heartbeat.as_deref(), now);
         let last_event_age = parse_age_to_duration(task.task_runtime.last_event_at.as_deref(), now);
 
-        let current_message = task.task_runtime.message.clone().filter(|m| !m.is_empty());
+        let current_message = match (
+            task.retained_attempt_summary(),
+            task.task_runtime
+                .message
+                .as_deref()
+                .filter(|m| !m.is_empty()),
+        ) {
+            (Some(summary), Some(message)) => Some(format!("{summary} · {message}")),
+            (summary, message) => summary.or_else(|| message.map(str::to_owned)),
+        };
 
         let worktree = task
             .worktree

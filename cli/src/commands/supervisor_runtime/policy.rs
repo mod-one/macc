@@ -333,6 +333,13 @@ pub fn next_action(pending: &Pending, report: &Intervention, max_attempts: u32) 
         .contains(super::checkpoint_recovery::RESTART_LIMIT)
     {
         format!("Inspect checkpoint-recovery.json in the incident log directory: the same work and applicable decision binding already used their automatic restart. No checkpoint was changed by this preview. Investigate the recurring context refresh, then explicitly retry native recovery (`{RETRY}`). A new applicable decision or new checkpointed work has a separate bounded recovery budget.")
+    } else if report
+        .incident
+        .tasks
+        .iter()
+        .any(macc_core::session_store::checkpoints::recovery::prelaunch_block)
+    {
+        "Inspect checkpoint-recovery-blocked.json for the worker and any conflicting diff. After resolving the reported obstacle, run `macc coordinator resume`.".into()
     } else if report.diagnosis.as_ref().is_some_and(|d| {
         d.summary
             .contains(macc_core::session_store::checkpoints::recovery::WORKTREE_DRIFT)

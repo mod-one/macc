@@ -4,6 +4,7 @@ use crate::coordinator::model::{ResourceLock, Task, TaskRegistry};
 use crate::coordinator::{CoordinatorCursor, CoordinatorEventPayload, CoordinatorEventRecord};
 use crate::{MaccError, ProjectPaths, Result};
 use chrono::Utc;
+pub(crate) use reader::retained_performer_result;
 pub use reader::CoordinatorReader;
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};

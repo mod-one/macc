@@ -427,6 +427,7 @@ pub(super) fn apply_state_transitions(
                 let described = describe_tool_error(task, reason);
                 task.set_workflow_state(WorkflowState::Blocked);
                 preserve_active_session_chain(task);
+                capture_last_assignment_before_clear(task);
                 let branch = task.branch().unwrap_or_default().to_string();
                 if *completion_kind == PerformerCompletionKind::ErrorWithoutChanges {
                     task.worktree = None;
@@ -448,7 +449,7 @@ pub(super) fn apply_state_transitions(
                     )
                 } else {
                     format!(
-                        "{} (retry budget exhausted after {} attempt(s); committed work is unmerged on branch {})",
+                        "{} (retry budget exhausted after {} attempt(s); work is retained on branch {})",
                         described, attempts, branch
                     )
                 };

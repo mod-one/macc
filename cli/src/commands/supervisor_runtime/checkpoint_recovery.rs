@@ -30,6 +30,10 @@ fn run(
         .iter()
         .filter(|t| macc_core::supervisor::incident::repair_candidate(t))
     {
+        if apply && macc_core::session_store::checkpoints::recovery::prelaunch_block(task) {
+            roots.push(task);
+            continue;
+        }
         if task.task_runtime.last_error_code.as_deref() == Some("E903")
             && task
                 .task_runtime
@@ -89,18 +93,19 @@ fn run(
                     )
                 };
             }
-            let transfer = macc_core::session_store::checkpoints::recovery::preserve_task_work(
-                &paths.root,
-                &task.id,
-            )?;
+            use macc_core::session_store::checkpoints::recovery;
+            let transfer = if recovery::prelaunch_block(task) {
+                recovery::recover_prelaunch(&paths.root, task)?
+            } else {
+                let transfer = recovery::preserve_task_work(&paths.root, &task.id)?;
+                recovery::ensure_task_ready(&paths.root, &task.id)?;
+                transfer
+            };
             super::report::write_json(
                 &dir.join(format!("checkpoint-transfer-{}.json", ids.len())),
                 &transfer,
             )?;
-            macc_core::session_store::checkpoints::recovery::ensure_task_ready(
-                &paths.root,
-                &task.id,
-            )
+            Ok(())
         })();
         if let Err(error) = result {
             use macc_core::session_store::checkpoints::recovery;
@@ -267,6 +272,29 @@ mod tests {
             std::fs::read(paths.macc_dir.join("worktree/worker-02/retained.txt")).unwrap()
         );
         assert!(dir.join("checkpoint-transfer-0.json").is_file());
+    }
+    #[test]
+    fn native_prelaunch_incident_requeues_the_verified_original_worker() {
+        let (_temp, paths, mut incident) = fixture(false);
+        let task = &mut incident.tasks[0];
+        task.task_runtime.current_phase = Some("dev".into());
+        task.task_runtime.completion_kind = Some("error_with_changes".into());
+        task.task_runtime.last_error_origin = Some("checkpoint_preflight".into());
+        let storage = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+        let mut snapshot = storage.load_snapshot().unwrap();
+        snapshot.registry.tasks[0] = task.clone();
+        storage.save_snapshot(&snapshot).unwrap();
+        let dir = paths.macc_dir.join("log/native-prelaunch");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(recover(&paths, &incident, &dir).unwrap().unwrap(), ["A"]);
+        let registry = storage.load_registry().unwrap();
+        let task = registry.find_task("A").unwrap();
+        assert!(task.is_awaiting_same_worktree_retry());
+        assert_eq!(task.branch(), Some("worker-01"));
+        assert!(!paths
+            .macc_dir
+            .join("worktree/worker-02/retained.txt")
+            .exists());
     }
     #[test]
     fn unrelated_human_decision_stays_blocked_during_checkpoint_recovery() {

@@ -710,6 +710,7 @@ fn apply_dispatch_claim_typed(task: &mut Task, update: &DispatchClaimUpdate) {
         .extra
         .remove(crate::coordinator::scoped_prd::INCIDENT_KEY);
     runtime.extra.remove("dispatch_preparation_failure");
+    runtime.extra.remove("retained_dispatch_recovery");
     runtime
         .extra
         .remove(crate::coordinator::scoped_prd::RECOVERY_KEY);
@@ -3649,7 +3650,6 @@ mod tests {
             classified.completion_kind,
             Some(PerformerCompletionKind::SuccessWithChanges)
         );
-        assert!(classified.has_commits);
     }
 
     #[test]
@@ -3667,7 +3667,6 @@ mod tests {
             classified.completion_kind,
             Some(PerformerCompletionKind::SuccessWithChanges)
         );
-        assert!(!classified.has_commits);
     }
 
     #[test]
@@ -4597,6 +4596,9 @@ mod tests {
     #[test]
     fn error_with_changes_counts_the_attempt_when_keeping_the_worktree() {
         let repo = make_repo_with_commit_ahead("main");
+        // A failed performer may have staged and untracked work with no new commit.
+        run_git(&repo, &["reset", "--soft", "main"]);
+        fs::write(repo.join("notes.txt"), "untracked work").unwrap();
         let wt = repo.to_string_lossy().to_string();
         let mut task_val = json!({
             "id": "RETRY-COUNT-1",
@@ -5207,7 +5209,7 @@ mod tests {
     }
 
     #[test]
-    fn error_with_changes_unhealthy_worktree_is_cleared() {
+    fn error_with_changes_keeps_the_assignment_while_git_is_locked() {
         let repo = make_repo_with_commit_ahead("main");
         fs::write(repo.join(".git/index.lock"), "").expect("write index lock");
         let mut task_val = json!({
@@ -5228,7 +5230,10 @@ mod tests {
             &NormalizerRegistry::empty(),
             "2026-04-12T00:00:00Z",
         );
-        assert!(task_val["worktree"].is_null());
+        assert_eq!(
+            task_val["worktree"]["worktree_path"],
+            repo.to_str().unwrap()
+        );
         let _ = fs::remove_dir_all(&repo);
     }
 

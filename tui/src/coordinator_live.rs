@@ -277,7 +277,7 @@ pub(super) fn draw(f: &mut Frame, state: &AppState, body_area: Rect) {
         }
         if let Some(ref exp) = t.result_explanation {
             detail_lines.push(Line::from(vec![
-                Span::styled("Explanation:", Style::default().fg(theme.muted)),
+                Span::styled("Performer result:", Style::default().fg(theme.muted)),
                 Span::styled(format!(" {}", exp), Style::default().fg(theme.bad)),
             ]));
         }

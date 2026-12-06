@@ -3,6 +3,7 @@
 use super::*;
 use crate::config::{CoordinatorConfig, CoordinatorConfigResolved};
 use crate::coordinator::{decisions, model::TaskRegistry};
+use crate::session_store::checkpoints::recovery as checkpoints;
 use std::collections::BTreeSet;
 
 pub(crate) fn align_locked(
@@ -236,7 +237,141 @@ pub fn stopped(paths: &ProjectPaths, selected: Option<&str>) -> Result<Option<St
             return Ok(Some(observed));
         }
     }
+    if outcome.is_none() {
+        return resume_single_worker(paths, selected);
+    }
     Ok(outcome)
+}
+
+fn recover_workers(
+    paths: &ProjectPaths,
+    registry: &TaskRegistry,
+    position: &str,
+) -> Result<Vec<String>> {
+    let reader = crate::coordinator_storage::CoordinatorReader::for_project(paths)?;
+    let mut recoverable = Vec::new();
+    for task in registry
+        .tasks
+        .iter()
+        .filter(|task| checkpoints::prelaunch_block(task))
+    {
+        let result = checkpoints::recover_prelaunch(&paths.root, task);
+        // A later validation can still block after correcting a stale worker binding.
+        let current = reader.registry()?;
+        let current = current.find_task(&task.id).unwrap_or(task);
+        let mut lines = vec![task.id.clone()];
+        if let Some(summary) = current.retained_attempt_summary() {
+            lines.push(summary);
+        }
+        if let Some(exp) = reader.performer_result(current)? {
+            lines.push(format!("Performer result: {exp}"));
+        }
+        if let Err(e) = result {
+            lines.push(format!("Recovery blocked: {e}"));
+            return Err(invalid(format!("{position} · {}", lines.join("\n"))));
+        }
+        recoverable.push(lines.join("\n"));
+    }
+    Ok(recoverable)
+}
+
+fn start_recovered(
+    paths: &ProjectPaths,
+    cfg: &CoordinatorConfig,
+    launch: AdvisoryLock,
+) -> Result<(String, String)> {
+    let supervised = crate::service::supervisor_launch::resume_enabled(paths, cfg)?;
+    let pid = crate::service::coordinator::coordinator_restart_after_intervention(
+        paths,
+        Some(cfg),
+        &launch,
+    )?;
+    // The new run consumes its wake before dispatch. Clearing it here could
+    // erase a fresh wait recorded by a child that already stopped again.
+    drop(launch);
+    let supervision = if supervised {
+        match crate::service::supervisor_launch::attach(&paths.root, pid as u32) {
+            Ok(()) => "Supervisor attached.".to_string(),
+            Err(error) => format!("Supervisor attachment failed: {error}"),
+        }
+    } else {
+        "Supervision was not requested.".into()
+    };
+    let startup =
+        crate::service::coordinator_readiness::observe_resume(paths, pid, Duration::from_secs(3))?;
+    Ok((startup, supervision))
+}
+
+fn resume_single_worker(paths: &ProjectPaths, selected: Option<&str>) -> Result<Option<String>> {
+    if !paths.config_path.is_file() || running(paths)? {
+        return Ok(None);
+    }
+    let cfg = crate::load_canonical_config(&paths.config_path)?
+        .automation
+        .coordinator
+        .unwrap_or_default();
+    if !cfg.prd_files.is_empty() {
+        return Ok(None);
+    }
+    let reader = crate::coordinator_storage::CoordinatorReader::configured(
+        paths,
+        Some(&cfg),
+        &Default::default(),
+    )?;
+    let pending = |registry: &TaskRegistry| {
+        registry
+            .tasks
+            .iter()
+            .any(|t| checkpoints::prelaunch_block(t) || checkpoints::queued_prelaunch(t))
+    };
+    if !pending(&reader.registry()?) {
+        return Ok(None);
+    }
+    let launch = AdvisoryLock::acquire(
+        &paths.macc_dir.join("state/supervisor-intervention.lock"),
+        Duration::from_secs(2),
+        "resume retained worker",
+    )?;
+    let registry = reader.registry()?;
+    if running(paths)? || !pending(&registry) {
+        return Ok(None);
+    }
+    let prd = super::active_path(&paths.root, Some(&cfg), None)?;
+    if selected.is_some_and(|path| {
+        !crate::coordinator::worktree_roles::same_path(&paths.root.join(path), &prd)
+    }) {
+        return Err(invalid(format!(
+            "The retained run uses {}; select the matching PRD before resuming.",
+            prd.display()
+        )));
+    }
+    for task in registry
+        .tasks
+        .iter()
+        .filter(|t| checkpoints::prelaunch_block(t) || checkpoints::queued_prelaunch(t))
+    {
+        if let Some(recorded) = task
+            .task_runtime
+            .extra
+            .get("checkpoint_prd_file")
+            .and_then(|v| v.as_str())
+        {
+            if !crate::coordinator::worktree_roles::same_path(&paths.root.join(recorded), &prd) {
+                return Err(invalid(format!(
+                    "{} retains work from {recorded}; select that PRD before resuming.",
+                    task.id
+                )));
+            }
+        }
+    }
+    let messages = recover_workers(paths, &registry, &prd.display().to_string())?.join("\n");
+    crate::coordinator::state_runtime::clear_coordinator_pause_file(&paths.root)?;
+    let (startup, supervision) = start_recovered(paths, &cfg, launch)?;
+    Ok(Some(
+        format!("{} · {startup}\n{supervision}\n{messages}", prd.display())
+            .trim_end()
+            .into(),
+    ))
 }
 
 fn resume_queue(
@@ -368,7 +503,13 @@ fn resume_queue(
         &Default::default(),
         Some(cfg),
     );
-    let recoverable = super::resume_checkpoint::inspect(paths, &registry, &args, &position)?;
+    let mut recoverable = recover_workers(paths, &registry, &position)?;
+    if !recoverable.is_empty() {
+        registry = transition::registry(&paths.root, cfg)?;
+    }
+    recoverable.extend(super::resume_checkpoint::inspect(
+        paths, &registry, &args, &position,
+    )?);
     let waits = super::manual_delivery::reconcile(paths, &mut registry, cfg, &args)?;
     let automatic = config
         .automation
@@ -415,25 +556,7 @@ fn resume_queue(
     }
     crate::coordinator::state_runtime::clear_coordinator_pause_file(&paths.root)?;
     drop(queue);
-    let supervised = crate::service::supervisor_launch::resume_enabled(paths, cfg)?;
-    let pid = crate::service::coordinator::coordinator_restart_after_intervention(
-        paths,
-        Some(cfg),
-        &launch,
-    )?;
-    // The new run consumes its wake before dispatch. Clearing it here could
-    // erase a fresh wait recorded by a child that already stopped again.
-    drop(launch);
-    let supervision = if supervised {
-        match crate::service::supervisor_launch::attach(&paths.root, pid as u32) {
-            Ok(()) => "Supervisor attached.".to_string(),
-            Err(error) => format!("Supervisor attachment failed: {error}"),
-        }
-    } else {
-        "Supervision was not requested.".into()
-    };
-    let startup =
-        crate::service::coordinator_readiness::observe_resume(paths, pid, Duration::from_secs(3))?;
+    let (startup, supervision) = start_recovered(paths, cfg, launch)?;
     let actual = super::current(&paths.root, Some(cfg));
     let position = if actual.path != entry.path && !actual.completed {
         format!(

@@ -5,6 +5,10 @@ import Registry from './Registry';
 
 const getRegistryTasksMock = vi.fn();
 const getConfigMock = vi.fn();
+const runAction = vi.fn();
+vi.mock('../../store', () => ({
+  useCoordinatorStore: (select: (s: object) => unknown) => select({ runAction, pendingAction: null }),
+}));
 vi.mock('../../stores/ownershipStore', () => ({ useIsOwner: () => true }));
 vi.mock('../../api/decisions', () => ({ mutateDecisions: vi.fn() }));
 
@@ -33,6 +37,21 @@ describe('Registry page', () => {
     expect(await screen.findByLabelText('Instruction to supervisor')).toHaveValue('');
     expect(screen.getByText('Attach evidence or observation (optional)')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Send instruction' })).toBeDisabled();
+  });
+
+  it('resumes a checkpoint incident and displays the observed worker result', async () => {
+    getRegistryTasksMock.mockResolvedValue([{
+      id: 'A', state: 'blocked', checkpointPrelaunch: true, events: [],
+      retainedAttempt: 'Work retained on worker-01', lastError: 'Recovery blocked before performer start',
+      resultExplanation: 'RC-03 verification still open',
+    }]);
+    getConfigMock.mockResolvedValue({ enabledTools: [] });
+    runAction.mockResolvedValue({ resume_message: 'A · performer running · worker-01' });
+    render(<MemoryRouter initialEntries={[{ pathname: '/ops/registry', state: { selectedTaskId: 'A' } }]}><Registry /></MemoryRouter>);
+    expect(await screen.findByText(/Performer result · RC-03/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Resume retained work' }));
+    expect(runAction).toHaveBeenCalledWith('resume');
+    expect(await screen.findByText('A · performer running · worker-01')).toBeInTheDocument();
   });
 
   it('opens the selected task from navigation state', async () => {

@@ -11,7 +11,7 @@ pub(super) struct GitState {
     pub content_digest: String,
     pub changed: Vec<String>,
 }
-fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub(super) fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let out = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -139,14 +139,7 @@ pub(super) fn snapshot_for(
         }
         evidence.push(0);
     }
-    let mut changed = names(&git(root, &["diff", "--name-only", "HEAD", "-z"])?)?;
-    changed.extend(names(&git(
-        root,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    )?)?);
-    changed.retain(|p| !p.starts_with(".macc/") && p != "worktree.prd.json");
-    changed.sort();
-    changed.dedup();
+    let changed = changed_paths(root)?;
     Ok(GitState {
         revision,
         branch,
@@ -154,6 +147,33 @@ pub(super) fn snapshot_for(
         digest: digest(&[index.as_slice(), evidence.as_slice()].concat()),
         changed,
     })
+}
+pub(super) fn changed_paths(root: &Path) -> Result<Vec<String>> {
+    let mut changed = names(&git(
+        root,
+        &["diff", "--name-only", "--no-renames", "HEAD", "-z"],
+    )?)?;
+    // A staged edit can be reversed only in the working copy. A diff against
+    // HEAD alone would omit the path and lose the staged version on transfer.
+    changed.extend(names(&git(
+        root,
+        &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "HEAD",
+            "-z",
+        ],
+    )?)?);
+    changed.extend(names(&git(
+        root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?)?);
+    changed.retain(|p| !p.starts_with(".macc/") && p != "worktree.prd.json");
+    changed.sort();
+    changed.dedup();
+    Ok(changed)
 }
 pub(super) fn task_sources(root: &Path, task: &str) -> Result<(Value, BTreeMap<String, String>)> {
     let path = root.join("worktree.prd.json");

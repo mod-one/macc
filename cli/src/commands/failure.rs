@@ -144,6 +144,7 @@ impl Command for FailureCommand {
                 let task = registry.find_task_mut(task_id).ok_or_else(|| {
                     macc_core::MaccError::Validation(format!("Task not found: {}", task_id))
                 })?;
+                macc_core::session_store::checkpoints::recovery::guard_fresh_retry(task)?;
                 if let Some(t) = tool {
                     task.tool = Some(t.clone());
                 }

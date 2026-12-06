@@ -153,6 +153,9 @@ fn next_dispatch(registry: &TaskRegistry, config: &TaskSelectorConfig) -> NextDi
         // is still assigned somewhere. The one exception is a task parked for a
         // same-worktree retry, which keeps its worktree on purpose so the retry
         // can resume on top of commits the tool already made.
+        if detached_retry_exhausted(task, config.max_same_worktree_retries) {
+            continue;
+        }
         let resume_worktree = if task.has_worktree_attached() {
             match resume_worktree_for(task, config.max_same_worktree_retries) {
                 Some(resume) => Some(resume),
@@ -214,6 +217,13 @@ fn next_dispatch(registry: &TaskRegistry, config: &TaskSelectorConfig) -> NextDi
         })
 }
 
+// Registries written before unfinished edits were pinned may lack the worktree.
+fn detached_retry_exhausted(task: &Task, limit: usize) -> bool {
+    !task.has_worktree_attached()
+        && task.task_runtime.completion_kind.as_deref() == Some("error_with_changes")
+        && (limit == 0 || task.task_runtime.retries_count() > limit)
+}
+
 /// Return the worktree a parked task should resume in, or `None` when the task
 /// is not a same-worktree retry candidate or has exhausted its attempts.
 ///
@@ -225,7 +235,8 @@ fn resume_worktree_for(task: &Task, max_retries: usize) -> Option<ResumeWorktree
         return None;
     }
     if !task.is_awaiting_tool_availability_retry()
-        && !task.is_awaiting_repair_resume()
+        && (!task.is_awaiting_repair_resume()
+            || task.task_runtime.completion_kind.as_deref() == Some("error_with_changes"))
         && (max_retries == 0 || task.task_runtime.retries_count() > max_retries)
     {
         return None;
@@ -456,6 +467,15 @@ pub fn diagnose_unschedulable_tasks(
             });
         };
 
+        if detached_retry_exhausted(task, config.max_same_worktree_retries) {
+            out.push(UnschedulableTask {
+                id: task.id.clone(),
+                reason: "Retry budget spent for the retained attempt".into(),
+                branch: task.task_runtime.last_branch.clone(),
+                cause: DispatchWait::BlockedRoot,
+            });
+            continue;
+        }
         if task.has_worktree_attached()
             && resume_worktree_for(task, config.max_same_worktree_retries).is_none()
         {
@@ -1543,6 +1563,14 @@ mod tests {
         // retries (2) exceeds the budget (1) -> no longer eligible, so a task
         // that keeps failing cannot spin the dispatcher forever.
         assert!(select_next_ready_task(&parked_registry(2), &parked_cfg(1)).is_none());
+    }
+
+    #[test]
+    fn detached_partial_attempt_cannot_bypass_the_worker_budget() {
+        let mut reg = parked_registry(2);
+        reg["tasks"][0]["worktree"] = Value::Null;
+        reg["tasks"][0]["task_runtime"]["completion_kind"] = json!("error_with_changes");
+        assert!(select_next_ready_task(&reg, &parked_cfg(1)).is_none());
     }
 
     #[test]

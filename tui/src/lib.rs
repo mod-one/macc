@@ -1866,6 +1866,15 @@ fn render_coordinator_pause_overlay(f: &mut Frame, state: &AppState) {
             ),
             crate::ui::theme().warn,
         )
+    } else if let Some(s) = summary.filter(|s| s.checkpoint_prelaunch) {
+        (
+            "Retained worker recovery",
+            format!(
+                "{}\n\n{}\n\n{}\n\n[u] Resume retained work   [o] Logs   [Esc] Keep stopped",
+                s.headline, s.cause, s.next_action
+            ),
+            crate::ui::theme().warn,
+        )
     } else if let Some(reason) = state.queue_transition_pause() {
         ("PRD queue transition blocked", format!("{reason}\n\nNo task phase failed. Inspect `macc coordinator prds status` before resuming the queue.\n\n[u] Resume queue   [o] Logs   [Esc] Keep stopped"), crate::ui::theme().warn)
     } else {

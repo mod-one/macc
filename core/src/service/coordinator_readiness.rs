@@ -45,12 +45,23 @@ pub fn wait(paths: &ProjectPaths, pid: i32, timeout: Duration) -> Result<()> {
     }
 }
 
+/// A claim reserves a slot. The launcher records this identity only after spawn.
+pub fn performer_started(task: &crate::coordinator::model::Task, run_id: &str, epoch: i64) -> bool {
+    let rt = &task.task_runtime;
+    rt.run_id.as_deref() == Some(run_id)
+        && rt.coordinator_epoch == Some(epoch)
+        && rt.performer_group.as_ref().is_some_and(|group| {
+            rt.pid == Some(i64::from(group.leader)) && group.is_running().unwrap_or(false)
+        })
+}
+
 /// Observe only events belonging to this launcher's child, within the CLI latency budget.
 pub(crate) fn observe_resume(paths: &ProjectPaths, pid: i32, timeout: Duration) -> Result<String> {
     let results = paths.macc_dir.join("state/managed-command-results");
     let ready = results.join(format!("run-{pid}.ready"));
     let exit = results.join(format!("run-{pid}.exit"));
     let deadline = Instant::now() + timeout;
+    let reader = crate::coordinator_storage::CoordinatorReader::for_project(paths)?;
     loop {
         if let Ok(code) = std::fs::read_to_string(&exit) {
             if code.trim() == "0" {
@@ -65,16 +76,32 @@ pub(crate) fn observe_resume(paths: &ProjectPaths, pid: i32, timeout: Duration) 
         let child = std::fs::read_to_string(&ready)
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok());
-        if let Some(active) = crate::coordinator::tick_progress::read(&paths.root)?
-            .filter(|tick| Some(tick.pid) == child)
-            .and_then(|tick| tick.live_activity())
-        {
-            return Ok(format!(
-                "{} · {} phase{}",
-                active.task,
-                active.phase,
-                active.worker.map(|w| format!(" · {w}")).unwrap_or_default()
-            ));
+        if let Some(tick) = crate::coordinator::tick_progress::read(&paths.root)?.filter(|tick| {
+            Some(tick.pid) == child
+                && tick.process_identity.is_some()
+                && tick.process_identity
+                    == crate::process_ownership::process_identity(tick.pid.into())
+        }) {
+            let registry = reader.registry()?;
+            if let Some(task) = registry
+                .tasks
+                .iter()
+                .find(|t| performer_started(t, &tick.run_id, tick.epoch))
+            {
+                return Ok(format!(
+                    "{} · performer running · {}",
+                    task.id,
+                    task.worktree_path().unwrap_or("worker")
+                ));
+            }
+            if let Some(active) = tick.activity {
+                return Ok(format!(
+                    "{} · {} phase{}",
+                    active.task,
+                    active.phase,
+                    active.worker.map(|w| format!(" · {w}")).unwrap_or_default()
+                ));
+            }
         }
         if !crate::coordinator::helpers::is_pid_running(pid.into()) {
             return Err(startup_error(

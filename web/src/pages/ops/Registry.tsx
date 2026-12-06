@@ -18,6 +18,8 @@ import {
   getConfig 
 } from '../../api/client';
 import type { ApiRegistryTask } from '../../api/models';
+import { useCoordinatorStore } from '../../store';
+import { useIsOwner } from '../../stores/ownershipStore';
 import { Button } from '../../components/Button';
 import { StatusBadge, type StatusTone } from '../../components/StatusBadge';
 import { RightDrawer } from '../../components/RightDrawer';
@@ -47,6 +49,10 @@ const Registry: React.FC = () => {
   const [reassignTool, setReassignTool] = useState('');
   const [reassignJustification, setReassignJustification] = useState('');
   const location = useLocation();
+  const isOwner = useIsOwner();
+  const runAction = useCoordinatorStore(s => s.runAction);
+  const pendingAction = useCoordinatorStore(s => s.pendingAction);
+  const [resumeFeedback, setResumeFeedback] = useState<{ task: string; message: string } | null>(null);
 
   const tableContainerRef = useRef<HTMLDivElement>(null);
 
@@ -176,6 +182,18 @@ const Registry: React.FC = () => {
     estimateSize: () => 48,
     overscan: 10,
   });
+
+  const handleResume = async () => {
+    if (!selectedTaskId) return;
+    setResumeFeedback(null);
+    try {
+      const result = await runAction('resume');
+      setResumeFeedback({ task: selectedTaskId, message: result.resume_message ?? 'Resume requested.' });
+      await fetchRegistry(true);
+    } catch (error) {
+      setResumeFeedback({ task: selectedTaskId, message: error instanceof Error ? error.message : String(error) });
+    }
+  };
 
   const handleRequeue = async () => {
     if (!selectedTaskId) return;
@@ -364,9 +382,13 @@ const Registry: React.FC = () => {
         widthClassName="w-full max-w-2xl"
         footer={
           <div className="flex items-center gap-3">
-            <Button onClick={handleRequeue} className="flex-1 gap-2">
+            <Button
+              onClick={selectedTask?.checkpointPrelaunch ? handleResume : handleRequeue}
+              disabled={selectedTask?.checkpointPrelaunch && (!isOwner || pendingAction !== null)}
+              className="flex-1 gap-2"
+            >
               <Icons.RefreshIcon className="h-4 w-4" />
-              Requeue
+              {selectedTask?.checkpointPrelaunch ? 'Resume retained work' : 'Requeue'}
             </Button>
             <Button onClick={() => {
               setReassignTool(selectedTask?.tool || '');
@@ -384,7 +406,10 @@ const Registry: React.FC = () => {
       >
         {selectedTask && (
           <div className="space-y-8">
-            {selectedTask.state === 'blocked' && (
+            {resumeFeedback?.task === selectedTask.id && (
+              <p role="status" className="whitespace-pre-wrap">{resumeFeedback.message}</p>
+            )}
+            {selectedTask.state === 'blocked' && !selectedTask.checkpointPrelaunch && (
               <section className="space-y-3 rounded-md border border-[var(--border)] p-3">
                 <h3 className="font-medium">Change the plan, not the evidence</h3>
                 <p className="text-sm text-[var(--text-secondary)]">If the prerequisite is still unmet, send an instruction to the supervisor instead of claiming it was resolved.</p>
@@ -452,16 +477,17 @@ const Registry: React.FC = () => {
                   <Icons.AlertTriangleIcon className="h-4 w-4" />
                   Error: {selectedTask.lastErrorCode || 'FAILED'}
                 </div>
-                <div className="text-sm text-rose-200/80 font-mono break-words bg-black/20 p-2 rounded-lg leading-relaxed">
+                <div className="text-sm text-rose-200/80 font-mono whitespace-pre-wrap break-words bg-black/20 p-2 rounded-lg leading-relaxed">
                   {selectedTask.lastError}
                 </div>
-                {selectedTask.resultExplanation && (
-                  <div className="text-xs text-rose-300/90 leading-relaxed font-sans mt-2 border-t border-rose-500/10 pt-2">
-                    <span className="font-semibold block mb-0.5">Explanation:</span>
-                    {selectedTask.resultExplanation}
-                  </div>
-                )}
               </div>
+            )}
+
+            {selectedTask.retainedAttempt && <p className="text-sm">{selectedTask.retainedAttempt}</p>}
+            {selectedTask.resultExplanation && (
+              <p className="text-sm text-[var(--text-secondary)]">
+                Performer result · {selectedTask.resultExplanation}
+              </p>
             )}
 
             {selectedTask.reviewSummary && (

@@ -795,6 +795,10 @@ pub(crate) struct ApiRegistryTask {
     pub last_error: Option<String>,
     /// Latest normalized task error code.
     pub last_error_code: Option<String>,
+    /// Source and observed launch status of a retained development attempt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retained_attempt: Option<String>,
+    pub checkpoint_prelaunch: bool,
     /// Explanation of the task completion result/error.
     pub result_explanation: Option<String>,
     /// Verdict reported by a scheduler-visible gate task.

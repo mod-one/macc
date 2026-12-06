@@ -16,7 +16,6 @@ pub struct ErrorClassification {
     pub completion_kind: Option<PerformerCompletionKind>,
     pub completion_success: bool,
     pub completion_authority: CompletionAuthority,
-    pub has_commits: bool,
     pub tool_error: Option<ToolError>,
 }
 
@@ -124,7 +123,6 @@ pub fn classify_completion_error(
         completion_kind,
         completion_success,
         completion_authority: completion_resolution.authority,
-        has_commits,
         tool_error,
     }
 }

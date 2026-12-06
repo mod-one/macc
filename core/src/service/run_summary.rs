@@ -36,6 +36,8 @@ pub struct CoordinatorRunSummary {
     pub scoped_prd: Option<crate::coordinator::scoped_prd::Incident>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor: Option<SupervisorAnnotation>,
+    #[serde(default)]
+    pub checkpoint_prelaunch: bool,
     pub status: String,
     pub severity: String,
     pub headline: String,
@@ -192,12 +194,27 @@ pub fn load_latest_run_summary(
     let dependent_task_ids = blocked_task
         .map(|task| dependent_tasks(registry, &task.id))
         .unwrap_or_default();
-    let cause = blocked_task
-        .and_then(|task| {
-            crate::coordinator::phase_diagnostics::compliance_block(task)
-                .map(|b| b.describe())
-                .or_else(|| task_error_message(task))
-        })
+    let mut cause = blocked_task.and_then(|task| {
+        crate::coordinator::phase_diagnostics::compliance_block(task)
+            .map(|b| b.describe())
+            .or_else(|| task_error_message(task))
+    });
+    let checkpoint_prelaunch =
+        blocked_task.is_some_and(crate::session_store::checkpoints::recovery::prelaunch_block);
+    if let Some(task) = blocked_task.filter(|_| checkpoint_prelaunch) {
+        let mut lines = Vec::new();
+        if let Some(result) =
+            crate::coordinator_storage::retained_performer_result(Some(sqlite), task)?
+        {
+            lines.push(format!("Performer result: {result}"));
+        }
+        let rt = &task.task_runtime;
+        if let Some(reason) = rt.last_error_message.as_ref().or(rt.last_error.as_ref()) {
+            lines.push(format!("Recovery obstacle: {reason}"));
+        }
+        cause = Some(lines.join("\n"));
+    }
+    let cause = cause
         .or_else(|| latest.stop_reason.clone())
         .unwrap_or_else(|| default_cause(&latest.status).to_string());
     let error_code = blocked_task
@@ -240,6 +257,7 @@ pub fn load_latest_run_summary(
             .map(crate::coordinator::control::task_revision)
             .transpose()?,
         scoped_prd: None,
+        checkpoint_prelaunch,
         supervisor: None,
         status: latest.status.clone(),
         severity: severity.to_string(),
@@ -397,6 +415,11 @@ fn severity_for(
 
 fn headline_for(run: &CoordinatorRun, blocked: Option<&Task>, dependent_count: usize) -> String {
     if let Some(task) = blocked {
+        if crate::session_store::checkpoints::recovery::prelaunch_block(task) {
+            return task
+                .retained_attempt_summary()
+                .unwrap_or_else(|| format!("{} · retained worker recovery required", task.id));
+        }
         if crate::coordinator::phase_diagnostics::compliance_block(task).is_some() {
             return format!("Independent review blocked {} on a governed decision; {} remaining task(s) depend on it.", task.id, dependent_count);
         }
@@ -445,6 +468,12 @@ fn headline_for(run: &CoordinatorRun, blocked: Option<&Task>, dependent_count: u
 
 fn next_action_for(run: &CoordinatorRun, blocked: Option<&Task>, code: Option<&str>) -> String {
     if let Some(task) = blocked {
+        if crate::session_store::checkpoints::recovery::prelaunch_block(task) {
+            return format!(
+                "Run `macc coordinator resume` to reconcile the retained attempt for {}.",
+                task.id
+            );
+        }
         if crate::coordinator::phase_diagnostics::context_refresh_blocked(task) {
             return format!("Run `macc coordinator resume` to refresh the retained {} context for {}. Review worktree changes when prompted.",task.task_runtime.current_phase.as_deref().unwrap_or("execution"),task.id);
         }
