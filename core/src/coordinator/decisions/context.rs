@@ -212,6 +212,7 @@ impl Store {
                         | "expired"
                         | "awaiting_effects"
                         | "awaiting_supervisor"
+                        | "awaiting_publication"
                         | "conditional"
                         | "investigating_requested"
                         | "blocked_external"

@@ -430,11 +430,18 @@ impl Store {
             .ok_or_else(|| error("Decision belongs to a different plan/branch scope"))
     }
     pub fn decision(&self, id: &str) -> crate::Result<Decision> {
-        decode(&sql(self.db.query_row(
-            "SELECT payload FROM requests WHERE id=?1",
-            [id],
-            |r| r.get::<_, String>(0),
-        ))?)
+        self.find_decision(id)?
+            .ok_or_else(|| error(format!("Unknown decision '{id}'")))
+    }
+
+    pub(crate) fn find_decision(&self, id: &str) -> crate::Result<Option<Decision>> {
+        let payload = sql(self
+            .db
+            .query_row("SELECT payload FROM requests WHERE id=?1", [id], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional())?;
+        payload.as_deref().map(decode).transpose()
     }
     pub fn scoped_history(&self, plan: &Plan) -> crate::Result<Vec<Value>> {
         let shared = self

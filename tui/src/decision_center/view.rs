@@ -196,6 +196,21 @@ impl Center {
                         ));
                     }
                 }
+                if let Some(notice) = d.publication_notice() {
+                    summary.push_str(&format!("\n{notice}\n"));
+                }
+                if let Some(err) = &d.publication_error {
+                    summary.push_str(&format!("\n{err}\n"));
+                }
+                for (id, publication) in &d.publications {
+                    summary.push_str(&format!(
+                        "\nQualification PRD · option {id}\n{}\n",
+                        publication.diff()
+                    ));
+                    if let Some(sha) = &publication.git_commit {
+                        summary.push_str(&format!("Published in {sha}\n"));
+                    }
+                }
                 if let Some(operation) = &d.request.operation_spec {
                     summary.push_str(&format!(
                         "\nExact external operation requested:\n{}\n",

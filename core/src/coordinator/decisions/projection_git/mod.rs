@@ -50,7 +50,7 @@ fn entry(root: &Path, revision: &str, path: &str) -> Result<Vec<u8>> {
     )
 }
 
-fn blob(root: &Path, revision: &str, path: &str) -> Result<Option<Vec<u8>>> {
+pub(super) fn blob(root: &Path, revision: &str, path: &str) -> Result<Option<Vec<u8>>> {
     let entry = entry(root, revision, path)?;
     if entry.is_empty() {
         return Ok(None);
@@ -200,6 +200,21 @@ pub(crate) struct PublishedPrd {
 }
 
 impl PublishedPrd {
+    pub(super) fn commit(&self) -> &str {
+        &self.commit
+    }
+
+    pub(super) fn for_decision(decision: &super::Decision) -> Option<Self> {
+        if decision.status != "resolved" {
+            return None;
+        }
+        let (_, binding) = decision.selected_publication()?;
+        Some(Self {
+            source: binding.edit.source.clone(),
+            commit: binding.git_commit.clone()?,
+        })
+    }
+
     pub(super) fn for_plan(store: &Store, plan: &Plan) -> Result<Option<Self>> {
         let commit: Option<String> = super::store::sql(store.db.query_row(
             "SELECT json_extract(payload,'$.git_commit') FROM events WHERE plan_id=?1 AND kind='graph.projection.rebuilt' AND json_extract(payload,'$.version')=?2 AND json_type(payload,'$.git_commit')='text' ORDER BY seq DESC LIMIT 1",

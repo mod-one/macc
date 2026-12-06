@@ -14,6 +14,13 @@ pub(crate) fn response_mode(explicit: Option<&str>, structured: bool) -> Result<
 
 pub(crate) fn answer_result(decision: &dm::Decision) -> Value {
     let mut value = json!(decision);
+    if let Some(notice) = decision.publication_notice() {
+        value["message"] = json!(format!(
+            "{notice}. Inspect the diff with macc decisions show {}.",
+            decision.id
+        ));
+        return value;
+    }
     value["message"] = json!(match decision.status.as_str() {
         "awaiting_supervisor" => "Response recorded. Waiting for the supervisor to interpret the instruction and prepare authorized effects; no task has been unblocked by this response.",
         "awaiting_effects" => "Response recorded. Plan effects are pending; recording an answer does not apply them.",

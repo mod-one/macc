@@ -70,6 +70,43 @@ impl Wake {
     }
 }
 
+/// Older precondition failures stopped before there was a decision wake ticket.
+pub(crate) fn arm_publication_wait(
+    paths: &ProjectPaths,
+    source: &str,
+    reference: &str,
+    decisions: BTreeSet<String>,
+) -> Result<()> {
+    let _queue = super::super::progress_store::lock(&paths.root)?;
+    let progress = load(&paths.root)?;
+    if !matches!(progress.status.as_str(), "blocked" | "failed" | "paused") {
+        return Ok(());
+    }
+    let Some(entry) = progress
+        .entries
+        .get(progress.next)
+        .filter(|e| e.path == source)
+    else {
+        return Ok(());
+    };
+    let _lock = super::projection::wake_lock(&paths.root)?;
+    let mut ticket = Wake::load(&paths.root)?.unwrap_or_else(|| Wake {
+        entry: entry.clone(),
+        reference: reference.into(),
+        decisions: Default::default(),
+        operator_requested: false,
+        projection: None,
+    });
+    if ticket.entry == *entry
+        && ticket.reference == reference
+        && !decisions.is_subset(&ticket.decisions)
+    {
+        ticket.decisions.extend(decisions);
+        ticket.save_locked(paths)?;
+    }
+    Ok(())
+}
+
 /// Persist the wake before exiting the run. An answer racing the stop can
 /// then be observed by either the answering client or this coordinator.
 pub(crate) fn arm_blocked_run(
@@ -187,6 +224,7 @@ pub(super) fn eligible_wake(root: &Path) -> Result<Option<Wake>> {
     if running(&ProjectPaths::from_root(root))? {
         return Ok(None);
     }
+    decisions::replay_approved_publications(root, &ticket.reference)?;
     if !super::projection::projection_acknowledged(root, &ticket)? {
         return Ok(None);
     }

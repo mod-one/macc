@@ -331,6 +331,9 @@ impl Store {
             .collect::<Vec<_>>();
         for id in ids {
             let d = self.decision(&id)?;
+            if d.requires_human_renewal && !d.publications.is_empty() {
+                continue;
+            }
             if d.status == "investigating"
                 && (!d.request.missing_facts.is_empty()
                     || d.investigation

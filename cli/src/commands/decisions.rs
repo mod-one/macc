@@ -949,7 +949,19 @@ fn execute(root: &Path, action: &Action) -> Result<Value> {
                 store.apply_operator(&intent, proof.as_ref(), &actor)
             }
         },
-        Action::Show { id } => Ok(json!(store.decision(id)?)),
+        Action::Show { id } => {
+            let decision = store.decision(id)?;
+            let mut view = json!(decision);
+            if !decision.publications.is_empty() {
+                view["qualification_diffs"] = json!(decision
+                    .publications
+                    .iter()
+                    .map(|(option, p)| (option, p.diff()))
+                    .collect::<std::collections::BTreeMap<_, _>>());
+                view["publication_status"] = json!(decision.publication_notice());
+            }
+            Ok(view)
+        }
         Action::TaskContext { task } => Ok(json!(store.context_history(&plan.id, task)?)),
         Action::History => Ok(json!(store.scoped_history(&plan)?)),
         Action::Verify => {

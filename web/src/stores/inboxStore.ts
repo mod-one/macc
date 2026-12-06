@@ -8,7 +8,7 @@ export function awaitingApprovals(status: ApiCoordinatorStatus | null) {
 }
 
 export function awaitingDecisions(snapshot: DecisionSnapshot | null) {
-  return (snapshot?.decisions ?? []).filter(d => d.status === 'pending_human' || d.status === 'blocked_external');
+  return (snapshot?.decisions ?? []).filter(d => d.status === 'pending_human' || d.status === 'blocked_external' || d.status === 'awaiting_publication');
 }
 
 // Shared with the dialogs already mounted in Layout. Opening the Inbox or

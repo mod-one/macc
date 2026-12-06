@@ -67,6 +67,7 @@ pub fn sync(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Result<()> 
     store.refresh_conditions(&plan, &p)?;
     store.expire_requests(&plan)?;
     store.reevaluate_pending(&plan, &p)?;
+    store.recover_plan_publications(&plan, registry)?;
     plan = store.plan(&plan.id)?;
     store.project(root)?;
     let published_prd = PublishedPrd::for_plan(&store, &plan)?;
@@ -179,24 +180,7 @@ pub fn sync(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Result<()> 
                 continue;
             }
             task.task_runtime.extra.remove("native_context_refresh");
-            let pending = super::waiting::PendingDecision {
-                id: decision.id.clone(),
-                version: decision.version,
-                status: decision.status.clone(),
-                task_id: task.id.clone(),
-                owner_task_id: decision.request.task_id.clone(),
-                question: decision.request.question.clone(),
-                action: decision
-                    .request
-                    .intervention
-                    .as_ref()
-                    .map(|i| i.action.clone()),
-                inaccessible_reason: decision
-                    .request
-                    .intervention
-                    .as_ref()
-                    .map(|i| i.inaccessible_reason.clone()),
-            };
+            let pending = super::waiting::PendingDecision::for_task(decision, &task.id);
             if active {
                 pending.record_binding(&mut task.task_runtime);
             } else {
@@ -248,11 +232,19 @@ pub fn sync(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Result<()> 
                 .extra
                 .insert("context_refresh_revision".into(), revision);
             if task.has_worktree_attached() {
+                let published_target =
+                    crate::coordinator::phase_diagnostics::decision_wait_id(task)
+                        .and_then(|id| {
+                            decisions
+                                .iter()
+                                .find(|d| d.id == id && d.request.task_id == task.id)
+                        })
+                        .and_then(PublishedPrd::for_decision);
                 let Some(base) = crate::coordinator::retained_reconciliation::reconcile(
                     root,
                     task,
                     &reference,
-                    published_prd.as_ref(),
+                    published_target.as_ref().or(published_prd.as_ref()),
                 ) else {
                     continue;
                 };
@@ -361,6 +353,7 @@ fn blocks_task(status: &str) -> bool {
             | "expired"
             | "awaiting_effects"
             | "awaiting_supervisor"
+            | "awaiting_publication"
             | "conditional"
             | "investigating_requested"
             | "blocked_external"
@@ -625,6 +618,7 @@ impl Store {
             outcome: String::new(),
             patch_applied: apply_graph && proposed_graph.is_some(),
         });
+        d.mark_publication_pending();
         sql(tx.execute(
             "UPDATE requests SET payload=?2 WHERE id=?1",
             rusqlite::params![id, encode(&d)?],

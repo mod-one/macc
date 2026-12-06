@@ -189,7 +189,7 @@ mod wake;
 pub(crate) use projection::reconcile_projected_wake;
 pub use wake::wake_after_decision;
 use wake::Wake;
-pub(crate) use wake::{arm_blocked_run, cancel_wait, wake_after_answer};
+pub(crate) use wake::{arm_blocked_run, arm_publication_wait, cancel_wait, wake_after_answer};
 
 fn running_pid(paths: &ProjectPaths) -> Result<Option<u32>> {
     if let Some(pid) = crate::engine::active_coordinator_pid(paths) {
@@ -228,6 +228,9 @@ pub(crate) fn live_resume_status(
 }
 
 pub fn stopped(paths: &ProjectPaths, selected: Option<&str>) -> Result<Option<String>> {
+    if !running(paths)? {
+        decisions::recover_target_publications(&paths.root)?;
+    }
     let outcome = resume_queue(paths, selected, None)?;
     // An answer may have committed just before the wait ticket was persisted.
     if outcome.is_some()

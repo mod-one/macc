@@ -64,6 +64,22 @@ pub(super) async fn intervene(
         report.diagnosis = Some(diagnosis);
         return Err(MaccError::Validation(detail));
     }
+    let publications = macc_core::coordinator::decisions::recover_target_publications(&paths.root)?;
+    let mut candidates = report
+        .incident
+        .tasks
+        .iter()
+        .filter(|task| incident::repair_candidate(task))
+        .peekable();
+    if candidates.peek().is_some() && candidates.all(|task| publications.contains_key(&task.id)) {
+        report.status = "waiting_condition".into();
+        report.detail = publications
+            .into_iter()
+            .map(|(task, message)| format!("{task}: {message}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Ok(());
+    }
     if let Some(diagnosis) = super::resume_checks::recorded_wait(
         &paths.root,
         canonical.automation.coordinator.as_ref(),

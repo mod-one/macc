@@ -53,7 +53,7 @@ export default function Inbox({ section }: { section: 'approvals' | 'decisions' 
         <ul className="divide-y divide-[var(--border)]">
           {questions.map(d => <li key={d.id} className="py-3">
             <button type="button" className="text-left text-[var(--accent)] hover:underline"
-              onClick={() => useInboxStore.setState({ decisionToInspect: d })}>{d.request.task_id} · {d.request.question}</button>
+              onClick={() => useInboxStore.setState({ decisionToInspect: d })}>{d.request.task_id} · {d.status === 'awaiting_publication' ? 'Decision approved · review qualification PRD publication' : d.request.question}</button>
           </li>)}
         </ul>
       )}

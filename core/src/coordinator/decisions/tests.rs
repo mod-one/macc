@@ -406,6 +406,7 @@ fn human_can_apply_recommended_graph_proposal_explicitly() {
     let (_tmp, mut store, plan, _, p) = fixture();
     let mut r = question("plan-change");
     r.options = vec![OptionChoice {
+        target_edit: None,
         intervention_response: None,
         proposed_patch: None,
         requires_replan: false,
@@ -1042,6 +1043,7 @@ fn free_text_and_rejection_never_implicitly_apply_proposed_patch() {
     let (_tmp, mut s, plan, _, p) = fixture();
     let mut r = question("custom-answer");
     r.options = vec![OptionChoice {
+        target_edit: None,
         intervention_response: None,
         proposed_patch: None,
         requires_replan: false,
@@ -1916,3 +1918,6 @@ fn prd_queue_wait_arms_without_manual_resume_and_handles_each_answer_once() {
     assert!(arm_blocked_run(&paths, &cfg, &entry, &mut handled).unwrap());
     assert!(!arm_blocked_run(&paths, &cfg, &entry, &mut handled).unwrap());
 }
+
+#[path = "target_publication/tests.rs"]
+mod target_publication_tests;

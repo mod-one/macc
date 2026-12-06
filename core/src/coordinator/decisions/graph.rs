@@ -166,6 +166,22 @@ impl Store {
         let raw =
             std::fs::read(projection_path(root, &source)?).map_err(|e| error(e.to_string()))?;
         let graph: Value = serde_json::from_slice(&raw).map_err(|e| error(e.to_string()))?;
+        let (plan, registered) = self.register_graph(source, reference, graph, registry)?;
+        drop(_fence);
+        if registered {
+            self.inherit_project_instructions(&plan)?;
+        }
+        Ok(plan)
+    }
+
+    pub(super) fn register_graph(
+        &mut self,
+        source: String,
+        reference: &str,
+        graph: Value,
+        registry: &TaskRegistry,
+    ) -> crate::Result<(Plan, bool)> {
+        let key = digest(&json!([self.project_id, source, reference]));
         let tx = sql(self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate))?;
@@ -182,7 +198,7 @@ impl Store {
                 return Err(super::file_review::drift_error(&plan, &graph));
             }
             sql(tx.commit())?;
-            return Ok(plan);
+            return Ok((plan, false));
         }
         let known = registry
             .external_merged_task_ids
@@ -208,9 +224,7 @@ impl Store {
         ))?;
         event(&tx, &plan.id, "plan.imported", &plan)?;
         sql(tx.commit())?;
-        drop(_fence);
-        self.inherit_project_instructions(&plan)?;
-        Ok(plan)
+        Ok((plan, true))
     }
     pub fn preview_patch(
         &self,

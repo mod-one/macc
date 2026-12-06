@@ -142,9 +142,21 @@ fn refresh_resolved_decision(
         || rt.last_error_code.as_deref() != Some("E903")
         || !matches!(
             rt.last_error_origin.as_deref(),
-            Some("decision_context_refresh" | "decisions")
+            Some("decision_context_refresh" | "decisions" | "precondition")
         )
     {
+        return Ok(());
+    }
+    if let Some(reason) = rt
+        .extra
+        .get("qualification_publication_error")
+        .and_then(|v| v.as_str())
+    {
+        summary.headline = format!("{} · qualification diff could not be prepared", task.id);
+        summary.cause = reason.to_owned();
+        summary.unmet_preconditions = vec![reason.to_owned()];
+        summary.next_action =
+            "Review the reported PRD changes, then run macc coordinator resume.".into();
         return Ok(());
     }
     let previous = rt
@@ -158,7 +170,29 @@ fn refresh_resolved_decision(
     let Some(store) = crate::coordinator::decisions::Store::inspect_registered(&paths.root)? else {
         return Ok(());
     };
-    let decision = store.decision(id)?;
+    let Some(decision) = store.find_decision(id)? else {
+        return Ok(());
+    };
+    if let Some(message) = decision
+        .publication_notice()
+        .filter(|_| decision.request.task_id == task.id)
+    {
+        summary.headline = format!("{} · {}", task.id, message);
+        summary.cause = decision
+            .publication_error
+            .as_ref()
+            .unwrap_or(&message)
+            .clone();
+        summary.unmet_preconditions = vec![summary.cause.clone()];
+        summary.next_action = match decision.status.as_str() {
+            "resolved" => "Qualification PRD published. Run macc coordinator resume to check the retained phase.".into(),
+            _ => format!("Review the qualification diff in the Inbox or run macc decisions show {id}."),
+        };
+        return Ok(());
+    }
+    if rt.last_error_origin.as_deref() == Some("precondition") {
+        return Ok(());
+    }
     if decision.status == "resolved" {
         let reason = if rt.last_error_origin.as_deref() == Some("decision_context_refresh") {
             rt.last_error_message

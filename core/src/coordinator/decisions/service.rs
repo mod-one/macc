@@ -750,7 +750,15 @@ impl Store {
             outcome: String::new(),
             patch_applied: apply_graph && proposed_graph.is_some(),
         });
-        let decision = Decision {
+        if origin == "supervisor_reconciliation"
+            && request.options.iter().any(|o| o.target_edit.is_some())
+        {
+            return Err(error("A supervisor response cannot add a qualification edit outside its reviewed proposal"));
+        }
+        let publications = self.prepare_publications(plan, &request)?;
+        let mut decision = Decision {
+            publications,
+            publication_error: None,
             effects_commit: None,
             requester_actor: actor.into(),
             requester_origin: origin.into(),
@@ -810,6 +818,7 @@ impl Store {
             }),
             investigation: Some(triage.report),
         };
+        decision.mark_publication_pending();
         let tx = sql(self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate))?;
@@ -953,6 +962,7 @@ impl Store {
             pending.status.as_str(),
             "resolved"
                 | "awaiting_supervisor"
+                | "awaiting_publication"
                 | "rejected"
                 | "awaiting_effects"
                 | "conditional"
@@ -1242,6 +1252,7 @@ impl Store {
             outcome: input.outcome.as_str().into(),
             patch_applied: input.apply_patch,
         });
+        decision.mark_publication_pending();
         sql(tx.execute(
             "UPDATE requests SET payload=?2 WHERE id=?1",
             rusqlite::params![id, encode(&decision)?],
@@ -1266,6 +1277,13 @@ impl Store {
         drop(_fence);
         if input.instruction_scope == InstructionScope::Project {
             self.refresh_project_instructions()?;
+        }
+        if decision.status == "awaiting_publication" {
+            // The approval has committed. A failed projection is replayed by resume.
+            if let Err(err) = self.attempt_publication(id) {
+                tracing::warn!(%err, decision=id, "Qualification publication pending");
+            }
+            decision = self.decision(id)?;
         }
         if let Err(error) = crate::prd_queue::recovery::wake_after_answer(&self.root, id) {
             tracing::warn!(%error,"Decision recorded; coordinator wake deferred");
@@ -1415,7 +1433,7 @@ impl Store {
         let mut pending: std::collections::VecDeque<(i64, String)> = {
             let mut stmt = sql(self
                 .db
-                .prepare("SELECT id,plan_id FROM outbox WHERE applied=0 AND (?1 IS NULL OR plan_id=?1) ORDER BY id"))?;
+                .prepare("SELECT id,plan_id FROM outbox WHERE applied=0 AND (?1 IS NULL OR plan_id=?1) AND (?1 IS NOT NULL OR json_extract(payload,'$.qualification_decision') IS NULL) ORDER BY id"))?;
             let rows = sql(stmt.query_map([selected_plan], |r| Ok((r.get(0)?, r.get(1)?))))?;
             rows.map(sql).collect::<Result<_>>()?
         };

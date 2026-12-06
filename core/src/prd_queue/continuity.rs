@@ -54,6 +54,10 @@ pub(super) fn unavailable(decision: &decisions::Decision) -> bool {
                     && matches!(resolution.outcome.as_str(), "" | "answer")
             });
     supervisor_owned
+        || decision.status == "awaiting_publication"
+        || decision.status == "pending_human"
+            && decision.requires_human_renewal
+            && !decision.publications.is_empty()
         || decision.request.kind == "intervention"
             && matches!(
                 decision.status.as_str(),

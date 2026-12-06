@@ -318,3 +318,20 @@ it('disables direct approval when the proposal request changes while its preview
   expect(screen.getByRole('button',{name:'Send answer'})).toBeDisabled();
   expect(api.mutate).not.toHaveBeenCalled();
 });
+
+it('shows the qualification path, revision and exact added step before confirming', async () => {
+  const data = snapshot();
+  const current = data.decisions[0];
+  current.version = 3;
+  current.publications = {sqlite: {
+    edit: {source: 'release/014.json', task_id: 'VERIFY', append_step: 'Record both observations'},
+    base_version: 2, previous_steps: ['Retain the original evidence'],
+  }};
+  api.get.mockResolvedValue(data);
+  render(<DecisionCenter/>);
+  await screen.findByRole('dialog');
+  expect(screen.getByText('Review qualification PRD change · release/014.json · sqlite')).toBeVisible();
+  expect(screen.getByText('VERIFY · plan v2')).toBeVisible();
+  expect(screen.getByText(/\+ Record both observations/)).toBeVisible();
+  expect(api.mutate).not.toHaveBeenCalled();
+});

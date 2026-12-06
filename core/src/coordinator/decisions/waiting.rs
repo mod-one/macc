@@ -101,6 +101,7 @@ fn find_pending_in_plan(
             d.status.as_str(),
             "pending_human"
                 | "awaiting_supervisor"
+                | "awaiting_publication"
                 | "blocked_external"
                 | "conditional"
                 | "expired"
@@ -111,20 +112,7 @@ fn find_pending_in_plan(
         ) && store.decision_applies(plan, &d, task)?
             && !store.project_instruction_reconciled_for_plan(&d, plan)?
         {
-            return Ok(Some(PendingDecision {
-                id: d.id,
-                version: d.version,
-                status: d.status,
-                task_id: task.into(),
-                question: d.request.question,
-                owner_task_id: d.request.task_id,
-                action: d.request.intervention.as_ref().map(|i| i.action.clone()),
-                inaccessible_reason: d
-                    .request
-                    .intervention
-                    .as_ref()
-                    .map(|i| i.inaccessible_reason.clone()),
-            }));
+            return Ok(Some(PendingDecision::for_task(&d, task)));
         }
     }
     Ok(None)
@@ -195,7 +183,45 @@ pub(super) fn clear_wait_binding(runtime: &mut crate::coordinator::model::TaskRu
 }
 
 impl PendingDecision {
+    pub(super) fn for_task(decision: &Decision, task: &str) -> Self {
+        let review = decision.status == "pending_human"
+            && decision.requires_human_renewal
+            && !decision.publications.is_empty();
+        Self {
+            id: decision.id.clone(),
+            version: decision.version,
+            status: if review {
+                "publication_review".into()
+            } else {
+                decision.status.clone()
+            },
+            task_id: task.into(),
+            owner_task_id: decision.request.task_id.clone(),
+            question: decision
+                .publication_notice()
+                .unwrap_or_else(|| decision.request.question.clone()),
+            action: decision
+                .request
+                .intervention
+                .as_ref()
+                .map(|v| v.action.clone()),
+            inaccessible_reason: decision
+                .request
+                .intervention
+                .as_ref()
+                .map(|v| v.inaccessible_reason.clone()),
+        }
+    }
     pub fn reason(&self) -> String {
+        if matches!(
+            self.status.as_str(),
+            "awaiting_publication" | "publication_review"
+        ) {
+            return format!(
+                "{}. Inspect the exact change with macc decisions show {}.",
+                self.question, self.id
+            );
+        }
         if self.status == "awaiting_supervisor" {
             return format!("DM_PENDING: Response recorded for decision {}. Waiting for supervisor reconciliation; start the supervisor if it is stopped. No verification or plan change has been applied", self.id);
         }

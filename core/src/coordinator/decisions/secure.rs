@@ -239,7 +239,16 @@ pub(super) fn verify_signature(
 pub fn answer_challenge(d: &Decision, input: &AnswerInput, p: &Policy) -> serde_json::Value {
     let mut input = input.clone();
     input.attestation = None;
-    serde_json::json!({"action":"decision.answer","project_scope":d.plan_id,"decision_id":d.id,"version":d.version,"subject_digest":d.subject_digest,"policy_digest":digest(p),"answer":input})
+    let mut challenge = serde_json::json!({"action":"decision.answer","project_scope":d.plan_id,"decision_id":d.id,"version":d.version,"subject_digest":d.subject_digest,"policy_digest":digest(p),"answer":input});
+    if let Some(binding) = input.option.as_ref().and_then(|id| d.publications.get(id)) {
+        challenge["qualification_change"] = serde_json::json!([
+            binding.plan_id,
+            binding.base_version,
+            binding.edit,
+            binding.previous_steps
+        ]);
+    }
+    challenge
 }
 impl Store {
     pub(super) fn verify_human_binding(&self, d: &Decision, p: &Policy) -> crate::Result<()> {

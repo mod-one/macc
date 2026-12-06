@@ -30,7 +30,15 @@ pub(super) fn reconcile(
                 .map(|sha| format!("Code integrated into {reference} ({sha}). "))
                 .unwrap_or_default();
             if pending.owner_task_id == task.id || pending.owner_task_id == "*" {
-                waits.push((pending.id.clone(),format!("{prefix}{}: {}. Review decision {} in the Inbox to provide evidence or propose a governed deferral.",task.id,pending.reason(),pending.id)));
+                let action = if matches!(
+                    pending.status.as_str(),
+                    "awaiting_publication" | "publication_review"
+                ) {
+                    format!("{prefix}{}: {}", task.id, pending.reason())
+                } else {
+                    format!("{prefix}{}: {}. Review decision {} in the Inbox to provide evidence or propose a governed deferral.", task.id, pending.reason(), pending.id)
+                };
+                waits.push((pending.id.clone(), action));
             }
             continue;
         }

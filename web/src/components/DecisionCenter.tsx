@@ -150,6 +150,16 @@ export function DecisionCenter() {
             {!supervisorProposal(current) && !!(selectedPatch??current.request.proposed_patch) && <section><h4>Proposed graph changes — explicit acceptance required</h4><ul className="list-disc pl-5">{describePatch(selectedPatch??current.request.proposed_patch).map((line,i)=><li key={i}>{line}</li>)}</ul><details><summary>Exact patch data</summary><pre className="max-h-60 overflow-auto whitespace-pre-wrap text-xs">{JSON.stringify(selectedPatch??current.request.proposed_patch,null,2)}</pre></details></section>}
             {current.resolution && <section><h4>Recorded outcome</h4><p className="whitespace-pre-wrap">{current.resolution.text}</p><pre className="whitespace-pre-wrap text-sm">{current.resolution.fields?.result}</pre>{current.resolution.conditions?.map(c=><p key={c.id}>Required condition: {c.description} {c.task_id?` · Verification task ${c.task_id}`:''} {c.source_path?` · Evidence ${c.source_path} ${c.source_digest}`:''}</p>)}<p className="text-xs">{current.resolution.origin} · {current.resolution.actor} · {current.resolution.recorded_at}</p></section>}
             {canReplace && !canRespond && <button type="button" disabled={busy || !fresh || fresh.version!==current.version || fresh.status!==current.status} onClick={replaceResponse} className="rounded border px-3 py-2">Replace recorded response</button>}
+            {Object.entries(current.publications ?? {}).map(([option, publication]) => <details key={option} open={current.status === 'pending_human'}>
+              <summary>Review qualification PRD change · {publication.edit.source} · {option}</summary>
+              <p>{publication.edit.task_id} · plan v{publication.base_version}</p>
+              <pre className="whitespace-pre-wrap">{publication.previous_steps.includes(publication.edit.append_step)
+                ? 'Step already present: ' + publication.edit.append_step
+                : [...publication.previous_steps.map(step => '  ' + step), '+ ' + publication.edit.append_step].join('\n')}</pre>
+              {publication.git_commit && <p>Published in {publication.git_commit}</p>}
+            </details>)}
+            {current.status === 'awaiting_publication' && <p role="status">Decision approved · qualification PRD publication pending.</p>}
+            {current.publication_error && <p role="alert">{current.publication_error}</p>}
             {canRespond && <DecisionResponseForm key={keyOf(current)} current={current} snapshot={snapshot} draft={draft} update={updateDraft} busy={busy}
               stale={!fresh || fresh.version !== current.version || fresh.status !== current.status} selectedPatch={selectedPatch}
               attestation={attestation} setAttestation={setAttestation} onError={setError} run={runIntent}

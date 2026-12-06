@@ -293,6 +293,7 @@ impl Store {
             }
             .into();
             d.version += 1;
+            d.mark_publication_pending();
             self.save_interaction(&d, "coordinator", "conditions_satisfied")?;
             count += 1;
         }

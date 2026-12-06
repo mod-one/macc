@@ -97,7 +97,11 @@ pub(super) fn draw(f: &mut Frame, s: &AppState, area: Rect) {
             } else {
                 format!(
                     "{}\n\n{}\n\n{}\n\nDecision {} · revision {}",
-                    d.request.question, d.request.context, d.status, d.id, d.version
+                    d.request.question,
+                    d.request.context,
+                    d.publication_notice().as_deref().unwrap_or(&d.status),
+                    d.id,
+                    d.version
                 )
             }
         });

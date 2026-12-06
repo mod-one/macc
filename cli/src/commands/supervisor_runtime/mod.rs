@@ -89,6 +89,7 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
         policy::Ledger::default()
     };
     let mut stall_observation = None;
+    let mut publication_incident = None;
     let response_owner = responses::owner();
     loop {
         // Response reconciliation precedes wake/replay and does not require an incident.
@@ -205,6 +206,18 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
             if let Some(incident) =
                 incident::inspect_with_config(&paths, canonical.automation.coordinator.as_ref())?
             {
+                // A previous binary may already have escalated the incident before
+                // creating a wake ticket. Replay native publications independently
+                // of the ledger's AI diagnosis/restart budget.
+                if publication_incident.as_ref() != Some(&incident.id)
+                    && incident
+                        .tasks
+                        .iter()
+                        .any(|task| task.task_runtime.last_error_code.as_deref() == Some("E903"))
+                {
+                    macc_core::coordinator::decisions::recover_target_publications(&paths.root)?;
+                    publication_incident = Some(incident.id.clone());
+                }
                 let now = chrono::Utc::now().timestamp();
                 let context = policy::context(&paths, &incident, &canonical, now)?;
                 let completed = ledger.completed.contains(&incident.id);

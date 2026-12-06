@@ -358,7 +358,10 @@ impl Center {
         self.save_drafts();
     }
     fn inbox_pending(status: &str) -> bool {
-        matches!(status, "pending_human" | "blocked_external")
+        matches!(
+            status,
+            "pending_human" | "blocked_external" | "awaiting_publication"
+        )
     }
     fn inbox_entries(&self, history: bool) -> impl Iterator<Item = &Value> {
         self.snapshot

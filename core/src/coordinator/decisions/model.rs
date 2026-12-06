@@ -1,3 +1,4 @@
+use super::{TargetEdit, TargetPublication};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -201,6 +202,8 @@ pub struct Impact {
 #[serde(deny_unknown_fields)]
 pub struct OptionChoice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_edit: Option<TargetEdit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intervention_response: Option<super::InterventionResponse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_patch: Option<Patch>,
@@ -318,6 +321,10 @@ pub struct Resolution {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Decision {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub publications: BTreeMap<String, TargetPublication>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effects_commit: Option<EffectCommit>,
     #[serde(default)]
