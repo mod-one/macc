@@ -159,7 +159,16 @@ pub fn run_tui_with_launch(mode: LaunchMode) -> Result<()> {
             state.watch_logs_only = logs_only;
             state.watch_events_only = events_only;
         }
-        LaunchMode::Default => {}
+        LaunchMode::Default => {
+            // Open on the live view while a coordinator or supervisor is at work.
+            if state
+                .project_paths
+                .as_ref()
+                .is_some_and(macc_core::service::coordinator::coordinator_or_supervisor_running)
+            {
+                state.goto_screen(Screen::CoordinatorLive);
+            }
+        }
     }
 
     run_app(&mut guard.terminal, &mut state)?;

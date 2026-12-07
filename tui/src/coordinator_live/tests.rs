@@ -192,16 +192,7 @@ fn supervisor_selection_changes_detail_and_disables_worker_commands() {
     export_buffer("live-supervisor", &s, 120, 36);
     let compact = text(&render(&s, 48, 40));
     for label in [
-        "Health",
-        "Worker",
-        "Task ID",
-        "Status",
-        "Tool",
-        "Model",
-        "Effort",
-        "Age",
-        "Phase",
-        "HB",
+        "Health", "Worker", "Task ID", "Status", "Tool", "Model", "Effort", "Age", "Phase", "HB",
     ] {
         assert!(compact.contains(label), "{compact}");
     }

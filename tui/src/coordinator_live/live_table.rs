@@ -10,16 +10,7 @@ use macc_core::{
 };
 
 const HEADERS: [&str; 10] = [
-    "Health",
-    "Worker",
-    "Task ID",
-    "Status",
-    "Tool",
-    "Model",
-    "Effort",
-    "Age",
-    "Phase",
-    "HB",
+    "Health", "Worker", "Task ID", "Status", "Tool", "Model", "Effort", "Age", "Phase", "HB",
 ];
 
 struct TaskRow {

@@ -4,6 +4,7 @@ import Layout from './components/Layout';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 
 // Lazy load all pages for code splitting
+const Start = lazy(() => import('./pages/Start'));
 const Welcome = lazy(() => import('./pages/Welcome'));
 const Init = lazy(() => import('./pages/Init'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
@@ -42,7 +43,7 @@ const App: React.FC = () => {
       <Routes>
         <Route path="/" element={<Layout />}>
           {/* Index route redirects to /welcome */}
-          <Route index element={<Navigate to="/welcome" replace />} />
+          <Route index element={<Start />} />
           
           <Route path="welcome" element={<Welcome />} />
           <Route path="init" element={<Init />} />

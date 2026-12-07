@@ -253,6 +253,8 @@ pub struct ToolCooldownEntry {
 #[derive(Debug, Clone, Default)]
 pub struct CoordinatorStatus {
     pub running: bool,
+    /// A supervisor process is alive for this project.
+    pub supervisor_running: bool,
     pub total: usize,
     pub todo: usize,
     pub active: usize,
@@ -1620,6 +1622,7 @@ pub fn get_coordinator_status(paths: &ProjectPaths) -> Result<CoordinatorStatus>
     let registry = reader.registry()?;
     let mut status = CoordinatorStatus {
         running: super::coordinator::coordinator_is_running(paths)?,
+        supervisor_running: super::coordinator::supervisor_is_running(paths),
         ..Default::default()
     };
     let (total, todo, active, blocked, merged) = registry.counts();

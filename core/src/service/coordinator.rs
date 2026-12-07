@@ -96,6 +96,19 @@ fn active_managed_command(
     Ok(list_managed_commands(paths)?.into_iter().next())
 }
 
+/// A supervisor process is alive for this project (observation only).
+pub fn supervisor_is_running(paths: &ProjectPaths) -> bool {
+    matches!(
+        crate::supervisor::instance::Instance::observed_running(&paths.root),
+        Ok(Some(_))
+    )
+}
+
+/// Clients open on the live view while either loop is at work.
+pub fn coordinator_or_supervisor_running(paths: &ProjectPaths) -> bool {
+    coordinator_is_running(paths).unwrap_or(false) || supervisor_is_running(paths)
+}
+
 /// Observe the coordinator without consuming a managed command's exit result.
 pub(crate) fn coordinator_is_running(paths: &ProjectPaths) -> Result<bool> {
     if crate::engine::active_coordinator_pid(paths).is_some() {
@@ -839,6 +852,16 @@ mod managed_command_result_tests {
             .expect("read coordinator status");
         assert!(status.running);
         assert_eq!(status.active, 0);
+        assert!(!status.supervisor_running);
+        assert!(super::coordinator_or_supervisor_running(&paths));
+    }
+
+    #[test]
+    fn clients_open_on_the_default_page_when_nothing_runs() {
+        let root = tempfile::tempdir().expect("temp project");
+        let paths = ProjectPaths::from_root(root.path());
+        assert!(!super::supervisor_is_running(&paths));
+        assert!(!super::coordinator_or_supervisor_running(&paths));
     }
 
     #[test]

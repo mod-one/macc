@@ -154,6 +154,8 @@ export interface ApiCoordinatorRunSummary {
 
 export interface ApiCoordinatorStatus {
   running?: boolean;
+  /** A supervisor process is alive for this project. */
+  supervisor_running?: boolean;
   total: number;
   todo: number;
   active: number;

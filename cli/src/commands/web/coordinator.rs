@@ -17,6 +17,7 @@ use std::sync::atomic::Ordering;
 #[derive(Debug, Serialize)]
 pub(super) struct ApiCoordinatorStatus {
     pub running: bool,
+    pub supervisor_running: bool,
     pub total: usize,
     pub todo: usize,
     pub active: usize,
@@ -63,6 +64,7 @@ impl From<CoordinatorStatus> for ApiCoordinatorStatus {
     fn from(status: CoordinatorStatus) -> Self {
         Self {
             running: status.running,
+            supervisor_running: status.supervisor_running,
             total: status.total,
             todo: status.todo,
             active: status.active,
