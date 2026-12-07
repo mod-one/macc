@@ -4,12 +4,17 @@ use crate::SaveSubcommands;
 
 #[derive(clap::Args)]
 pub(crate) struct CoordinatorArgs {
-    /// Coordinator command (run, control-plane-run, dispatch, advance, resume, sync, sync-prd, status, reconcile, block-task, unblock-task, approvals, approve, reject, request-changes, unlock, cleanup, retry-phase, cutover-gate, stop, sessions, validate-transition, validate-runtime-transition, runtime-status-from-event, storage-import, storage-export, events-export, storage-verify, storage-sync, select-ready-task, state-apply-transition, state-set-runtime, state-task-field, state-task-exists, state-counts, state-locks, state-set-merge-pending, state-set-merge-processed, state-increment-retries, state-upsert-slo-warning, state-slo-metric)
+    /// Coordinator command (run, control-plane-run, dispatch, advance, resume, sync, sync-prd, status, reconcile, block-task, unblock-task, approvals, approve, reject, request-changes, unlock, cleanup, retry-phase, cutover-gate, stop, sessions, validate-transition, validate-runtime-transition, runtime-status-from-event, storage-import, storage-export, events-export, storage-verify, storage-sync, select-ready-task, state-apply-transition, state-set-runtime, state-task-field, state-task-exists, state-counts, state-locks, state-set-merge-pending, state-set-merge-processed, state-increment-retries, state-upsert-slo-warning, state-slo-metric, recovery-refs)
     /// Use `prds help` to manage the ordered PRD file queue and visual editor.
     /// For unblock-task use --task ID with --evidence PROOF, or --instruction TEXT
     /// to request supervised plan changes without directly unblocking the task.
     /// Evidence is information for the performer, never an instruction: evidence
     /// that reads as one is refused unless --evidence-only confirms it.
+    /// An instruction can change acceptance criteria, defer a check to a later
+    /// verification task, or add a task; it cannot declare a check passed, mark a
+    /// task validated, or merge work that was not delivered. An instruction about
+    /// a decision owned by another task belongs to that task, and replaces older
+    /// open instructions on the same subject.
     #[arg(default_value = "run")]
     pub(crate) command_name: String,
     /// Start the coordinator after a relative delay, for example 30m or 2h

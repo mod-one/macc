@@ -370,9 +370,13 @@ impl Center {
             .into_iter()
             .flatten()
             .filter(move |decision| {
+                // Stalled intermediate decisions are surfaced as pending: no
+                // native step will move them on without the operator.
+                let stalled =
+                    dm::watchdog::stall_reason_json(decision, chrono::Utc::now()).is_some();
                 decision["status"]
                     .as_str()
-                    .is_some_and(|status| Self::inbox_pending(status) != history)
+                    .is_some_and(|status| (Self::inbox_pending(status) || stalled) != history)
             })
     }
     pub(crate) fn inbox_rows(&self, history: bool) -> Vec<dm::Decision> {

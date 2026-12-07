@@ -128,27 +128,26 @@ fn reconcile_inner(
     }
     let tree = crate::git::worktree_content_tree(path)?;
     let index_tree = git(path, &["write-tree"])?;
-    let snapshot = git(
+    // Dated by HEAD, not by the clock: identical retained work always yields
+    // the same backup commits, so a repeated attempt reuses its backup ref
+    // instead of minting a new one.
+    let stamp = format!(
+        "{} +0000",
+        git(path, &["log", "-1", "--format=%ct", &head])?
+    );
+    let snapshot = backup_commit(
         path,
-        &[
-            "commit-tree",
-            &tree,
-            "-p",
-            &head,
-            "-m",
-            "wip: preserve retained task before prerequisite repair",
-        ],
+        &tree,
+        &head,
+        "wip: preserve retained task before prerequisite repair",
+        &stamp,
     )?;
-    let index = git(
+    let index = backup_commit(
         path,
-        &[
-            "commit-tree",
-            &index_tree,
-            "-p",
-            &head,
-            "-m",
-            "wip: preserve retained task index",
-        ],
+        &index_tree,
+        &head,
+        "wip: preserve retained task index",
+        &stamp,
     )?;
     let backup = format!("refs/macc/recovery/{snapshot}-{index}");
     git(root, &["update-ref", &backup, &snapshot])?;
@@ -174,6 +173,7 @@ fn reconcile_inner(
         action: "archive retained task recovery".into(),
         source,
     })?;
+    super::recovery_refs::retain_for_task(root, &task.id, &backup);
     if head == target {
         return Ok(target);
     }
@@ -295,6 +295,45 @@ fn reconcile_inner(
         &["update-ref", &format!("refs/heads/{branch}"), &base, &head],
     )?;
     Ok(base)
+}
+
+fn backup_commit(
+    path: &Path,
+    tree: &str,
+    parent: &str,
+    message: &str,
+    stamp: &str,
+) -> Result<String> {
+    let envs = [("GIT_AUTHOR_DATE", stamp), ("GIT_COMMITTER_DATE", stamp)];
+    let out = crate::git::run_git_output_with_env(
+        path,
+        &["commit-tree", tree, "-p", parent, "-m", message],
+        &envs,
+        "preserve retained task work",
+    )?;
+    if !out.status.success() {
+        return Err(MaccError::Validation(format!(
+            "Retained task reconciliation failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().into())
+}
+
+/// Everything a reconciliation attempt depends on: reference tip, worker
+/// HEAD, full worktree content and index. Equal inputs mean an earlier
+/// failure would repeat exactly, so it must not be retried automatically.
+pub(crate) fn reconcile_inputs(root: &Path, task: &Task, reference: &str) -> Option<String> {
+    let path = Path::new(task.worktree_path()?);
+    let target = git(
+        root,
+        &["rev-parse", "--verify", &format!("refs/heads/{reference}")],
+    )
+    .ok()?;
+    let head = git(path, &["rev-parse", "HEAD"]).ok()?;
+    let content = crate::git::worktree_content_tree(path).ok()?;
+    let index = git(path, &["write-tree"]).ok()?;
+    Some(format!("{target}:{head}:{content}:{index}"))
 }
 
 fn merge_tree(path: &Path, local: &str, target: &str, backup: &str) -> Result<String> {

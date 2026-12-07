@@ -14,17 +14,31 @@ pub enum UnblockOutcome {
         decision_id: String,
         version: u64,
         status: String,
+        /// Routing advice and replaced older instructions, when any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notice: Option<String>,
     },
 }
 
 impl UnblockOutcome {
     pub fn message(&self) -> String {
+        let base = self.base_message();
+        match self {
+            Self::Recorded {
+                notice: Some(notice),
+                ..
+            } => format!("{base}\n{notice}"),
+            _ => base,
+        }
+    }
+
+    fn base_message(&self) -> String {
         match self {
             Self::Applied { task_id } => format!("Task {task_id} unblocked using the supplied evidence. No verification result was declared by this action.\nRecorded as evidence only: the performer reads it as information, not as an instruction. To change acceptance criteria or the plan, use `macc coordinator unblock-task --task {task_id} --instruction \"<change request>\"`."),
-            Self::Recorded { task_id, decision_id, version, status } if status != "awaiting_supervisor" => format!(
+            Self::Recorded { task_id, decision_id, version, status, .. } if status != "awaiting_supervisor" => format!(
                 "Instruction draft saved for {task_id}: decision {decision_id} v{version} ({status}). Open Inbox to review and independently approve the exact response. CLI: inspect `macc decisions show {decision_id}`, then use `macc decisions answer {decision_id} --version {version} --response-mode custom --text <exact-message> --challenge` and submit its signed --attestation-file. No response was transmitted and the task remains blocked."
             ),
-            Self::Recorded { task_id, decision_id, version, status } => format!(
+            Self::Recorded { task_id, decision_id, version, status, .. } => format!(
                 "Instruction recorded for {task_id}: decision {decision_id} v{version} ({status}). The task remains blocked while the supervisor prepares authorized changes. Inspect `macc decisions show {decision_id}`; if the supervisor is stopped, start it with `macc supervisor start`."
             ),
         }
@@ -70,18 +84,25 @@ pub fn submit_intent_scoped(
                 "Decision management is disabled. Review and explicitly enable it with `macc decisions config --enabled true` before submitting an instruction; the task was not unblocked.".into(),
             ));
         }
-        let decision = dm::submit_unblock_instruction_scoped(
+        let route = dm::instruction_route(&paths.root, task_id).ok().flatten();
+        let receipt = dm::submit_instruction(
             &paths.root,
             task_id,
             instruction,
             evidence,
             instruction_scope,
         )?;
+        let notice: Vec<String> = route
+            .map(|r| r.notice(task_id))
+            .into_iter()
+            .chain(receipt.notice())
+            .collect();
         return Ok(UnblockOutcome::Recorded {
             task_id: task_id.into(),
-            decision_id: decision.id,
-            version: decision.version,
-            status: decision.status,
+            decision_id: receipt.decision.id,
+            version: receipt.decision.version,
+            status: receipt.decision.status,
+            notice: (!notice.is_empty()).then(|| notice.join(" ")),
         });
     }
     if instruction_scope != dm::InstructionScope::Task {

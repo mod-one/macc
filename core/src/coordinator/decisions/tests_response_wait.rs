@@ -477,3 +477,205 @@ fn self_filed_replan_rearms_retained_planning_handoff_after_the_filer_exits() {
     assert!(wait.contains("planning-only attempt of task A"));
     assert!(!wait.contains("awaits operator resolution"));
 }
+
+#[test]
+fn conflicting_retained_planning_handoff_retries_only_when_its_inputs_change() {
+    use crate::coordinator::{repair_handoff::RESUME_KEY, RuntimeStatus, WorkflowState};
+    let (tmp, mut store, plan, mut registry, p) = fixture();
+    let root = tmp.path();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    std::fs::write(root.join("shared.txt"), "base\n").unwrap();
+    git(root, &["add", "shared.txt"]);
+    git(root, &["commit", "-m", "Shared file"]);
+    let kept = root.join(".macc/worktree/retained");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "retained-branch",
+            kept.to_str().unwrap(),
+            "main",
+        ],
+    );
+    // Retained, uncommitted work and a later reference change touch the same lines.
+    std::fs::write(kept.join("shared.txt"), "worker\n").unwrap();
+    std::fs::write(root.join("shared.txt"), "reference\n").unwrap();
+    git(root, &["commit", "-am", "Sibling task merged"]);
+    {
+        let task = registry.find_task_mut("A").unwrap();
+        task.state = "in_progress".into();
+        task.tool = Some("fake".into());
+        task.task_runtime.current_phase = Some("dev".into());
+        task.task_runtime.pid = Some(std::process::id() as i64);
+        task.worktree = Some(
+            serde_json::from_value(
+                json!({"worktree_path":kept,"branch":"retained-branch","base_branch":"main"}),
+            )
+            .unwrap(),
+        );
+    }
+    let r: Request = serde_json::from_value(json!({"idempotency_key":"conflict-replan","topic":"conflict-replan","task_id":"A","question":"Should AC-02 accept unavailable provider feedback?","context":"Provider callbacks are postponed","investigated":["Probed both callback routes"],"recommendation":"Revise AC-02","risk":"high","impact":{"shared_contract":true,"evidence":["Callback routes return 404"]}})).unwrap();
+    let d = store.submit(&plan, r, "agent:A", "agent", &p).unwrap();
+    let answer = AnswerInput {
+        response_mode: Some(AnswerMode::Structured),
+        text: "Keep the buttons; postpone callback validation".into(),
+        effects: AnswerEffects::Replan,
+        ..Default::default()
+    };
+    store
+        .answer_details(&d.id, d.version, &answer, "Human", &p)
+        .unwrap();
+    sync(root, &root.join("prd.json"), &mut registry).unwrap();
+    {
+        let task = registry.find_task_mut("A").unwrap();
+        task.task_runtime.pid = None;
+        task.set_workflow_state(WorkflowState::Todo);
+        task.task_runtime.set_status(RuntimeStatus::Idle);
+    }
+    let recovery_refs = || {
+        let out = std::process::Command::new("git")
+            .current_dir(root)
+            .args(["for-each-ref", "refs/macc/recovery"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().count()
+    };
+    let conflict_events = || {
+        std::fs::read_to_string(root.join(".macc/log/events.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("Repair conflicts with retained task"))
+            .count()
+    };
+
+    sync(root, &root.join("prd.json"), &mut registry).unwrap();
+    let task = registry.find_task("A").unwrap();
+    assert_eq!(task.workflow_state(), Some(WorkflowState::Blocked));
+    assert!(!task.task_runtime.extra.contains_key(RESUME_KEY));
+    let (refs, events) = (recovery_refs(), conflict_events());
+    assert!(refs >= 1, "the original work is backed up once");
+
+    // Unchanged conflict: later refreshes must not retry the merge.
+    for _ in 0..3 {
+        sync(root, &root.join("prd.json"), &mut registry).unwrap();
+    }
+    let task = registry.find_task("A").unwrap();
+    assert_eq!(task.workflow_state(), Some(WorkflowState::Blocked));
+    assert_eq!(recovery_refs(), refs, "no new recovery ref per refresh");
+    assert_eq!(conflict_events(), events, "no repeated task_blocked event");
+    assert_eq!(
+        std::fs::read_to_string(kept.join("shared.txt")).unwrap(),
+        "worker\n"
+    );
+
+    // After an operator unblock the handoff is attempted again; the same
+    // retained content reuses its backup instead of minting a new ref.
+    registry
+        .find_task_mut("A")
+        .unwrap()
+        .set_workflow_state(WorkflowState::Todo);
+    for _ in 0..3 {
+        sync(root, &root.join("prd.json"), &mut registry).unwrap();
+    }
+    assert_eq!(
+        registry.find_task("A").unwrap().workflow_state(),
+        Some(WorkflowState::Blocked)
+    );
+    assert_eq!(recovery_refs(), refs, "identical work reuses its backup");
+
+    // Changed inputs (the operator edits the retained work) are retried
+    // automatically, once, without an unblock.
+    std::fs::write(kept.join("shared.txt"), "worker, revised\n").unwrap();
+    for _ in 0..3 {
+        sync(root, &root.join("prd.json"), &mut registry).unwrap();
+    }
+    assert_eq!(
+        recovery_refs(),
+        refs * 2,
+        "one new backup for the new content"
+    );
+    // Resolving the conflict lets the next refresh re-arm the handoff.
+    std::fs::write(kept.join("shared.txt"), "reference\n").unwrap();
+    sync(root, &root.join("prd.json"), &mut registry).unwrap();
+    let task = registry.find_task("A").unwrap();
+    assert_eq!(task.workflow_state(), Some(WorkflowState::Todo));
+    assert!(task.task_runtime.extra.contains_key(RESUME_KEY));
+}
+
+#[test]
+fn instructions_route_to_the_decision_owner_and_replace_older_ones() {
+    use crate::coordinator::WorkflowState;
+    let (tmp, mut store, plan, mut registry, p) = fixture();
+    let root = tmp.path();
+    // A files a contract question; B waits on it (the AND-AUTH-001/VERIFY case).
+    let r: Request = serde_json::from_value(json!({"idempotency_key":"owner-question","topic":"owner-question","task_id":"A","question":"Should AC-02 require provider proof?","context":"Callbacks postponed","investigated":["Probed callbacks"],"recommendation":"Revise AC-02","risk":"high","impact":{"shared_contract":true,"evidence":["404"]}})).unwrap();
+    let d = store.submit(&plan, r, "agent:A", "agent", &p).unwrap();
+    for (id, wait) in [("A", None), ("B", Some(d.id.clone()))] {
+        let task = registry.find_task_mut(id).unwrap();
+        task.set_workflow_state(WorkflowState::Blocked);
+        if let Some(wait) = wait {
+            task.task_runtime
+                .extra
+                .insert("decision_wait".into(), json!(wait));
+        }
+    }
+    crate::coordinator::state::coordinator_state_registry_save(
+        root,
+        &BTreeMap::new(),
+        &registry.to_value().unwrap(),
+    )
+    .unwrap();
+
+    let route = super::instruction_route(root, "B")
+        .unwrap()
+        .expect("B waits on A");
+    assert_eq!(route.owner_task, "A");
+    assert!(route.owner_blocked);
+    assert!(
+        route.notice("B").contains("belongs to A"),
+        "{}",
+        route.notice("B")
+    );
+    assert!(super::instruction_route(root, "A").unwrap().is_none());
+
+    // The first instruction lands on B; the corrected one on A replaces it.
+    let first =
+        super::submit_instruction(root, "B", "Keep the buttons", "", Default::default()).unwrap();
+    assert!(first.withdrawn.is_empty());
+    let second = super::submit_instruction(
+        root,
+        "A",
+        "Keep the buttons; AC-02 must not require provider proof",
+        "",
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        second.withdrawn,
+        vec![first.decision.id.clone()],
+        "{:?}",
+        second.notice()
+    );
+    assert!(second
+        .notice()
+        .unwrap()
+        .contains("Replaced older instruction"));
+    let store = Store::open(root).unwrap();
+    assert_eq!(
+        store.decision(&first.decision.id).unwrap().status,
+        "withdrawn"
+    );
+    assert_ne!(
+        store.decision(&second.decision.id).unwrap().status,
+        "withdrawn"
+    );
+}

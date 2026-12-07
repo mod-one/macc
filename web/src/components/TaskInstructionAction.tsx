@@ -18,7 +18,7 @@ export function TaskInstructionAction({ task }: { task: Task }) {
   const [pending, setPending] = useState(false);
   const inFlight = useRef(false);
   const [error, setError] = useState<string | null>(null);
-  const [receipt, setReceipt] = useState<{ id: string; version: number; status: string } | null>(null);
+  const [receipt, setReceipt] = useState<{ id: string; version: number; status: string; notice?: string } | null>(null);
   const id = useId();
   const eligible = task.state === 'blocked' && isOwner;
 
@@ -38,7 +38,8 @@ export function TaskInstructionAction({ task }: { task: Task }) {
         || !('status' in result) || typeof result.status !== 'string') {
         throw new Error('No decision receipt was returned. Inspect Inbox before retrying; your draft is kept.');
       }
-      setReceipt({ id: result.id, version: result.version, status: result.status });
+      const notice = 'notice' in result && typeof result.notice === 'string' ? result.notice : undefined;
+      setReceipt({ id: result.id, version: result.version, status: result.status, notice });
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not record the instruction. Your draft is kept.');
     } finally {
@@ -110,6 +111,10 @@ export function TaskInstructionAction({ task }: { task: Task }) {
             The supervisor will prepare any necessary changes. Important effects require their own authorization.
             Deferred checks remain obligations, not successful verifications.
           </p>
+          <p className="text-sm">
+            An instruction can change acceptance criteria, defer a check to a later verification task, or add a task.
+            It cannot declare a check passed, mark a task validated, or merge work that was not delivered.
+          </p>
           {!eligible && !receipt && <p role="alert">{!isOwner ? 'Request control before sending. Your draft is kept.' : 'This task is no longer blocked. Review its current state before requesting a change.'}</p>}
           {error && <p role="alert" className="whitespace-pre-wrap text-[var(--error)]">{error}</p>}
           {receipt && (
@@ -117,6 +122,7 @@ export function TaskInstructionAction({ task }: { task: Task }) {
               <p><strong>{receipt.status === 'awaiting_supervisor' ? 'Instruction recorded' : 'Instruction draft saved'}</strong>: {receipt.id} v{receipt.version}</p>
               <p>Status: {receipt.status === 'awaiting_supervisor' ? 'Awaiting supervisor' : receipt.status}</p>
               <p>No task was unblocked or verification declared successful by this submission.</p>
+              {receipt.notice && <p className="whitespace-pre-wrap">{receipt.notice}</p>}
               {receipt.status === 'awaiting_supervisor'
                 ? <p>Delivery, acknowledgement and applied effects are separate steps. If the supervisor is stopped, start it with <code>macc supervisor start</code>.</p>
                 : <p>No response was transmitted. Open Inbox to review and independently approve the exact response through the configured broker or a signed approver challenge. Your text is preserved.</p>}

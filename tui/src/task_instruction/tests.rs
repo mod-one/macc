@@ -8,6 +8,8 @@ fn panel() -> Panel {
         graph_version: 1,
         task: "VERIFY".into(),
         reason: "Supported host unavailable".into(),
+        route: None,
+        alternative: None,
     };
     let mut panel = Panel {
         open: true,

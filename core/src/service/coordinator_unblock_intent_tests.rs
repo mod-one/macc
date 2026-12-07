@@ -98,6 +98,7 @@ fn recorded_instruction_does_not_claim_unblock_or_compliance() {
         decision_id: "D".into(),
         version: 3,
         status: "awaiting_supervisor".into(),
+        notice: None,
     };
     let value = serde_json::to_value(&receipt).unwrap();
     assert_eq!(value["outcome"], "recorded");

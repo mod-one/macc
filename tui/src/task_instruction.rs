@@ -60,6 +60,10 @@ struct Target {
     graph_version: u64,
     task: String,
     reason: String,
+    /// The selected task waits on a decision owned by another task.
+    route: Option<dm::InstructionRoute>,
+    /// The other possible recipient (task, blocker) when the route redirects.
+    alternative: Option<(String, String)>,
 }
 impl Target {
     fn key(&self) -> String {
@@ -109,11 +113,47 @@ impl Panel {
                 .draft()
                 .is_some_and(|d| d.receipt.is_none() && !d.instruction.text.trim().is_empty())
     }
+    /// Fields and buttons: instruction, evidence, send, later, scope and,
+    /// when the decision belongs to another task, the recipient switch.
+    fn fields(&self) -> usize {
+        if self
+            .target
+            .as_ref()
+            .is_some_and(|t| t.alternative.is_some())
+        {
+            6
+        } else {
+            5
+        }
+    }
+    fn switch_recipient(&mut self) {
+        let Some(target) = self.target.as_mut() else {
+            return;
+        };
+        let Some((task, reason)) = target.alternative.take() else {
+            return;
+        };
+        let previous = (
+            std::mem::replace(&mut target.task, task),
+            std::mem::replace(&mut target.reason, reason),
+        );
+        target.alternative = Some(previous);
+        let key = target.key();
+        self.drafts.entry(key).or_default();
+    }
     pub fn key(&mut self, key: KeyCode) -> bool {
+        let fields = self.fields();
         match key {
             KeyCode::Esc => self.open = false,
-            KeyCode::Tab => self.field = (self.field + 1) % 5,
-            KeyCode::BackTab => self.field = (self.field + 4) % 5,
+            KeyCode::Tab => self.field = (self.field + 1) % fields,
+            KeyCode::BackTab => self.field = (self.field + fields - 1) % fields,
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
+                if self.field == 5
+                    && self.pending.is_none()
+                    && self.draft().is_some_and(|d| d.receipt.is_none()) =>
+            {
+                self.switch_recipient();
+            }
             KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
                 if self.field == 4
                     && self.pending.is_none()
@@ -197,16 +237,32 @@ impl AppState {
             }
             let (_, plan) = dm::inspect_plan(&root)?;
             let registry = dm::registry_for_plan(&root, &plan)?;
-            let reason = registry
-                .find_task(&task.task_id)
-                .and_then(|t| t.task_runtime.last_error_message.clone())
-                .unwrap_or_default();
+            let blocker = |id: &str| {
+                registry
+                    .find_task(id)
+                    .and_then(|t| t.task_runtime.last_error_message.clone())
+                    .unwrap_or_default()
+            };
+            let reason = blocker(&task.task_id);
+            // An instruction about another task's decision goes to that task
+            // by default; the form says so and can switch back.
+            let route = dm::instruction_route(&root, &task.task_id).ok().flatten();
+            let (task_id, reason, alternative) = match &route {
+                Some(r) if r.owner_blocked => (
+                    r.owner_task.clone(),
+                    blocker(&r.owner_task),
+                    Some((task.task_id.clone(), reason)),
+                ),
+                _ => (task.task_id.clone(), reason, None),
+            };
             Ok(Target {
                 root,
                 plan_id: plan.id,
                 graph_version: plan.graph_version,
-                task: task.task_id,
+                task: task_id,
                 reason,
+                route,
+                alternative,
             })
         })();
         match result {
@@ -264,11 +320,13 @@ impl AppState {
                 }) {
                     return Err(dm::error("This task ID also exists in another PRD. Instructions currently support only unambiguous active-plan tasks. A retained-plan selector is not available; open the plan-scoped decision in Inbox instead. Your draft is kept."));
                 }
-                let decision = dm::submit_unblock_instruction_scoped(&root, &task, &instruction, &evidence, scope)?;
+                let receipt = dm::submit_instruction(&root, &task, &instruction, &evidence, scope)?;
+                let decision = &receipt.decision;
+                let notice = receipt.notice().map(|n| format!(" {n}")).unwrap_or_default();
                 if decision.resolution.is_none() {
-                    return Ok(format!("Instruction draft saved: {} v{}. Open Inbox to approve the exact response with the configured broker or an independent signature. No response was transmitted; the task remains blocked.", decision.id, decision.version));
+                    return Ok(format!("Instruction draft saved: {} v{}. Open Inbox to approve the exact response with the configured broker or an independent signature. No response was transmitted; the task remains blocked.{notice}", decision.id, decision.version));
                 }
-                Ok(format!("Instruction recorded: {} v{} ({}). No task was unblocked or verification declared successful. Track delivery, acknowledgement and applied effects in Inbox. If the supervisor is stopped, start it with `macc supervisor start`.", decision.id, decision.version, decision.status))
+                Ok(format!("Instruction recorded for {task}: {} v{} ({}). No task was unblocked or verification declared successful. Track delivery, acknowledgement and applied effects in Inbox. If the supervisor is stopped, start it with `macc supervisor start`.{notice}", decision.id, decision.version, decision.status))
             })().map_err(|e| e.to_string());
             let _ = tx.send((key, result));
         });

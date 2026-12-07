@@ -16,15 +16,28 @@ impl Panel {
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(6),
+                Constraint::Length(9),
                 Constraint::Min(4),
                 Constraint::Length(5),
                 Constraint::Length(4),
                 Constraint::Length(2),
             ])
             .split(inner);
+        let routing = match (&target.route, &target.alternative) {
+            (Some(route), Some((selected, _))) if route.owner_task == target.task => format!(
+                "\n{} Sending to {}; switch with [Send to].",
+                route.notice(selected),
+                target.task
+            ),
+            (Some(route), Some(_)) => format!(
+                "\nSending to {} as selected; {} owns decision {}.",
+                target.task, route.owner_task, route.decision_id
+            ),
+            (Some(route), None) => format!("\n{}", route.notice(&target.task)),
+            _ => String::new(),
+        };
         f.render_widget(Paragraph::new(format!(
-            "Send your exact instruction to the supervisor. This does not claim that a prerequisite is satisfied, approve a change, or restart the task.\nScope: {}. Project scope examines all queued PRDs now and future PRDs until revoked; no other project is affected.\nCurrent blocker: {}", draft.scope.as_str(), target.reason
+            "Send your exact instruction to the supervisor. This does not claim that a prerequisite is satisfied, approve a change, or restart the task.\n{}\nScope: {}. Project scope examines all queued PRDs now and future PRDs until revoked; no other project is affected.{routing}\nCurrent blocker: {}", dm::INSTRUCTION_CAPABILITIES, draft.scope.as_str(), target.reason
         )).wrap(Wrap { trim: false }), rows[0]);
         editor(
             f,
@@ -75,6 +88,16 @@ impl Panel {
                     Span::styled(
                         format!("[Scope: {}]", draft.scope.as_str()),
                         button(self.field == 4),
+                    ),
+                    Span::raw("  "),
+                    Span::styled(
+                        match &target.alternative {
+                            Some((other, _)) => {
+                                format!("[Send to: {} · switch to {other}]", target.task)
+                            }
+                            None => String::new(),
+                        },
+                        button(self.field == 5),
                     ),
                 ]),
                 Line::from(

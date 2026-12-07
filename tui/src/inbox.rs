@@ -95,11 +95,18 @@ pub(super) fn draw(f: &mut Frame, s: &AppState, area: Rect) {
             if s.inbox_raw {
                 serde_json::to_string_pretty(d).unwrap_or_default()
             } else {
+                let stalled = macc_core::coordinator::decisions::watchdog::stall_reason(
+                    &d.status,
+                    &d.created_at,
+                    chrono::Utc::now(),
+                );
                 format!(
                     "{}\n\n{}\n\n{}\n\nDecision {} · revision {}",
                     d.request.question,
                     d.request.context,
-                    d.publication_notice().as_deref().unwrap_or(&d.status),
+                    stalled
+                        .or_else(|| d.publication_notice())
+                        .unwrap_or_else(|| d.status.clone()),
                     d.id,
                     d.version
                 )
@@ -108,7 +115,22 @@ pub(super) fn draw(f: &mut Frame, s: &AppState, area: Rect) {
         (
             decisions
                 .iter()
-                .map(|d| vec![d.request.task_id.clone(), d.status.clone()])
+                .map(|d| {
+                    let stalled = macc_core::coordinator::decisions::watchdog::stall_reason(
+                        &d.status,
+                        &d.created_at,
+                        chrono::Utc::now(),
+                    )
+                    .is_some();
+                    vec![
+                        d.request.task_id.clone(),
+                        if stalled {
+                            format!("stalled: {}", d.status)
+                        } else {
+                            d.status.clone()
+                        },
+                    ]
+                })
                 .collect(),
             detail,
         )

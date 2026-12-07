@@ -42,6 +42,7 @@ mod interaction;
 mod project_instructions;
 mod response;
 mod supervision;
+pub mod watchdog;
 pub use interaction::EvidencePermission;
 pub use project_instructions::{InstructionScope, ProjectInstruction, ProjectInstructionPlan};
 pub use response::{intervention_response, InterventionResponse, RESPONSE_MODE};

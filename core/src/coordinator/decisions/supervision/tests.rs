@@ -452,3 +452,121 @@ fn deferred_windows_check_remains_an_obligation_while_implementation_can_continu
     );
     store.verify().unwrap();
 }
+
+#[test]
+fn a_response_claimed_by_an_exited_supervisor_is_reclaimed_at_once() {
+    let (_tmp, mut store, plan, _, p) = super::super::tests::fixture();
+    let d = store
+        .submit(
+            &plan,
+            request("dead-owner", "intervention"),
+            "worker",
+            "agent",
+            &p,
+        )
+        .unwrap();
+    store
+        .answer_details(
+            &d.id,
+            d.version,
+            &AnswerInput {
+                text: "Prepare a plan revision".into(),
+                ..Default::default()
+            },
+            "Human",
+            &p,
+        )
+        .unwrap();
+    // A supervisor that has exited (its PID is gone) still holds a long lease.
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let dead_pid = child.id();
+    child.wait().unwrap();
+    let dead = format!("supervisor-pid-{dead_pid}@1-00000000-0000-0000-0000-000000000000");
+    assert!(!supervisor_owner_alive(&dead));
+    let first = store.claim_supervisor_response(&dead).unwrap().unwrap();
+    assert!(first.job.lease_until > chrono::Utc::now().timestamp() + 60);
+
+    // The restarted supervisor reclaims it without waiting for the lease.
+    let live = supervisor_response_owner();
+    assert!(supervisor_owner_alive(&live));
+    let second = store.claim_supervisor_response(&live).unwrap().unwrap();
+    assert_eq!(second.job.id, first.job.id);
+    assert_eq!(second.job.owner.as_deref(), Some(live.as_str()));
+    assert!(
+        second.job.detail.contains("interrupted"),
+        "{}",
+        second.job.detail
+    );
+
+    // A live owner keeps its claim exclusive.
+    assert!(store
+        .claim_supervisor_response(&supervisor_response_owner())
+        .unwrap()
+        .is_none());
+    // A reused PID with another start identity is not the owner.
+    let reused = format!(
+        "supervisor-pid-{}@not-this-start-00000000",
+        std::process::id()
+    );
+    assert!(!supervisor_owner_alive(&reused));
+}
+
+#[test]
+fn a_supervisor_question_about_an_operator_instruction_reaches_the_inbox_under_never_ask() {
+    let (tmp, mut store, plan, _, mut p) = super::super::tests::fixture();
+    // The policy of the incident run: never ask the operator.
+    p.human_question_min_risk = Consultation::NeverAsk;
+    let p = super::super::configure(tmp.path(), p).unwrap();
+    let d = store
+        .submit(
+            &plan,
+            request("followup", "intervention"),
+            "worker",
+            "agent",
+            &p,
+        )
+        .unwrap();
+    store
+        .answer_details(
+            &d.id,
+            d.version,
+            &AnswerInput {
+                text: "Keep the buttons; postpone provider callbacks".into(),
+                ..Default::default()
+            },
+            "Human",
+            &p,
+        )
+        .unwrap();
+    let context = store
+        .claim_supervisor_response("supervisor")
+        .unwrap()
+        .unwrap();
+    store
+        .record_supervisor_delivery(&context.job.id, "supervisor", "prompt")
+        .unwrap();
+    // The supervisor cannot settle the instruction alone and asks the operator.
+    let proposal = SupervisorResponseProposal {
+        acknowledgement: context.digest.clone(),
+        interpretation: "The instruction names a contract owned by A".into(),
+        action: SupervisorResponseAction::Clarify,
+        patch: None,
+        configuration: None,
+        deferred_verifications: vec![],
+        clarification: Some("Should MACC open a governed reconciliation scoped to A?".into()),
+    };
+    store
+        .complete_supervisor_response(&context.job.id, "supervisor", &proposal)
+        .unwrap();
+    let topic = format!("{PREFIX}{}", context.job.id);
+    let question = store
+        .decisions(&plan.id)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.request.topic.as_deref() == Some(topic.as_str()))
+        .expect("clarification filed");
+    assert_eq!(
+        question.status, "pending_human",
+        "the operator started this exchange; never_ask must not hide it"
+    );
+}

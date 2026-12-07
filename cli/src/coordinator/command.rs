@@ -154,6 +154,22 @@ pub fn handle(
         }
         return crate::coordinator::prd_queue::handle(&context.paths, &input.extra_args);
     }
+    if input.command_name == "recovery-refs" {
+        if crate::coordinator::recovery_refs::is_mutation(&input.extra_args) {
+            gate_owner_action(
+                &ClientContext {
+                    client_id: input.client_id.clone(),
+                    project_root: context.paths.root.clone(),
+                },
+                &ProcessHandle {
+                    project_root: context.paths.root.clone(),
+                    kind: ProcessKind::Project,
+                    pid: None,
+                },
+            )?;
+        }
+        return crate::coordinator::recovery_refs::handle(&context.paths, &input.extra_args);
+    }
     let paths = &context.paths;
     let canonical = &context.canonical;
     let coordinator_cfg = context.coordinator_cfg.as_ref();

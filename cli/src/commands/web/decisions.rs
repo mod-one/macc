@@ -168,8 +168,22 @@ pub(super) async fn mutate(
                     "This task ID also exists in another PRD. Unblock instructions currently support only unambiguous active-plan tasks; a retained-plan selector is not available. Open the plan-scoped decision in Inbox instead. No instruction was recorded or task unblocked.",
                 ));
             }
-            return dm::submit_unblock_instruction_scoped(root, &task_id, &instruction, &evidence, instruction_scope)
-                .map(|decision| Json(crate::commands::decisions::answer_result(&decision)))
+            let route = dm::instruction_route(root, &task_id).ok().flatten();
+            return dm::submit_instruction(root, &task_id, &instruction, &evidence, instruction_scope)
+                .map(|receipt| {
+                    let mut value = crate::commands::decisions::answer_result(&receipt.decision);
+                    value["withdrawn"] = json!(receipt.withdrawn);
+                    value["still_open"] = json!(receipt.still_open);
+                    let notices: Vec<String> = route
+                        .map(|r| r.notice(&task_id))
+                        .into_iter()
+                        .chain(receipt.notice())
+                        .collect();
+                    if !notices.is_empty() {
+                        value["notice"] = json!(notices.join(" "));
+                    }
+                    Json(value)
+                })
                 .map_err(ApiError::from);
         }
         if let Mutation::Configure {

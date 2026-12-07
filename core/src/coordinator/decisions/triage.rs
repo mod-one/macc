@@ -335,6 +335,7 @@ impl Store {
                 continue;
             }
             if d.status == "investigating"
+                && !super::supervision::answers_operator(&d.request)
                 && (!d.request.missing_facts.is_empty()
                     || d.investigation
                         .as_ref()
@@ -381,6 +382,8 @@ impl Store {
                 } else {
                     "pending_human"
                 }
+            } else if unresolved && super::supervision::answers_operator(&request) {
+                "pending_human"
             } else if (d.requires_human_renewal
                 && policy.human_question_min_risk == Consultation::NeverAsk)
                 || unresolved

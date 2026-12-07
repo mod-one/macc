@@ -19,11 +19,7 @@ use std::{io::Read, path::Path};
 const RESPONSE: &str = ".macc/supervisor-response.json";
 
 pub(super) fn owner() -> String {
-    format!(
-        "supervisor-pid-{}-{}",
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    )
+    dm::supervisor_response_owner()
 }
 
 pub(super) async fn process_one(paths: &ProjectPaths, owner: &str) -> Result<bool> {
@@ -52,7 +48,7 @@ pub(super) async fn process_one(paths: &ProjectPaths, owner: &str) -> Result<boo
     if !store
         .supervisor_responses()?
         .iter()
-        .any(|job| job.status == "queued" || (job.status == "processing" && job.lease_until < now))
+        .any(|job| dm::supervisor_response_reclaimable(job, now))
     {
         return Ok(false);
     }

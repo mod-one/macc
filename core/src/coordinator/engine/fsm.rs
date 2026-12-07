@@ -1763,6 +1763,8 @@ struct NativeControlPlaneBackend<'a> {
     ghost_heartbeat_grace_seconds: i64,
     last_logged_counts: Option<CoordinatorCounts>,
     last_cycle_progressed: bool,
+    /// Stops the run when one task keeps recording the same failure.
+    loop_breaker: crate::coordinator::loop_breaker::LoopBreaker,
     /// Timestamp of the last coordinator-alive heartbeat event emitted to SQLite.
     /// Used to throttle periodic heartbeats to once every 30 seconds so that
     /// viewer TUIs always see recent activity even while performers are running.
@@ -1810,6 +1812,44 @@ pub(crate) fn ghost_grace_with_stall(
 }
 
 impl NativeControlPlaneBackend<'_> {
+    /// Feed this cycle's new events to the loop breaker; a trip stops the run
+    /// with an explicit error, which the supervisor treats as an incident.
+    fn check_loop_breaker(&mut self) -> Result<()> {
+        let paths = crate::ProjectPaths::from_root(self.repo_root);
+        let storage_paths =
+            crate::coordinator_storage::CoordinatorStoragePaths::from_project_paths(&paths);
+        if !storage_paths.sqlite_path.exists() {
+            return Ok(());
+        }
+        let sqlite = crate::coordinator_storage::SqliteStorage::new(storage_paths);
+        if self.loop_breaker.cursor().is_none() {
+            let latest = sqlite
+                .load_recent_events(1)?
+                .last()
+                .map(|e| e.seq)
+                .unwrap_or_default();
+            self.loop_breaker.start_after(latest);
+            return Ok(());
+        }
+        let events =
+            sqlite.load_events_after(self.loop_breaker.cursor().unwrap_or_default(), 2000)?;
+        let now = chrono::Utc::now().timestamp();
+        if let Some(trip) = self.loop_breaker.observe(&events, now) {
+            let reason = trip.reason();
+            let _ = crate::coordinator::helpers::append_coordinator_event_with_severity(
+                self.repo_root,
+                "loop_breaker_tripped",
+                &trip.task_id,
+                "run",
+                "E901",
+                &reason,
+                "error",
+            );
+            return Err(MaccError::Validation(reason));
+        }
+        Ok(())
+    }
+
     fn enter_stage(&self, stage: &str) -> Result<()> {
         use crate::coordinator::tick_progress::{enter, Activity};
         let activity = self
@@ -2277,6 +2317,7 @@ impl ControlPlaneBackend for NativeControlPlaneBackend<'_> {
             }
         }
         self.last_logged_counts = Some(counts);
+        self.check_loop_breaker()?;
         Ok(counts)
     }
 
@@ -2744,6 +2785,7 @@ pub(crate) async fn run_single_prd_control_plane(
         ghost_heartbeat_grace_seconds,
         last_logged_counts: None,
         last_cycle_progressed: false,
+        loop_breaker: Default::default(),
         last_sqlite_heartbeat_at: None,
         cycle_started_at: None,
         last_cycle_seconds: 0,

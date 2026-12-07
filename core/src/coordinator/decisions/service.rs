@@ -794,6 +794,8 @@ impl Store {
                 "investigating"
             } else if automatic {
                 "resolved"
+            } else if unresolved && super::supervision::answers_operator(&request) {
+                "pending_human"
             } else if unresolved
                 && (policy.human_question_min_risk == Consultation::NeverAsk
                     || !policy.human_question_min_risk.asks(triage.risk))

@@ -1,12 +1,32 @@
 //! Task-local reconciliation failures must not abort the coordinator refresh loop.
 use super::{model::Task, RuntimeStatus, WorkflowState};
 
+const ERROR_KEY: &str = "retained_reconciliation_error";
+/// Fingerprint of the inputs of the last failed reconciliation.
+const INPUTS_KEY: &str = "retained_reconciliation_inputs";
+
 pub(crate) fn reconcile(
     root: &std::path::Path,
     task: &mut Task,
     reference: &str,
     published_prd: Option<&super::decisions::PublishedPrd>,
 ) -> Option<String> {
+    // A failed attempt is retried only when its inputs changed (reference
+    // tip, worker HEAD, worktree content) or after an explicit unblock moved
+    // the task out of Blocked: an identical retry can only fail identically.
+    let inputs = super::repair_handoff::reconcile_inputs(root, task, reference);
+    if task.workflow_state() == Some(WorkflowState::Blocked)
+        && task.task_runtime.extra.contains_key(ERROR_KEY)
+        && inputs.is_some()
+        && task
+            .task_runtime
+            .extra
+            .get(INPUTS_KEY)
+            .and_then(serde_json::Value::as_str)
+            == inputs.as_deref()
+    {
+        return None;
+    }
     match super::repair_handoff::reconcile_task_from(
         root,
         task,
@@ -16,9 +36,8 @@ pub(crate) fn reconcile(
         |_| Ok(()),
     ) {
         Ok(base) => {
-            task.task_runtime
-                .extra
-                .remove("retained_reconciliation_error");
+            task.task_runtime.extra.remove(ERROR_KEY);
+            task.task_runtime.extra.remove(INPUTS_KEY);
             Some(base)
         }
         Err(error) => {
@@ -28,20 +47,29 @@ pub(crate) fn reconcile(
                 .unwrap_or_else(|| "unavailable".into());
             let journal = super::worktree_recovery::journal_path(root, &task.id);
             let message = format!("{error}; task={} phase={} path={} claim={} expected_branch={} actual_branch={}; original work retained{}",task.id,task.task_runtime.current_phase.as_deref().unwrap_or("run"),task.worktree_path().unwrap_or("-"),task.task_runtime.claim_id.as_deref().unwrap_or("-"),task.branch().unwrap_or("-"),actual,if journal.exists(){format!("; recovery_journal={}",journal.display())}else{String::new()});
+            // Compare without volatile parts (hashes, ref names): the same
+            // conflict reported twice is one event.
             let changed = task
                 .task_runtime
                 .extra
-                .get("retained_reconciliation_error")
+                .get(ERROR_KEY)
                 .and_then(serde_json::Value::as_str)
-                != Some(message.as_str());
+                .map(super::loop_breaker::normalize)
+                != Some(super::loop_breaker::normalize(&message));
             task.set_workflow_state(WorkflowState::Blocked);
             task.task_runtime.set_status(RuntimeStatus::Idle);
             task.task_runtime
                 .set_last_error_details("E901", "worktree_ownership", &message);
-            task.task_runtime.extra.insert(
-                "retained_reconciliation_error".into(),
-                serde_json::json!(message),
-            );
+            task.task_runtime
+                .extra
+                .insert(ERROR_KEY.into(), serde_json::json!(message));
+            match &inputs {
+                Some(inputs) => task
+                    .task_runtime
+                    .extra
+                    .insert(INPUTS_KEY.into(), serde_json::json!(inputs)),
+                None => task.task_runtime.extra.remove(INPUTS_KEY),
+            };
             if changed {
                 tracing::warn!(task_id=%task.id,phase=?task.task_runtime.current_phase,error=%error,"Retained task reconciliation blocked; unrelated tasks remain eligible");
                 let _ = super::helpers::append_coordinator_event_with_severity(

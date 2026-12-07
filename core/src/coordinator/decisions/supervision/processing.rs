@@ -23,9 +23,11 @@ impl Store {
                 self.retire_supervisor_proposal(&mut job, &e.to_string())?;
                 continue;
             }
-            if job.status == "processing" && job.lease_until >= now_unix {
+            if job.status == "processing" && !supervisor_response_reclaimable(&job, now_unix) {
                 continue;
             }
+            let interrupted = (job.status == "processing" && job.lease_until >= now_unix)
+                .then(|| job.owner.clone().unwrap_or_default());
             if job.attempts >= p.investigation.max_rounds {
                 job.status = "failed".into();
                 job.detail = "Supervisor response budget exhausted; revise the response or explicitly retry after inspecting the retained report".into();
@@ -61,7 +63,15 @@ impl Store {
                 )
                 .saturating_add(120);
             job.context_digest = Some(context_digest.clone());
-            job.detail = "Supervisor is preparing effects; no worker retry or prerequisite verification has been authorized".into();
+            job.detail = match &interrupted {
+                // Its previous owner exited before finishing: requeued now
+                // instead of waiting for the lease to expire.
+                Some(previous) => format!("Previous attempt interrupted: supervisor {previous} exited before finishing; reclaimed and requeued. Supervisor is preparing effects; no worker retry or prerequisite verification has been authorized"),
+                None => "Supervisor is preparing effects; no worker retry or prerequisite verification has been authorized".into(),
+            };
+            if let Some(previous) = &interrupted {
+                tracing::warn!(response = %job.id, previous = %previous, "Supervisor response reclaimed from an exited owner");
+            }
             let context = SupervisorResponseContext {
                 job: job.clone(),
                 digest: context_digest,
