@@ -679,3 +679,79 @@ fn instructions_route_to_the_decision_owner_and_replace_older_ones() {
         "withdrawn"
     );
 }
+
+#[test]
+fn a_resumed_task_whose_work_conflicts_with_merged_work_gets_one_resolution_phase() {
+    use crate::coordinator::{conflict_repair, RuntimeStatus, WorkflowState};
+    let (tmp, _store, _plan, mut registry, _p) = fixture();
+    let root = tmp.path();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    std::fs::write(root.join("shared.txt"), "base\n").unwrap();
+    git(root, &["add", "shared.txt"]);
+    git(root, &["commit", "-m", "Shared file"]);
+    let kept = root.join(".macc/worktree/retained");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "retained-branch",
+            kept.to_str().unwrap(),
+            "main",
+        ],
+    );
+    std::fs::write(kept.join("shared.txt"), "worker\n").unwrap();
+    std::fs::write(root.join("shared.txt"), "reference\n").unwrap();
+    git(root, &["commit", "-am", "Sibling task merged"]);
+    {
+        let task = registry.find_task_mut("A").unwrap();
+        task.tool = Some("fake".into());
+        task.set_workflow_state(WorkflowState::Blocked);
+        task.task_runtime.set_status(RuntimeStatus::Idle);
+        task.task_runtime.current_phase = Some("dev".into());
+        task.task_runtime
+            .extra
+            .insert("decision_wait".into(), json!("context_refresh"));
+        task.task_runtime
+            .extra
+            .insert("native_context_refresh".into(), json!(true));
+        task.worktree = Some(
+            serde_json::from_value(
+                json!({"worktree_path":kept,"branch":"retained-branch","base_branch":"main"}),
+            )
+            .unwrap(),
+        );
+    }
+    sync(root, &root.join("prd.json"), &mut registry).unwrap();
+    let task = registry.find_task("A").unwrap();
+    assert!(
+        conflict_repair::repairing(task),
+        "state={} error={:?} extra={:?}",
+        task.state,
+        task.task_runtime.last_error_message,
+        task.task_runtime.extra.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(task.workflow_state(), Some(WorkflowState::ChangesRequested));
+    assert!(!task.task_runtime.extra.contains_key("decision_wait"));
+    // The worker is untouched until the agent resolves it.
+    assert_eq!(
+        std::fs::read_to_string(kept.join("shared.txt")).unwrap(),
+        "worker\n"
+    );
+
+    // Later refreshes leave the attempt alone.
+    for _ in 0..3 {
+        sync(root, &root.join("prd.json"), &mut registry).unwrap();
+    }
+    let task = registry.find_task("A").unwrap();
+    assert!(conflict_repair::repairing(task));
+    assert_eq!(task.workflow_state(), Some(WorkflowState::ChangesRequested));
+}

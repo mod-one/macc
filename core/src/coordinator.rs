@@ -18,6 +18,7 @@ pub mod helpers;
 pub mod integration;
 pub mod ipc;
 pub mod logs;
+pub mod conflict_repair;
 pub mod loop_breaker;
 pub mod managed_command_registry;
 pub mod model;

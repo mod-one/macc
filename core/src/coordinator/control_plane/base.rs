@@ -1109,6 +1109,13 @@ async fn advance_owned(
                 if mode == "review" {
                     super::compliance_diagnostic::attach(repo_root, &mut registry, &task_id)?;
                 }
+                if mode == "fix" {
+                    crate::coordinator::conflict_repair::after_fix(
+                        repo_root,
+                        &mut registry,
+                        &task_id,
+                    )?;
+                }
                 note_unapplicable_phase_outcome(repo_root, &registry, &task_id, mode, logger);
                 note_out_of_scope_precondition(repo_root, &registry, &task_id, logger);
                 progressed = true;
@@ -2680,6 +2687,11 @@ pub async fn monitor_merge_jobs_native(
                             }
                         }
                     }
+                    crate::coordinator::conflict_repair::warn_parked_conflicts(
+                        repo_root,
+                        &registry,
+                        &evt.task_id,
+                    );
                     if let Some(log) = logger {
                         let _ = log.note(format!(
                             "- Merge done task={} elapsed={}s",

@@ -308,3 +308,49 @@ fn instruction_rejects_a_task_id_shared_with_a_retained_plan() {
     assert_eq!(dm::registry(temp.path()).unwrap(), original);
     assert_eq!(draft.instruction.text, "Do not retarget this instruction");
 }
+
+#[test]
+fn routed_form_explains_owner_and_limits_and_can_switch_recipient() {
+    let (_temp, mut state) = fixture();
+    state.goto_screen(Screen::CoordinatorLive);
+    let mut panel = panel();
+    let target = panel.target.as_mut().unwrap();
+    // `e` on VERIFY, which waits on a decision owned by AUTH-001: the form
+    // opened on the owner, with VERIFY kept as the alternative.
+    target.task = "AUTH-001".into();
+    target.reason = "Repair conflicts".into();
+    target.route = Some(dm::InstructionRoute {
+        owner_task: "AUTH-001".into(),
+        decision_id: "76adfe32-0000".into(),
+        question: "AC-02 scope".into(),
+        owner_blocked: true,
+    });
+    target.alternative = Some(("VERIFY".into(), "Supported host unavailable".into()));
+    let key = target.key();
+    panel.drafts.insert(key, Draft::default());
+    state.task_instruction = panel;
+
+    let view = text(&render(&state, 200, 60));
+    assert!(view.contains("cannot declare a check passed"), "{view}");
+    assert!(view.contains("belongs to AUTH-001"), "{view}");
+    assert!(
+        view.contains("[Send to: AUTH-001 · switch to VERIFY]"),
+        "{view}"
+    );
+
+    for _ in 0..5 {
+        handle_key(&mut state, KeyCode::Tab);
+    }
+    handle_key(&mut state, KeyCode::Enter);
+    let target = state.task_instruction.target.as_ref().unwrap();
+    assert_eq!(target.task, "VERIFY");
+    assert_eq!(target.reason, "Supported host unavailable");
+    let view = text(&render(&state, 200, 60));
+    assert!(view.contains("Sending to VERIFY as selected"), "{view}");
+
+    handle_key(&mut state, KeyCode::Enter);
+    assert_eq!(
+        state.task_instruction.target.as_ref().unwrap().task,
+        "AUTH-001"
+    );
+}

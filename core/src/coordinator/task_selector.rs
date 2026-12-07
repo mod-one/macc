@@ -177,6 +177,9 @@ fn next_dispatch(registry: &TaskRegistry, config: &TaskSelectorConfig) -> NextDi
         if !resources_available(task, resource_locks) {
             continue;
         }
+        if write_scope_holder(task, registry).is_some() {
+            continue;
+        }
         if is_task_delayed(task, &config.now) {
             continue;
         }
@@ -579,6 +582,13 @@ pub fn diagnose_unschedulable_tasks(
             );
             continue;
         }
+        if let Some((other, pattern)) = write_scope_holder(task, registry) {
+            push(
+                &mut out,
+                format!("waits for {other}: both change {pattern}; overlapping tasks run one after the other"),
+            );
+            continue;
+        }
         if is_task_delayed(task, &config.now) {
             let until = task
                 .task_runtime
@@ -761,6 +771,87 @@ pub fn reconcile_task_blocks(registry: &mut TaskRegistry, now: &str) -> Vec<Stri
         }
     }
     changed.into_iter().collect()
+}
+
+fn allowed_paths(task: &Task) -> Vec<&str> {
+    task.extra
+        .get("change_scope")
+        .and_then(|s| s.get("allowed_paths"))
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(|p| p.trim().trim_start_matches("./"))
+                .filter(|p| !p.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Glob prefixes that can name a common file.
+fn scopes_overlap(a: &str, b: &str) -> bool {
+    let stem = |p: &str| {
+        p.split(['*', '?', '['])
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let (a, b) = (stem(a), stem(b));
+    a.is_empty()
+        || b.is_empty()
+        || a == b
+        || a.starts_with(&format!("{b}/"))
+        || b.starts_with(&format!("{a}/"))
+}
+
+/// Another task that may change the same files as `task` and has not
+/// delivered yet: tasks with overlapping declared `change_scope.allowed_paths`
+/// run one after the other instead of producing conflicting work.
+///
+/// A task that already holds retained work waits only for running tasks;
+/// a fresh task also waits for parked retained work, so two parked tasks
+/// never wait for each other. Tasks without declared paths are unaffected.
+fn write_scope_holder(task: &Task, registry: &TaskRegistry) -> Option<(String, String)> {
+    let mine = allowed_paths(task);
+    if mine.is_empty() {
+        return None;
+    }
+    let fresh = !task.has_worktree_attached();
+    registry.tasks.iter().find_map(|other| {
+        if other.id == task.id || other.id.is_empty() {
+            return None;
+        }
+        let running = matches!(
+            other.state.as_str(),
+            "claimed"
+                | "in_progress"
+                | "testing"
+                | "reviewing"
+                | "pr_open"
+                | "changes_requested"
+                | "queued"
+        );
+        let parked =
+            matches!(other.state.as_str(), "todo" | "blocked") && other.has_worktree_attached();
+        if !(running || (fresh && parked)) {
+            return None;
+        }
+        let theirs = allowed_paths(other);
+        mine.iter().find_map(|a| {
+            theirs.iter().find(|b| scopes_overlap(a, b)).map(|b| {
+                (
+                    other.id.clone(),
+                    if a.len() >= b.len() {
+                        a.to_string()
+                    } else {
+                        b.to_string()
+                    },
+                )
+            })
+        })
+    })
 }
 
 fn resources_available(
@@ -1134,6 +1225,64 @@ mod tests {
             })
         );
         assert_eq!(select_next_ready_task(&registry, &cfg), None);
+    }
+
+    #[test]
+    fn tasks_changing_the_same_paths_run_one_after_the_other() {
+        let cfg = TaskSelectorConfig {
+            default_tool: "codex".into(),
+            default_base_branch: "main".into(),
+            max_parallel: 3,
+            ..TaskSelectorConfig::default()
+        };
+        let scope = |p: &str| json!({"allowed_paths": [p]});
+        let registry = |a_state: &str, a_worktree: bool| {
+            let mut a = json!({"id":"AUTH-001","title":"a","state":a_state,"priority":"1","dependencies":[],"exclusive_resources":[],"change_scope":scope("apps/mobile/src/auth/**")});
+            if a_worktree {
+                a["worktree"] = json!({"worktree_path":"/wt/1","branch":"ai/a"});
+            }
+            json!({"tasks":[
+                a,
+                {"id":"AUTH-002","title":"b","state":"todo","priority":"1","dependencies":[],"exclusive_resources":[],"change_scope":scope("apps/mobile/src/auth/recovery.ts")},
+                {"id":"OTHER","title":"c","state":"todo","priority":"2","dependencies":[],"exclusive_resources":[],"change_scope":scope("apps/web/**")},
+                {"id":"UNDECLARED","title":"d","state":"todo","priority":"3","dependencies":[],"exclusive_resources":[]}
+            ],"resource_locks":{}})
+        };
+        // AUTH-001 running: AUTH-002 waits, unrelated and undeclared tasks run.
+        let running = registry("in_progress", true);
+        assert_eq!(select_next_ready_task(&running, &cfg).unwrap().id, "OTHER");
+        let typed = TaskRegistry::from_value(&running).unwrap();
+        let waiting = diagnose_unschedulable_tasks(&typed, &cfg);
+        let reason = waiting
+            .iter()
+            .find(|t| t.id == "AUTH-002")
+            .map(|t| t.reason.clone())
+            .unwrap_or_default();
+        assert!(reason.contains("waits for AUTH-001"), "{reason}");
+        // AUTH-001 parked with retained work: a fresh overlapping task still waits.
+        let parked = registry("blocked", true);
+        assert_eq!(select_next_ready_task(&parked, &cfg).unwrap().id, "OTHER");
+        // AUTH-001 merged: AUTH-002 is free.
+        let merged = registry("merged", false);
+        assert_eq!(
+            select_next_ready_task(&merged, &cfg).unwrap().id,
+            "AUTH-002"
+        );
+    }
+
+    #[test]
+    fn two_parked_overlapping_tasks_never_wait_for_each_other() {
+        let task = |id: &str, state: &str| {
+            serde_json::from_value::<Task>(json!({"id":id,"state":state,"change_scope":{"allowed_paths":["src/**"]},"worktree":{"worktree_path":format!("/wt/{id}"),"branch":format!("ai/{id}")}})).unwrap()
+        };
+        let registry = TaskRegistry {
+            tasks: vec![task("A", "todo"), task("B", "blocked")],
+            ..Default::default()
+        };
+        assert!(write_scope_holder(&registry.tasks[0], &registry).is_none());
+        assert!(write_scope_holder(&registry.tasks[1], &registry).is_none());
+        assert!(scopes_overlap("src/**", "src/a.ts"));
+        assert!(!scopes_overlap("src/auth/**", "src/authz/**"));
     }
 
     // ── RL-DISPATCH-004: delayed_until filtering ──────────────────────

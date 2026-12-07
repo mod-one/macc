@@ -10,6 +10,7 @@ pub(crate) fn reconcile(
     task: &mut Task,
     reference: &str,
     published_prd: Option<&super::decisions::PublishedPrd>,
+    allow_conflict_repair: bool,
 ) -> Option<String> {
     // A failed attempt is retried only when its inputs changed (reference
     // tip, worker HEAD, worktree content) or after an explicit unblock moved
@@ -46,7 +47,33 @@ pub(crate) fn reconcile(
                 .and_then(|p| crate::git::current_branch(std::path::Path::new(p)).ok())
                 .unwrap_or_else(|| "unavailable".into());
             let journal = super::worktree_recovery::journal_path(root, &task.id);
-            let message = format!("{error}; task={} phase={} path={} claim={} expected_branch={} actual_branch={}; original work retained{}",task.id,task.task_runtime.current_phase.as_deref().unwrap_or("run"),task.worktree_path().unwrap_or("-"),task.task_runtime.claim_id.as_deref().unwrap_or("-"),task.branch().unwrap_or("-"),actual,if journal.exists(){format!("; recovery_journal={}",journal.display())}else{String::new()});
+            let mut message = format!("{error}; task={} phase={} path={} claim={} expected_branch={} actual_branch={}; original work retained{}",task.id,task.task_runtime.current_phase.as_deref().unwrap_or("run"),task.worktree_path().unwrap_or("-"),task.task_runtime.claim_id.as_deref().unwrap_or("-"),task.branch().unwrap_or("-"),actual,if journal.exists(){format!("; recovery_journal={}",journal.display())}else{String::new()});
+            // A conflict with merged work gets one automatic resolution phase
+            // instead of blocking for the operator straight away.
+            if allow_conflict_repair {
+                if let Some(attempt) =
+                    super::conflict_repair::detect(root, task, reference, &message)
+                {
+                    let paths = attempt.paths.join(", ");
+                    match super::conflict_repair::start(task, attempt) {
+                        Ok(()) => {
+                            task.task_runtime.extra.remove(ERROR_KEY);
+                            task.task_runtime.extra.remove(INPUTS_KEY);
+                            let _ = super::helpers::append_coordinator_event_with_severity(
+                                root,
+                                "conflict_repair",
+                                &task.id,
+                                "fix",
+                                "started",
+                                &format!("Retained work conflicts with merged work on {paths}; starting one automatic resolution attempt before asking you."),
+                                "info",
+                            );
+                            return None;
+                        }
+                        Err(why) => message = format!("{message}. {why}"),
+                    }
+                }
+            }
             // Compare without volatile parts (hashes, ref names): the same
             // conflict reported twice is one event.
             let changed = task

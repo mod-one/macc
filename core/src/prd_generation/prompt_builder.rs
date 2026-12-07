@@ -17,7 +17,10 @@ include the consuming surface, and that the method, path and payload the consume
 - If the audience or the contract does not serve the consumer, plan a contract-resolution task in the owning \
 module, make the consuming task depend on it, and keep that fix out of the consumer's `change_scope`.\n\
 - Give each consuming task a `change_scope` limited to the module where its own work lives; a precondition \
-whose fix lies outside it blocks the task at run time.\n\n";
+whose fix lies outside it blocks the task at run time.\n\
+- Declare `change_scope.allowed_paths` for every implementation task. Tasks whose allowed paths overlap \
+never run in parallel: the coordinator runs them one after the other. When two tasks must edit the same \
+files, make one depend on the other or move the shared change into its own task.\n\n";
 
 /// Build the fixed macc-prd-planner generation prompt.
 ///

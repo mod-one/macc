@@ -154,6 +154,7 @@ pub fn sync(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Result<()> 
                             task,
                             &reference,
                             published_prd.as_ref(),
+                            false,
                         ) else {
                             continue;
                         };
@@ -255,7 +256,13 @@ pub fn sync(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Result<()> 
                     task,
                     &reference,
                     published_target.as_ref().or(published_prd.as_ref()),
+                    true,
                 ) else {
+                    if crate::coordinator::conflict_repair::repairing(task) {
+                        // The resolved decision is consumed: the task now runs
+                        // its conflict-resolution phase, then resumes.
+                        super::waiting::clear_wait_binding(&mut task.task_runtime);
+                    }
                     continue;
                 };
                 task.task_runtime.extra.insert(crate::coordinator::repair_handoff::RESUME_KEY.into(),json!({"base":base,"evidence":"Durable decision resolved; resume with current context"}));

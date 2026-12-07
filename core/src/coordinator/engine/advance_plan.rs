@@ -12,6 +12,17 @@ pub(crate) fn plan_task(
     let Some(state) = task.workflow_state() else {
         return AdvancePlan::Noop;
     };
+    // The single automatic conflict-resolution phase is not a review
+    // correction: it never depends on the review budget.
+    if state == WorkflowState::ChangesRequested
+        && crate::coordinator::conflict_repair::repairing(task)
+    {
+        return AdvancePlan::RunPhase(PhaseTransition {
+            mode: "fix",
+            next_state: WorkflowState::InProgress,
+            runtime_phase: "fix",
+        });
+    }
     let runtime = &task.task_runtime;
     let used = runtime.reviews_used();
     let ordinary = plan_advance(state, limit, used, phases);

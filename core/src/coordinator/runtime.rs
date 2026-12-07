@@ -1211,6 +1211,11 @@ pub fn build_phase_prompt(mode: &str, task_id: &str, tool: &str, task: &Task) ->
             mode, task_id, e
         ))
     })?;
+    if mode == "fix" {
+        if let Some(prompt) = crate::coordinator::conflict_repair::prompt(task, tool) {
+            return Ok(prompt);
+        }
+    }
     if mode == "fix"
         && task.task_runtime.extra.get("decision_merge_repair") == Some(&serde_json::json!(true))
     {
