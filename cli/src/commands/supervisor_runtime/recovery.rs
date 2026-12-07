@@ -306,7 +306,11 @@ pub(super) async fn intervene(
             diagnosis.summary
         )));
     }
-    if diagnosis.task_ids.is_empty() && !report.incident.tasks.is_empty() {
+    // Parked tasks are never repair roots: an incident made only of them must
+    // not reach source repair without a verified root either.
+    if diagnosis.task_ids.is_empty()
+        && (!report.incident.tasks.is_empty() || !report.incident.parked_tasks.is_empty())
+    {
         return Err(MaccError::Validation(
             "Diagnosis did not identify repaired root tasks".into(),
         ));
@@ -605,6 +609,7 @@ mod tests {
             epoch: 1,
             reason: "coordinator exited".into(),
             run_status: Some("crashed".into()),
+            parked_tasks: vec![],
             recent_events: vec![],
             tasks: vec![serde_json::from_value(json!({
                 "id":"T","state":"claimed","task_runtime":{"performer_group":group}

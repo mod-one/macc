@@ -5,7 +5,7 @@ use crate::coordinator::control::Request;
 mod intent;
 #[path = "coordinator_protocol_recovery.rs"]
 mod protocol_recovery;
-pub(super) use intent::parse_args;
+pub(super) use intent::{parse_args, EVIDENCE_ONLY_FLAG};
 pub use intent::{submit_intent, submit_intent_scoped, UnblockOutcome};
 pub(super) fn execute(
     paths: &ProjectPaths,

@@ -8,6 +8,8 @@ pub(crate) struct CoordinatorArgs {
     /// Use `prds help` to manage the ordered PRD file queue and visual editor.
     /// For unblock-task use --task ID with --evidence PROOF, or --instruction TEXT
     /// to request supervised plan changes without directly unblocking the task.
+    /// Evidence is information for the performer, never an instruction: evidence
+    /// that reads as one is refused unless --evidence-only confirms it.
     #[arg(default_value = "run")]
     pub(crate) command_name: String,
     /// Start the coordinator after a relative delay, for example 30m or 2h

@@ -54,6 +54,7 @@ mod tests {
             tasks: vec![task],
             recent_events: vec![],
             run_status: Some("blocked".into()),
+            parked_tasks: vec![],
         };
         let d = diagnosis(&incident).unwrap();
         assert!(d.requires_human);
@@ -247,6 +248,7 @@ mod source_routing_tests {
                 tasks: registry.tasks,
                 recent_events: vec![],
                 run_status: Some("blocked".into()),
+                parked_tasks: vec![],
             },
         )
     }

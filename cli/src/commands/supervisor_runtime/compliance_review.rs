@@ -115,6 +115,7 @@ mod tests {
             tasks: vec![task],
             recent_events: vec![],
             run_status: Some("blocked".into()),
+            parked_tasks: vec![],
         };
         let before = store.context_history(&plan.id, "A").unwrap();
         let native = diagnosis(root, &incident).unwrap().unwrap();

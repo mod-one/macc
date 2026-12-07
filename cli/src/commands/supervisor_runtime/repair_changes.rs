@@ -101,6 +101,7 @@ mod tests {
             tasks: vec![],
             recent_events: vec![],
             run_status: None,
+            parked_tasks: vec![],
         };
         prepare(p, &incident).unwrap();
         let staged = git(p, &["diff", "--cached", "--name-only"]).unwrap();

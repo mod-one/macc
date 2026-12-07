@@ -128,6 +128,7 @@ mod tests {
             tasks: vec![task],
             recent_events: vec![],
             run_status: Some("blocked".into()),
+            parked_tasks: vec![],
         };
         let supervisor = root.join(".macc/worktree/supervisor");
         (tmp, supervisor, incident)

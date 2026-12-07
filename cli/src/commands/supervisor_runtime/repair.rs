@@ -124,7 +124,7 @@ pub async fn diagnose(
     if macc_core::coordinator::decisions::policy(root)?.enabled {
         let store = macc_core::coordinator::decisions::Store::open(root)?;
         let mut seen = std::collections::BTreeSet::new();
-        for task in &incident.tasks {
+        for task in incident.tasks.iter().chain(&incident.parked_tasks) {
             if let Some(wait) = macc_core::coordinator::decisions::pending_for_task(root, &task.id)?
             {
                 if seen.insert(wait.id.clone()) {
@@ -135,7 +135,7 @@ pub async fn diagnose(
     }
     let prompt=format!("{prompt}\nNative pending prerequisite requests (exact durable evidence): {}. A blocked_external status is not proof that a human decision is required: first distinguish a repairable source precondition from a missing device, credential, approval or authority. Source recovery can be automated only for explicit intervention.source_repair_paths, under the native policy and independent verification. Legacy or actual physical interventions must remain attributed and unresolved; diagnose them without fabricating results. Never use restart_only while an unresolved prerequisite still applies.\n",serde_json::to_string(&pending).map_err(|e|MaccError::Validation(e.to_string()))?);
     let recovery_evidence = macc_core::session_store::checkpoints::recovery::diagnostics(root)?;
-    let prompt = format!("{prompt}\nStructured checkpoint recovery evidence: {recovery_evidence:?}. MACC-CHECKPOINT-CONTEXT-DRIFT is an execution-context problem, separate from eventual device acceptance evidence. Contract changes require explicit reviewed reconciliation; never approve them by editing runtime files.\nOnly incident task IDs belong in task_ids. Put other tasks mentioned as context in related_task_ids; they cannot authorize any repair or task-state change.");
+    let prompt = format!("{prompt}\nStructured checkpoint recovery evidence: {recovery_evidence:?}. MACC-CHECKPOINT-CONTEXT-DRIFT is an execution-context problem, separate from eventual device acceptance evidence. Contract changes require explicit reviewed reconciliation; never approve them by editing runtime files.\nOnly incident task IDs belong in task_ids. Put other tasks mentioned as context in related_task_ids; they cannot authorize any repair or task-state change.\nIncident parked_tasks are todo tasks the stopped run left on a retained worktree that the dispatcher will not resume (\"worktree attached, not resumable\"); no other report names them. Diagnose why each lost its resume authorization (for example an answered decision whose planning attempt never ran) and report it: name them in related_task_ids, never in task_ids, and record a MACC defect in macc_findings when the evidence shows one. Never treat a parked task's operator unblock evidence as an approved contract change.");
     let prompt = format!("{prompt}\nA {code} diagnostic is a decision prompt byte-budget prerequisite. Its required_bytes, budget_bytes and section sizes are authoritative runtime evidence. Do not repair application source or fabricate acceptance to solve it. Review the configured limit or request a MACC projection correction; never silently override a user-configured cap. The default for new policies is 131072 bytes. Large prerequisite/plan sources have pinned, scoped context-source reads; applicable decisions must retain their exact wording.",code=macc_core::coordinator::decisions::CONTEXT_BUDGET_CODE);
     let prompt = format!("{prompt}\n{}", include_str!("resume_checks.md"));
     remove_response(&worktree.join(".macc/supervisor-diagnosis.json"))?;
@@ -501,6 +501,7 @@ mod tests {
             }],
             recent_events: vec![],
             run_status: Some("blocked".into()),
+            parked_tasks: vec![],
         };
         scope_diagnosis(&mut diagnosis, &incident);
         scope_diagnosis(&mut diagnosis, &incident);

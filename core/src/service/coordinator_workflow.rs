@@ -60,6 +60,8 @@ pub enum CoordinatorCommand {
         evidence: String,
         instruction: Option<String>,
         instruction_scope: crate::coordinator::decisions::InstructionScope,
+        /// Operator confirmed instruction-like `--evidence` is only evidence.
+        evidence_only: bool,
     },
     /// Record a human decision on a `human_approval` gate
     /// (`approve`, `reject`, `request-changes`).
@@ -446,10 +448,14 @@ pub fn coordinator_command_invocation(
             evidence,
             instruction,
             instruction_scope,
+            evidence_only,
         } => {
             let mut args = vec!["--task".to_string(), task_id.clone()];
             if !evidence.is_empty() {
                 args.extend(["--evidence".to_string(), evidence.clone()]);
+            }
+            if *evidence_only {
+                args.push(unblocking::EVIDENCE_ONLY_FLAG.into());
             }
             if let Some(instruction) = instruction {
                 args.extend(["--instruction".to_string(), instruction.clone()]);
@@ -915,6 +921,7 @@ pub fn coordinator_execute_command<E: crate::engine::Engine + ?Sized>(
             evidence,
             instruction,
             instruction_scope,
+            ..
         } => {
             result.unblock = Some(unblocking::submit_intent_scoped(
                 paths,
@@ -3199,6 +3206,7 @@ mod tests {
                 evidence: "report.md".into(),
                 instruction: None,
                 instruction_scope: Default::default(),
+                evidence_only: false,
             }
         );
         assert!(coordinator_command_from_name(

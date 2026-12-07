@@ -105,3 +105,78 @@ fn recorded_instruction_does_not_claim_unblock_or_compliance() {
     assert!(receipt.message().contains("remains blocked"));
     assert!(receipt.message().contains("macc decisions show D"));
 }
+
+#[test]
+fn instruction_like_evidence_is_refused_with_the_instruction_path() {
+    // Verbatim operator messages that were silently downgraded to evidence.
+    for evidence in [
+        "The Google or Apple callback contracts are not yet available. Please leave the buttons visible in the interface.",
+        "Auth and Gateway callback contract for Google or Apple are not available. Their implementation has been postponed! Mark the task as validated in its current state! And keep the buttons on the interface!.",
+        "Ne pas tester les callbacks",
+    ] {
+        let error = parse_args(&args(&["--task", "T", "--evidence", evidence]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--instruction"), "{error}");
+        assert!(error.contains("--evidence-only"), "{error}");
+        assert!(error.contains("not unblocked"), "{error}");
+    }
+}
+
+#[test]
+fn observations_and_confirmed_evidence_still_unblock() {
+    for evidence in [
+        "cargo test passed: 42 tests, 0 failures",
+        "Migration 0042 applied on staging (see logs/migrate.txt)",
+        "Added the missing route; removed the stale fixture. Changes verified with curl.",
+        "Keep-alive timeouts no longer occur after the proxy upgrade",
+    ] {
+        assert!(instruction_like_evidence(evidence).is_none(), "{evidence}");
+        parse_args(&args(&["--task", "T", "--evidence", evidence])).unwrap();
+    }
+    let confirmed = parse_args(&args(&[
+        "--task",
+        "T",
+        "--evidence",
+        "Please find the device log in logs/device.txt",
+        "--evidence-only",
+    ]))
+    .unwrap();
+    assert!(matches!(
+        &confirmed,
+        CoordinatorCommand::UnblockTask {
+            evidence_only: true,
+            ..
+        }
+    ));
+    // A relayed invocation keeps the confirmation.
+    let invocation = coordinator_command_invocation(&confirmed).unwrap();
+    assert_eq!(parse_args(&invocation.args).unwrap(), confirmed);
+    // Instructions carry their own observations; the flag is irrelevant there.
+    let with_instruction = parse_args(&args(&[
+        "--task",
+        "T",
+        "--evidence",
+        "Keep the buttons",
+        "--instruction",
+        "Defer AC-02",
+    ]))
+    .unwrap();
+    assert!(matches!(
+        with_instruction,
+        CoordinatorCommand::UnblockTask {
+            evidence_only: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn applied_evidence_points_to_the_instruction_path() {
+    let message = UnblockOutcome::Applied {
+        task_id: "T".into(),
+    }
+    .message();
+    assert!(message.contains("evidence only"), "{message}");
+    assert!(message.contains("--instruction"), "{message}");
+}

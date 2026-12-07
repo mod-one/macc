@@ -412,7 +412,8 @@ replacing its registry. The Web frontend has no new queue editor in this release
 | `state-apply-transition` | Apply a workflow state transition |
 | `state-set-runtime` | Set runtime metadata for a task |
 | `block-task --task <id> --reason <text> --clears-when <text> [--tracking-id <id>]` | Declare a durable external block without dispatching the task |
-| `unblock-task --task <id> --evidence <text>` | Record evidence that clears a block; dependent tasks reconcile automatically |
+| `unblock-task --task <id> --evidence <text> [--evidence-only]` | Record evidence that clears a block; dependent tasks reconcile automatically. Evidence is information for the performer, never an instruction: text that reads as one is refused unless `--evidence-only` confirms it |
+| `unblock-task --task <id> --instruction <text> [--evidence <text>]` | Request a change (acceptance criteria, deferred verification…): the supervisor proposes it as a native plan change; the task stays blocked until it is applied |
 
 #### Key coordinator flags
 

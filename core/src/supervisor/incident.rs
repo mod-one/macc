@@ -19,6 +19,11 @@ pub struct Incident {
     /// `blocked`…); `crashed` also covers a `running` run whose engine died.
     #[serde(default)]
     pub run_status: Option<String>,
+    /// Tasks the stopped run left parked on a retained worktree it will not
+    /// resume (see [`parked_retained_worktree`]). Diagnostic context only:
+    /// they are never repair roots, so they stay out of `tasks`.
+    #[serde(default)]
+    pub parked_tasks: Vec<Task>,
 }
 
 /// Workflow states in which a task is between phases (test, review, fix,
@@ -61,6 +66,20 @@ pub fn repair_candidate(task: &Task) -> bool {
         )
         || in_flight_phase(task))
         && task.task_runtime.last_error_code.as_deref() != Some("E905")
+        && !task.is_human_approval_gate()
+        && task.blocked_on_external.is_none()
+}
+
+/// A `todo` task that still holds a worktree no dispatch rule will resume.
+///
+/// The selector parks it ("worktree attached, not resumable") and, since it is
+/// neither active nor blocked, no recovery path reports it: a run can stop with
+/// this task as its only unfinished work. It is diagnosable, not repairable —
+/// the cause is a missing resume authorization, not application source.
+pub fn parked_retained_worktree(task: &Task) -> bool {
+    task.state == "todo"
+        && task.has_worktree_attached()
+        && !task.is_awaiting_same_worktree_retry()
         && !task.is_human_approval_gate()
         && task.blocked_on_external.is_none()
 }
@@ -126,6 +145,13 @@ pub fn inspect_with_retained_roots(
         }
         _ => vec![],
     };
+    let terminal_failure = run
+        .as_ref()
+        .is_some_and(|r| matches!(r.status.as_str(), "blocked" | "failed" | "crashed"));
+    let crashed = run.as_ref().is_some_and(|r| {
+        matches!(r.status.as_str(), "running" | "draining")
+            && !crate::coordinator::helpers::is_pid_running(r.pid)
+    });
     let waits = crate::coordinator::wait_attribution::DecisionWaits::new(&registry);
     let tasks: Vec<_> = registry
         .tasks
@@ -145,17 +171,26 @@ pub fn inspect_with_retained_roots(
         })
         .map(|task| task.into_owned())
         .collect();
+    // Only a stopped run is known to have left them parked: a live engine may
+    // still be about to claim or re-arm them.
+    let parked_tasks: Vec<Task> = if terminal_failure || crashed {
+        registry
+            .tasks
+            .iter()
+            .filter(|task| parked_retained_worktree(task))
+            .filter(|task| !tasks.iter().any(|t| t.id == task.id))
+            .cloned()
+            .collect()
+    } else {
+        vec![]
+    };
     // A terminal block consisting only of protected gates is an operator decision.
-    if tasks.is_empty() && run.as_ref().is_some_and(|r| r.status == "blocked") {
+    if tasks.is_empty()
+        && parked_tasks.is_empty()
+        && run.as_ref().is_some_and(|r| r.status == "blocked")
+    {
         return Ok(None);
     }
-    let terminal_failure = run
-        .as_ref()
-        .is_some_and(|r| matches!(r.status.as_str(), "blocked" | "failed" | "crashed"));
-    let crashed = run.as_ref().is_some_and(|r| {
-        matches!(r.status.as_str(), "running" | "draining")
-            && !crate::coordinator::helpers::is_pid_running(r.pid)
-    });
     if !terminal_failure && !crashed && tasks.is_empty() {
         return Ok(None);
     }
@@ -193,6 +228,7 @@ pub fn inspect_with_retained_roots(
         } else {
             run_status
         },
+        parked_tasks,
     }))
 }
 
@@ -290,6 +326,45 @@ mod tests {
         let incident = inspect(&paths).unwrap().unwrap();
         assert_eq!(incident.tasks[0].id, "L4L-BASELINE-001");
         assert!(!resumable_by_restart(&incident));
+    }
+
+    #[test]
+    fn a_stopped_run_reports_tasks_parked_on_an_unresumable_worktree() {
+        let (_temp, paths) = failed_run_with("todo");
+        let db = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+        let mut snapshot = db.load_snapshot().unwrap();
+        let worktree = serde_json::json!({"worktree_path":"/w/parked","branch":"ai/parked"});
+        let parked: Task = serde_json::from_value(serde_json::json!({
+            "id":"PARKED","state":"todo","worktree":worktree,
+            "task_runtime":{"status":"idle"}
+        }))
+        .unwrap();
+        let queued: Task = serde_json::from_value(serde_json::json!({
+            "id":"QUEUED","state":"todo","worktree":worktree,
+            "task_runtime":{"status":"failed"}
+        }))
+        .unwrap();
+        assert!(parked_retained_worktree(&parked));
+        assert!(
+            !parked_retained_worktree(&queued),
+            "queued for same-worktree retry"
+        );
+        snapshot.registry.tasks = vec![parked, queued];
+        db.save_snapshot(&snapshot).unwrap();
+
+        let incident = inspect(&paths)
+            .unwrap()
+            .expect("parked work is an incident");
+        assert!(
+            incident.tasks.is_empty(),
+            "parked tasks are never repair roots"
+        );
+        let ids: Vec<_> = incident
+            .parked_tasks
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(ids, ["PARKED"]);
     }
 
     #[test]

@@ -241,6 +241,7 @@ mod tests {
             tasks: vec![task],
             recent_events: vec![],
             run_status: Some("blocked".into()),
+            parked_tasks: vec![],
         };
         (temp, paths, incident)
     }

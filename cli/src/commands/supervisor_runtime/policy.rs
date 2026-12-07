@@ -116,7 +116,7 @@ pub fn context(
             )
         })
         .collect();
-    let tasks: Vec<_> = incident.tasks.iter().map(|task| json!({
+    let tasks: Vec<_> = incident.tasks.iter().chain(&incident.parked_tasks).map(|task| json!({
         "id":task.id,"state":task.state,"tool":task.tool,"worktree":task.worktree,
         "last_error":task.task_runtime.last_error,"last_error_code":task.task_runtime.last_error_code,
         "unmet_preconditions":task.task_runtime.unmet_preconditions,"result_explanation":task.task_runtime.result_explanation,
@@ -539,6 +539,7 @@ mod tests {
             }],
             recent_events: Vec::new(),
             run_status: Some("failed".into()),
+            parked_tasks: vec![],
         };
         assert_eq!(
             crash_fingerprint(&incident("run-a", "testing")),

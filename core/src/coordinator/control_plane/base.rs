@@ -260,6 +260,15 @@ fn is_tool_unavailability_error(reason: &str) -> bool {
     if lower.contains("out of extra usage") {
         return true;
     }
+    // Provider plan usage limit, e.g. "You’ve hit your usage limit … try again
+    // at <date>". The adapter normalizer already maps it to E602; without this
+    // gate the phase failure blocked the task (E901) instead of throttling.
+    if lower.contains("your usage limit")
+        || lower.contains("usage limit reached")
+        || lower.contains("usage limit exceeded")
+    {
+        return true;
+    }
     // Rate-limit / overloaded patterns
     if lower.contains("rate limit") || lower.contains("rate_limit") || lower.contains("ratelimit") {
         return true;
@@ -2958,6 +2967,20 @@ mod tests {
         };
         let event_task_id: String = row.get(0).expect("task_id");
         event_task_id == task_id
+    }
+
+    #[test]
+    fn plan_usage_limit_is_tool_unavailability_not_a_task_failure() {
+        // Verbatim shape of a provider review failure that previously blocked a
+        // task with E901 instead of throttling the tool.
+        let reason = "phase 'review' failed for task T on attempt 1/1: status=exit status: 1 stdout=\"\" stderr=\"{\"type\":\"error\",\"message\":\"You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 13th, 2026 1:50 AM.\"}\"";
+        assert!(super::is_tool_unavailability_error(reason));
+        assert!(super::is_tool_unavailability_error(
+            "ERROR: You have reached your usage limit."
+        ));
+        assert!(!super::is_tool_unavailability_error(
+            "phase 'review' failed: assertion failed in usage_limits_test.rs"
+        ));
     }
 
     #[test]

@@ -20,7 +20,7 @@ pub enum UnblockOutcome {
 impl UnblockOutcome {
     pub fn message(&self) -> String {
         match self {
-            Self::Applied { task_id } => format!("Task {task_id} unblocked using the supplied evidence. No verification result was declared by this action."),
+            Self::Applied { task_id } => format!("Task {task_id} unblocked using the supplied evidence. No verification result was declared by this action.\nRecorded as evidence only: the performer reads it as information, not as an instruction. To change acceptance criteria or the plan, use `macc coordinator unblock-task --task {task_id} --instruction \"<change request>\"`."),
             Self::Recorded { task_id, decision_id, version, status } if status != "awaiting_supervisor" => format!(
                 "Instruction draft saved for {task_id}: decision {decision_id} v{version} ({status}). Open Inbox to review and independently approve the exact response. CLI: inspect `macc decisions show {decision_id}`, then use `macc decisions answer {decision_id} --version {version} --response-mode custom --text <exact-message> --challenge` and submit its signed --attestation-file. No response was transmitted and the task remains blocked."
             ),
@@ -93,9 +93,85 @@ pub fn submit_intent_scoped(
     })
 }
 
+/// Valueless flag confirming that instruction-like `--evidence` is evidence.
+pub(crate) const EVIDENCE_ONLY_FLAG: &str = "--evidence-only";
+
+/// Imperative openings that make evidence read as an order. Evidence reaches
+/// the performer labelled "not an instruction", so an order sent this way is
+/// silently ignored. Kept narrow on purpose: past-tense observations ("Added",
+/// "Removed") and nouns ("Changes", "Update:") do not match.
+const IMPERATIVE_OPENINGS: &[&str] = &[
+    "please",
+    "kindly",
+    "mark",
+    "keep",
+    "leave",
+    "postpone",
+    "defer",
+    "skip",
+    "drop",
+    "remove",
+    "delete",
+    "ignore",
+    "modify",
+    "replace",
+    "accept",
+    "validate",
+    "approve",
+    "waive",
+    "treat",
+    "consider",
+    "do not",
+    "don't",
+    "dont",
+    "make sure",
+    "merci de",
+    "veuillez",
+    "garde",
+    "gardez",
+    "marque",
+    "marquez",
+    "laisse",
+    "laissez",
+    "reporte",
+    "reportez",
+    "ignorez",
+    "supprime",
+    "supprimez",
+    "validez",
+    "ne pas",
+    "il faut",
+];
+
+/// Sentence of `evidence` that reads as an instruction, if any.
+pub(crate) fn instruction_like_evidence(evidence: &str) -> Option<&str> {
+    evidence
+        .split(['.', '!', '?', ';', '\n'])
+        .map(str::trim)
+        .find(|sentence| {
+            let mut lower = sentence.to_lowercase();
+            for connector in ["and ", "then ", "also ", "so ", "but ", "et ", "puis "] {
+                if let Some(rest) = lower.strip_prefix(connector) {
+                    lower = rest.trim_start().to_string();
+                }
+            }
+            IMPERATIVE_OPENINGS.iter().any(|opening| {
+                lower
+                    .strip_prefix(opening)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', ',']))
+            })
+        })
+}
+
 pub(crate) fn parse_args(args: &[String]) -> Result<CoordinatorCommand> {
+    let evidence_only = args.iter().any(|arg| arg == EVIDENCE_ONLY_FLAG);
+    let args: Vec<String> = args
+        .iter()
+        .filter(|arg| *arg != EVIDENCE_ONLY_FLAG)
+        .cloned()
+        .collect();
     let values = parse_named_args(
-        args,
+        &args,
         &[
             "--task",
             "--evidence",
@@ -129,11 +205,21 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CoordinatorCommand> {
             "unblock-task requires --evidence <proof> or --instruction <change request>. Instructions wait for the supervisor; they do not directly unblock a task.".into(),
         ));
     }
+    // The flag only qualifies a pure evidence unblock.
+    let evidence_only = evidence_only && instruction.is_none();
+    if instruction.is_none() && !evidence_only {
+        if let Some(sentence) = instruction_like_evidence(&evidence) {
+            return Err(MaccError::Validation(format!(
+                "--evidence reads as an instruction: \"{sentence}\". Evidence only unblocks the task: the performer receives it as information, not as an instruction, and no acceptance criterion or plan change is made. To change acceptance criteria or the plan, send it with --instruction \"<change request>\" (the supervisor proposes the change; the task stays blocked until it is applied), optionally keeping observations in --evidence. If this text really is only evidence, add {EVIDENCE_ONLY_FLAG}. The task was not unblocked."
+            )));
+        }
+    }
     Ok(CoordinatorCommand::UnblockTask {
         task_id: task_id.clone(),
         evidence,
         instruction,
         instruction_scope,
+        evidence_only,
     })
 }
 
