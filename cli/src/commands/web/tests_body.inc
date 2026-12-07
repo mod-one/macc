@@ -2443,6 +2443,7 @@ async fn coordinator_run_endpoint_returns_envelope() {
     let result = CoordinatorCommandResult {
         status: Some(CoordinatorStatus {
             running: true,
+            supervisor_running: false,
             total: 5,
             todo: 2,
             active: 1,
@@ -2647,6 +2648,7 @@ async fn coordinator_dispatch_endpoint_returns_envelope() {
     let result = CoordinatorCommandResult {
         status: Some(CoordinatorStatus {
             running: true,
+            supervisor_running: false,
             total: 3,
             todo: 1,
             active: 1,
@@ -3166,6 +3168,7 @@ async fn coordinator_advance_endpoint_returns_envelope() {
     let result = CoordinatorCommandResult {
         status: Some(CoordinatorStatus {
             running: true,
+            supervisor_running: false,
             total: 3,
             todo: 1,
             active: 1,

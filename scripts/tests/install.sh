@@ -77,6 +77,23 @@ bash linked/scripts/install.sh --repo "$fixture/missing" --no-path --prefix link
 check_install linked-bin
 [[ -x linked/target/debug/macc ]]
 
+# A build with uncommitted changes installs only after `make test` passes.
+echo '// local change' >> linked/cli/src/main.rs
+if bash linked/scripts/install.sh --repo "$fixture/missing" --no-path --prefix dirty-bin 2> dirty.log; then exit 1; fi
+grep -Fq 'make test' dirty.log
+[[ ! -e dirty-bin ]]
+printf 'test:\n\t@false\n' > linked/Makefile
+if bash linked/scripts/install.sh --repo "$fixture/missing" --no-path --prefix dirty-bin 2> dirty.log; then exit 1; fi
+grep -Fq 'refusing to install' dirty.log
+[[ ! -e dirty-bin ]]
+printf 'test:\n\t@true\n' > linked/Makefile
+bash linked/scripts/install.sh --repo "$fixture/missing" --no-path --prefix dirty-bin
+[[ "$(dirty-bin/macc --version)" == "fixture $sha-dirty" ]]
+printf 'test:\n\t@false\n' > linked/Makefile
+bash linked/scripts/install.sh --repo "$fixture/missing" --no-path --prefix skipped-bin --skip-tests 2> skipped.log
+grep -Fq 'without running the test suite' skipped.log
+[[ -x skipped-bin/macc ]]
+
 # Cleanup also runs on a failed checkout; a previous --keep-src clone is untouched.
 if bash standalone.sh --repo "$origin" --ref invalid-ref --no-path --prefix failed-bin; then exit 1; fi
 shopt -s nullglob

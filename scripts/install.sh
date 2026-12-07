@@ -15,6 +15,7 @@ Options:
   --repo <url>        Git repository URL (default: https://github.com/Brand201/macc.git)
   --ref <ref>         Git ref (branch/tag/commit) when source must be fetched (default: master)
   --keep-src          Keep temporary fetched source directory
+  --skip-tests        Install a build with uncommitted changes without running `make test` (not recommended)
   -h, --help          Show this help
 
 Examples:
@@ -76,6 +77,7 @@ USE_SYSTEM=0
 REPO_URL="https://github.com/Brand201/macc.git"
 REPO_REF="master"
 KEEP_SRC=0
+SKIP_TESTS=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -109,6 +111,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --keep-src)
       KEEP_SRC=1
+      shift
+      ;;
+    --skip-tests)
+      SKIP_TESTS=1
       shift
       ;;
     -h|--help)
@@ -151,10 +157,26 @@ cd "$PROJECT_ROOT"
 
 BUILD_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")"
 BUILD_DIRTY=""
-if ! git diff --quiet HEAD -- 2>/dev/null; then
+# New untracked source files change the build as much as edits do.
+if ! git diff --quiet HEAD -- 2>/dev/null || [[ -n "$(git status --porcelain --untracked-files=normal 2>/dev/null)" ]]; then
   BUILD_DIRTY="-dirty"
 fi
 export MACC_BUILD_SHA="${BUILD_SHA}${BUILD_DIRTY}"
+
+# A committed revision is covered by CI; uncommitted changes are not. Never
+# install them without the full test suite passing first.
+if [[ -n "$BUILD_DIRTY" ]]; then
+  if [[ "$SKIP_TESTS" -eq 1 ]]; then
+    echo "Warning: installing ${MACC_BUILD_SHA} without running the test suite (--skip-tests)." >&2
+  else
+    need_cmd make
+    echo "Uncommitted changes: running \`make test\` before installing ${MACC_BUILD_SHA}..." >&2
+    if ! make test >&2; then
+      echo "Error: refusing to install ${MACC_BUILD_SHA}: \`make test\` failed. Fix the failures, commit, or pass --skip-tests to install anyway (not recommended)." >&2
+      exit 1
+    fi
+  fi
+fi
 
 if [[ "$BUILD_PROFILE" == "release" ]]; then
   need_cmd npm

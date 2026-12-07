@@ -207,6 +207,10 @@ pub fn ready(pending: &mut Pending, context: Value, now: i64, max_attempts: u32)
     if super::candidate::pending(&pending.status) {
         return pending.next_check.is_none_or(|t| now >= t);
     }
+    if pending.status == super::tool_pool::WAITING_TOOL {
+        // Only the tool's availability gates this retry, not the attempt budget.
+        return pending.next_check.is_none_or(|t| now >= t);
+    }
     if pending.status == "waiting" {
         if pending.next_check.is_some_and(|time| now >= time) && !pending.reset_rechecked {
             pending.trigger = json!({"reason":"quota_reset","at":now});
@@ -294,6 +298,9 @@ pub fn next_action(pending: &Pending, report: &Intervention, max_attempts: u32) 
     }
     if report.status == "ready_to_resume" {
         return Some("Worker recovery completed. Start `macc coordinator run` when ready.".into());
+    }
+    if report.status == super::tool_pool::WAITING_TOOL {
+        return Some("No action needed: the supervisor retries when a tool is available (see detail). Add another tool to `tools.enabled` to give it a fallback.".into());
     }
     if report.status == "waiting_condition" {
         return Some("Supply the outstanding condition, then run `macc coordinator run`. MACC will check each target and resume its retained phase when ready.".into());

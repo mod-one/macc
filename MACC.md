@@ -111,6 +111,8 @@ MACC manages configuration for multiple AI coding assistants from one canonical 
 ./install.ps1 [-Tools] [-NoTui]
 ```
 
+A build with uncommitted changes (tracked edits or new untracked files, version `<sha>-dirty`) is installed only after `make test` passes; `--skip-tests` installs it anyway with a warning.
+
 After installation, `macc` is available in `PATH`. Run `macc --version` and `macc --help` to verify.
 
 ### Flags (common)
@@ -491,6 +493,8 @@ refs. Dirty worktrees and ignored files not archived as supervisor evidence are
 preserved; bulk worker cleanup also retains unfinished files and unmerged work.
 
 The coordinator can automatically start the supervisor with `macc coordinator --supervisor`.
+
+The supervisor uses its configured `automation.supervisor.tool`, then the coordinator tool, then the project's other `tools.enabled` tools as fallbacks. A tool in a usage-limit or rate-limit cooldown (shared with the coordinator) is skipped. `model` and `effort` apply only to the primary tool; a fallback uses its own configured defaults. When the supervisor's tool hits its limit during an intervention, the cooldown is recorded and the next attempt uses a fallback. When no tool is available, the intervention is not escalated: its status becomes `waiting_tool`, the report says "No supervisor tool available: <tool> (usage limit until <time>) …", and it retries when the earliest tool is back without spending its retry budget.
 
 ### 5.10 Status & observability
 

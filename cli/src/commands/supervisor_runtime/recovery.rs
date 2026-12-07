@@ -1,7 +1,6 @@
 use super::repair;
 use super::report::{write_json, Intervention};
 use super::task_requeue::requeue;
-use super::tool;
 use super::{candidate::Candidate, io};
 use macc_core::config::CanonicalConfig;
 use macc_core::supervisor::{incident, SupervisorConfig};
@@ -201,7 +200,17 @@ pub(super) async fn intervene(
             identity.join(", ")
         )));
     }
-    let agent = tool::Agent::resolve(&paths.root, canonical, config)?;
+    // A tool in a usage-limit cooldown falls back to the next enabled tool.
+    // With none available the intervention waits instead of escalating.
+    let agent = match super::tool_pool::select(paths, canonical, config)? {
+        super::tool_pool::Selection::Available(agent) => *agent,
+        selection @ super::tool_pool::Selection::Unavailable { until, .. } => {
+            report.status = super::tool_pool::WAITING_TOOL.into();
+            report.detail = selection.message().unwrap_or_default();
+            super::tool_pool::record_wait(dir, until)?;
+            return Ok(());
+        }
+    };
     report.tool = Some(agent.id.clone());
     report.model = (!agent.model.is_empty()).then(|| agent.model.clone());
     report.effort = (!agent.effort.is_empty()).then(|| agent.effort.clone());

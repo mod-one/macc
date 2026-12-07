@@ -163,6 +163,7 @@ pub fn record_shutdown(paths: &ProjectPaths) -> Result<()> {
                         | "escalated"
                         | "interrupted"
                         | "waiting_condition"
+                        | "waiting_tool"
                 )
         })
     {

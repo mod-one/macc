@@ -341,7 +341,7 @@ async fn quota_defers_job_without_burning_attempt_and_shared_cooldown_prevents_n
         &SupervisorConfig::default(),
     )
     .unwrap();
-    assert!(!quota::available(&q.paths, &agent).unwrap());
+    assert!(!crate::commands::supervisor_runtime::tool_pool::available(&q.paths, &agent).unwrap());
     let prompt_before = fs::read(q.received()).unwrap();
     assert!(!process_one(&q.paths, "supervisor-test").await.unwrap());
     assert_eq!(q.job(), job);

@@ -77,7 +77,7 @@ struct Fixture {
     cwd: std::path::PathBuf,
     dir: std::path::PathBuf,
     agent: Agent,
-    canonical: CanonicalConfig,
+    canonical: macc_core::config::CanonicalConfig,
 }
 
 #[cfg(unix)]
@@ -108,7 +108,7 @@ impl Fixture {
             "api_version":"v1","id":"fake","display_name":"Fake response tool","fields":[],
             "performer":{"command":"sh","runner":"unused","args":[script],"prompt":{"mode":"stdin"}}
         }).to_string()).unwrap();
-        let mut canonical = CanonicalConfig::default();
+        let mut canonical = macc_core::config::CanonicalConfig::default();
         canonical.tools.enabled = vec!["fake".into()];
         fs::write(
             root.join(".macc/macc.yaml"),
@@ -269,13 +269,22 @@ fn quota_cooldown_is_shared_without_overwriting_other_tools_or_shortening_a_wait
         },
     )
     .unwrap();
-    assert!(!quota::available(&paths, &fixture.agent).unwrap());
+    assert!(
+        !crate::commands::supervisor_runtime::tool_pool::available(&paths, &fixture.agent).unwrap()
+    );
     write_json(
         &fixture.dir.join("tool-error.json"),
         &json!({"provider":"fake","error_code":"E602","retry_after_seconds":90}),
     )
     .unwrap();
-    quota::record_failure(&paths, &fixture.canonical, &fixture.agent, &fixture.dir).unwrap();
+    crate::commands::supervisor_runtime::tool_pool::record_failure(
+        &paths,
+        &fixture.canonical,
+        &fixture.agent.id,
+        &fixture.agent.model,
+        &fixture.dir,
+    )
+    .unwrap();
     let registry = db.load_throttle_registry().unwrap();
     assert_eq!(registry["fake"].throttled_until, until);
     assert_eq!(registry["other"].throttled_until, until);

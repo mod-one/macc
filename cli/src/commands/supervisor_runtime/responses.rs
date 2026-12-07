@@ -1,12 +1,10 @@
 //! One bounded, proposal-only response reconciliation per supervisor cycle.
-mod quota;
 mod receipt;
 #[cfg(test)]
 mod tests;
 
 use super::{io, report::write_json, tool::Agent, workspace};
 use macc_core::{
-    config::CanonicalConfig,
     coordinator::decisions::{
         self as dm, Store, SupervisorResponseContext, SupervisorResponseProposal,
     },
@@ -57,10 +55,12 @@ pub(super) async fn process_one(paths: &ProjectPaths, owner: &str) -> Result<boo
     if !dm::policy(&paths.root)?.enabled {
         return Ok(false);
     }
-    let agent = Agent::resolve(&paths.root, &canonical, &config)?;
-    if !quota::available(paths, &agent)? {
-        return Ok(false);
-    }
+    // A cooling-down tool falls back to the next enabled one; with none
+    // available the job stays queued until the earliest is back.
+    let agent = match super::tool_pool::select(paths, &canonical, &config)? {
+        super::tool_pool::Selection::Available(agent) => *agent,
+        super::tool_pool::Selection::Unavailable { .. } => return Ok(false),
+    };
     let Some(context) = store.claim_supervisor_response(owner)? else {
         return Ok(false);
     };
@@ -81,8 +81,14 @@ pub(super) async fn process_one(paths: &ProjectPaths, owner: &str) -> Result<boo
         }
         Err(error) => {
             let mut detail = error.to_string();
-            let deferred = match quota::record_failure(paths, &canonical, &agent, &dir) {
-                Ok(quota) => quota,
+            let deferred = match super::tool_pool::record_failure(
+                paths,
+                &canonical,
+                &agent.id,
+                &agent.model,
+                &dir,
+            ) {
+                Ok(quota) => quota.is_some(),
                 Err(quota_error) => {
                     detail.push_str(&format!("; cooldown persistence failed: {quota_error}"));
                     true

@@ -18,25 +18,62 @@ pub struct Agent {
     timeout: Duration,
 }
 impl Agent {
+    /// Tools the supervisor may use, in order: its configured tool, the
+    /// coordinator tool, then the project's other enabled tools (fallbacks).
+    pub fn candidates(canonical: &CanonicalConfig, config: &SupervisorConfig) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        let coordinator = canonical
+            .automation
+            .coordinator
+            .as_ref()
+            .and_then(|c| c.coordinator_tool.clone());
+        for id in config
+            .tool
+            .iter()
+            .cloned()
+            .chain(coordinator)
+            .chain(canonical.tools.enabled.iter().cloned())
+        {
+            if !id.is_empty() && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
     pub fn resolve(
         root: &Path,
         canonical: &CanonicalConfig,
         config: &SupervisorConfig,
     ) -> Result<Self> {
-        let id = config
-            .tool
-            .clone()
-            .or_else(|| {
-                canonical
-                    .automation
-                    .coordinator
-                    .as_ref()
-                    .and_then(|c| c.coordinator_tool.clone())
-            })
-            .or_else(|| canonical.tools.enabled.first().cloned())
+        let id = Self::candidates(canonical, config)
+            .into_iter()
+            .next()
             .ok_or_else(|| {
                 MaccError::Validation("Supervisor requires an enabled AI tool".into())
             })?;
+        Self::resolve_as(root, canonical, config, &id)
+    }
+
+    /// Resolve a specific tool. The supervisor's model/effort settings belong
+    /// to its primary tool; a fallback uses its own configured defaults.
+    pub fn resolve_as(
+        root: &Path,
+        canonical: &CanonicalConfig,
+        config: &SupervisorConfig,
+        id: &str,
+    ) -> Result<Self> {
+        let primary = Self::candidates(canonical, config)
+            .first()
+            .map(String::as_str)
+            == Some(id);
+        let mut config = config.clone();
+        if !primary {
+            config.model = None;
+            config.effort = None;
+        }
+        let config = &config;
+        let id = id.to_string();
         let (specs, _) = ToolSpecLoader::new(ToolSpecLoader::default_search_paths(root))
             .load_all_with_embedded();
         let spec = specs.into_iter().find(|s| s.id == id).ok_or_else(|| {

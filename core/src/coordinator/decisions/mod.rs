@@ -104,3 +104,6 @@ mod tests_diagnostic;
 
 #[cfg(test)]
 mod tests_response_wait;
+
+#[cfg(test)]
+mod tests_idempotence;

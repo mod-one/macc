@@ -186,6 +186,7 @@ cd macc
 | `--system` | Install to `/usr/local/bin` (uses `sudo`) |
 | `--no-path` | Skip updating shell profile `PATH` |
 | `--ref <ref>` | Branch, tag, or commit (default: `master`) |
+| `--skip-tests` | Install a local build with uncommitted changes without running `make test` first (not recommended) |
 
 **Uninstall:**
 

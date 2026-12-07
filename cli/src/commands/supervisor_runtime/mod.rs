@@ -41,6 +41,7 @@ pub fn request_retry(paths: &ProjectPaths) -> Result<()> {
     )
 }
 mod tool;
+mod tool_pool;
 use macc_core::config::CanonicalConfig;
 use macc_core::coordinator_storage::{CoordinatorStoragePaths, SqliteStorage};
 use macc_core::{MaccError, ProjectPaths, Result};
@@ -329,8 +330,10 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
                     .await
                     {
                         Ok(()) => {
-                            if report.status != "waiting_condition"
-                                && !candidate::pending(&report.status)
+                            if !matches!(
+                                report.status.as_str(),
+                                "waiting_condition" | tool_pool::WAITING_TOOL
+                            ) && !candidate::pending(&report.status)
                             {
                                 ledger.completed.push(report.incident.id.clone());
                             }
@@ -339,11 +342,34 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
                             }
                             None
                         }
-                        Err(error) => {
-                            report.status = "escalated".into();
-                            report.detail = error.to_string();
-                            Some(error)
-                        }
+                        Err(error) => match report
+                            .tool
+                            .clone()
+                            .map(|tool| {
+                                tool_pool::absorb_quota_failure(
+                                    &paths,
+                                    &canonical,
+                                    &config,
+                                    &tool,
+                                    report.model.as_deref().unwrap_or_default(),
+                                    &dir,
+                                )
+                            })
+                            .transpose()?
+                            .flatten()
+                        {
+                            // The supervisor's own tool ran out: wait, never escalate.
+                            Some(wait) => {
+                                report.status = tool_pool::WAITING_TOOL.into();
+                                report.detail = format!("{wait} ({error})");
+                                None
+                            }
+                            None => {
+                                report.status = "escalated".into();
+                                report.detail = error.to_string();
+                                Some(error)
+                            }
+                        },
                     };
                     let pending = ledger.incidents.get_mut(&report.incident.id).unwrap();
                     policy::settle(
@@ -364,6 +390,12 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
                                 );
                             }
                         }
+                    }
+                    if report.status == tool_pool::WAITING_TOOL {
+                        // Waiting for a tool is not a failed attempt.
+                        pending.status = tool_pool::WAITING_TOOL.into();
+                        pending.attempts = pending.attempts.saturating_sub(1);
+                        pending.next_check = tool_pool::recorded_wait(&dir).map(|t| t as i64);
                     }
                     if report.status == "recovered" && !report.preexisting_failures.is_empty() {
                         report.detail.push_str(&format!(
