@@ -131,14 +131,24 @@ pub fn sync(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Result<()> 
                 store.planning_attempts(&decision.id)? < p.investigation.max_rounds as usize;
             if allowed || active {
                 if !active {
-                    if task
+                    // Re-arm the retained handoff whenever it is missing, not
+                    // only on first sight of the decision: a performer that
+                    // filed this decision itself was already marked as its
+                    // planner while running, and the dispatch claim consumes
+                    // the handoff. Without it the selector parks the retained
+                    // worktree forever ("not resumable: runtime=idle"). The
+                    // planning budget above bounds the extra rounds.
+                    let first_sight = task
                         .task_runtime
                         .extra
                         .get("decision_planning")
                         .and_then(serde_json::Value::as_str)
-                        != Some(decision.id.as_str())
-                        && task.has_worktree_attached()
-                    {
+                        != Some(decision.id.as_str());
+                    let handoff_missing = !task
+                        .task_runtime
+                        .extra
+                        .contains_key(crate::coordinator::repair_handoff::RESUME_KEY);
+                    if (first_sight || handoff_missing) && task.has_worktree_attached() {
                         let Some(base) = crate::coordinator::retained_reconciliation::reconcile(
                             root,
                             task,

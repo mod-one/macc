@@ -228,6 +228,11 @@ impl PendingDecision {
         if self.status == "blocked_external" {
             return format!("DM_PENDING: blocked: external intervention required; decision {}: {}. Action: {}. Unavailable: {}. Retained work is preserved", self.id, self.question, self.action.as_deref().unwrap_or(&self.question), self.inaccessible_reason.as_deref().unwrap_or("Inspect the exact native request"));
         }
+        if self.status == "awaiting_effects" {
+            // The answer already exists; only its plan revision is missing.
+            // Point at the task whose planning attempt publishes it.
+            return format!("DM_PENDING: Decision {} is answered; its plan revision awaits a planning-only attempt of task {}: {}. No operator answer is needed; if {} is not dispatched, inspect it with `macc coordinator status`", self.id, self.owner_task_id, self.question, self.owner_task_id);
+        }
         if self.status == "rejected" && self.action.is_some() {
             return format!("DM_PENDING: Response recorded; requested intervention unavailable (decision {}). {}. Work retained.", self.id, self.question);
         }
