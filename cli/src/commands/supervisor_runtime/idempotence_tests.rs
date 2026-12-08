@@ -6,17 +6,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 fn git(root: &Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    super::repair::git(root, args).unwrap();
 }
 
 /// A retained supervisor worktree with generated logs that `archive` copies.
