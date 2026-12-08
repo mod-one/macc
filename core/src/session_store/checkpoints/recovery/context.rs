@@ -7,6 +7,9 @@ pub(super) struct Context {
     pub payload: Option<Value>,
     pub binding: Value,
     pub materialization_required: bool,
+    /// The published contract of a task with no worker assignment, for
+    /// diagnostics only: it is never materialized into an unassigned worker.
+    pub published_task: Option<Value>,
 }
 
 pub(super) fn resolve(root: &Path, previous: &Checkpoint) -> Result<Context> {
@@ -23,6 +26,7 @@ pub(super) fn resolve_mode(
     let mut detached_worker = false;
     let mut owner = Value::Null;
     let mut prd_binding = Value::Null;
+    let mut published = None;
     if previous.role != "merge_fix"
         && (root.join(".macc/state/coordinator.sqlite").exists()
             || root
@@ -116,6 +120,22 @@ pub(super) fn resolve_mode(
                     &prd,
                     &previous.task_id,
                 )?);
+            } else {
+                // Unassigned: the worker's worktree.prd.json may predate a
+                // published replan. Compare against the published contract so
+                // diagnostics name what changed, without touching the worker.
+                published = crate::prd_queue::active_path(
+                    root,
+                    config.automation.coordinator.as_ref(),
+                    task.task_runtime
+                        .extra
+                        .get("checkpoint_prd_file")
+                        .and_then(Value::as_str),
+                )
+                .ok()
+                .and_then(|prd| {
+                    crate::coordinator::helpers::scoped_prd_for_task(&prd, &previous.task_id).ok()
+                });
             }
         }
     }
@@ -178,11 +198,17 @@ pub(super) fn resolve_mode(
     current.source_hashes = hashes;
     current.decision_context =
         crate::coordinator::decisions::checkpoint_binding(root, &previous.task_id)?;
+    let published_task = published.and_then(|prd| {
+        git_state::task_sources_from(&target, &previous.task_id, prd)
+            .ok()
+            .map(|(task, _)| task)
+    });
     Ok(Context {
         current,
         detached_worker,
         payload,
         materialization_required,
+        published_task,
         binding: json!({"owner":owner,"authoritative_prd":prd_binding,"worker_prd_sha256":local_prd,"previous_worker_revision":prior_git.revision,"previous_worker_digest":prior_git.digest}),
     })
 }

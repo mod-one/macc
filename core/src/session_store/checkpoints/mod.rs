@@ -264,8 +264,11 @@ pub(crate) fn latest(
     task: &str,
     role: &str,
 ) -> Result<Option<Checkpoint>> {
-    let id:Option<String>=sql(db.query_row("SELECT id FROM task_checkpoints WHERE project_id=?1 AND task_id=?2 AND role=?3 ORDER BY created_at DESC,rowid DESC LIMIT 1",params![project,task,role],|r|r.get(0)).optional())?;
-    id.map(|id| load(db, &id)).transpose()
+    // A retired latest checkpoint ends the history: an older one never resurfaces.
+    let row:Option<(String,String)>=sql(db.query_row("SELECT id,validation_state FROM task_checkpoints WHERE project_id=?1 AND task_id=?2 AND role=?3 ORDER BY created_at DESC,rowid DESC LIMIT 1",params![project,task,role],|r|Ok((r.get(0)?,r.get(1)?))).optional())?;
+    row.filter(|(_, state)| state != "retired")
+        .map(|(id, _)| load(db, &id))
+        .transpose()
 }
 pub(super) fn fingerprint(c: &Checkpoint) -> String {
     digest(

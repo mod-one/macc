@@ -81,7 +81,7 @@ pub fn attach(project_root: &Path, coordinator_pid: u32) -> Result<()> {
         return record_attachment(project_root, coordinator_pid, &instance);
     }
     Err(MaccError::Validation(format!(
-        "Supervisor did not register ({}). {}",
+        "Supervisor did not register ({}). Supervisor output (warnings included): {}",
         output.status,
         crate::save::redact_secrets_in_text(&String::from_utf8_lossy(&output.stderr)).trim()
     )))

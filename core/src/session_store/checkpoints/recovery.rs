@@ -8,6 +8,7 @@ mod maintenance;
 mod restart;
 mod retained;
 mod reviewed_contract;
+mod workless;
 pub use maintenance::maintain;
 pub use restart::restart_revision;
 pub(super) use reviewed_contract::fresh_review;
@@ -91,6 +92,7 @@ fn reconcile_mode(
         payload,
         binding,
         materialization_required,
+        published_task,
     } = context::resolve(root, &previous)?;
     super::lifecycle::idle(&db, &current.worktree)?;
     let reviewed = if mode == ReconcileMode::AuthorizedContract {
@@ -177,7 +179,8 @@ fn reconcile_mode(
             "{CODE}: automatic recovery cannot accept changed task requirements"
         )));
     }
-    let diagnostic = json!({"detached_worker":detached_worker,"code":CODE,"task_id":previous.task_id,"checkpoint_id":id,"previous_worktree":previous.worktree,"execution_worktree":current.worktree,"previous_source_hashes":previous.source_hashes,"current_source_hashes":current.source_hashes,"requires_contract_review":requires_review,"needs_context_update":needs_context_update,"materialization_required":materialization_required,"changed_task_fields":changed_fields(&previous.mandatory_task,&current.mandatory_task)});
+    let diagnostic = json!({"detached_worker":detached_worker,"code":CODE,"task_id":previous.task_id,"checkpoint_id":id,"previous_worktree":previous.worktree,"execution_worktree":current.worktree,"previous_source_hashes":previous.source_hashes,"current_source_hashes":current.source_hashes,"requires_contract_review":requires_review,"needs_context_update":needs_context_update,"materialization_required":materialization_required,"changed_task_fields":changed_fields(&previous.mandatory_task,&current.mandatory_task),
+        "published_contract":published_task.as_ref().map(|published| json!({"worker_assigned":false,"differs_from_worker_prd":published["tasks"][0]!=current.mandatory_task["tasks"][0],"changed_task_fields":changed_fields(&current.mandatory_task,published),"notice":"The task has no worker assignment, so the worker's worktree.prd.json was compared; it is not updated from the published contract"}))});
     if expected.is_none() {
         return Ok(
             json!({"previous":previous,"current":current,"current_sha256":sha,"applied":false,"validation_state":validation_state,"diagnostic":diagnostic}),
@@ -241,6 +244,9 @@ pub fn ensure_task_ready(root: &Path, task_id: &str) -> Result<()> {
         return Ok(());
     }
     maintain(root)?;
+    if workless::retire(root, task_id, true)? {
+        return Ok(()); // Nothing retained: the task restarts on its current contract.
+    }
     if maintenance::registry(root)?
         .find_task(task_id)
         .is_some_and(crate::coordinator::phase_diagnostics::context_refresh_blocked)
@@ -321,7 +327,7 @@ pub fn has_task_checkpoint(root: &Path, task: &str) -> Result<bool> {
     if !ready(&db)? {
         return Ok(false);
     }
-    let count:i64 = sql(db.query_row("SELECT count(*) FROM task_checkpoints WHERE project_id=?1 AND task_id=?2 AND role!='merge_fix'",params![a.project_id,task],|r|r.get(0)))?;
+    let count:i64 = sql(db.query_row("SELECT count(*) FROM task_checkpoints WHERE project_id=?1 AND task_id=?2 AND role!='merge_fix' AND validation_state!='retired'",params![a.project_id,task],|r|r.get(0)))?;
     Ok(count > 0)
 }
 
@@ -486,7 +492,7 @@ fn task_checkpoint_ids(
     project: &str,
     task: &str,
 ) -> Result<Vec<String>> {
-    let mut q = sql(db.prepare("SELECT id FROM task_checkpoints c WHERE project_id=?1 AND task_id=?2 AND role!='merge_fix' AND rowid=(SELECT rowid FROM task_checkpoints n WHERE n.project_id=c.project_id AND n.task_id=c.task_id AND n.role=c.role ORDER BY created_at DESC,rowid DESC LIMIT 1)"))?;
+    let mut q = sql(db.prepare("SELECT id FROM task_checkpoints c WHERE project_id=?1 AND task_id=?2 AND role!='merge_fix' AND validation_state!='retired' AND rowid=(SELECT rowid FROM task_checkpoints n WHERE n.project_id=c.project_id AND n.task_id=c.task_id AND n.role=c.role ORDER BY created_at DESC,rowid DESC LIMIT 1)"))?;
     let rows = sql(q.query_map(params![project, task], |r| r.get::<_, String>(0)))?;
     rows.map(sql).collect()
 }
@@ -535,6 +541,9 @@ fn decision_context_ready(
     {
         return Ok(None);
     }
+    if workless::retire(root, task, apply)? {
+        return Ok(None); // Nothing retained: no execution context to refresh.
+    }
     let ids = {
         let _guard = lock(root)?;
         let (db, a) = db::active(root)?;
@@ -576,8 +585,14 @@ fn decision_context_ready(
             if preview["previous"]["decision_context"][field]
                 != preview["current"]["decision_context"][field]
             {
+                let published = &preview["diagnostic"]["published_contract"];
+                let detail = if published["differs_from_worker_prd"] == true {
+                    format!("; the task has no worker assignment and its worker's worktree.prd.json predates the published contract (changed fields: {}); retained work must be reattached or the task restarted on the published contract", published["changed_task_fields"])
+                } else {
+                    String::new()
+                };
                 return Err(error(format!(
-                    "{}: task {task} checkpoint {id} phase={} role={}: decision-only refresh refused: {field} changed",
+                    "{}: task {task} checkpoint {id} phase={} role={}: decision-only refresh refused: {field} changed{detail}",
                     CODE,preview["previous"]["phase"],preview["previous"]["role"]
                 )));
             }

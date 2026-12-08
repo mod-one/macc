@@ -1443,7 +1443,7 @@ fn print_launch_review(
     }
     if input.env_cfg.prd.is_none() {
         if let Some(config) = coordinator_cfg.filter(|c| !c.prd_files.is_empty()) {
-            println!("  PRD queue (sequential; stops on incomplete delivery):");
+            println!("  PRD queue (in order; a PRD waiting on an unavailable intervention or the supervisor is retained while later eligible PRDs run):");
             for (i, file) in config.prd_files.iter().enumerate() {
                 println!("    {}. {}", i + 1, file);
             }

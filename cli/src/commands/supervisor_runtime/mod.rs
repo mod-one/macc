@@ -5,6 +5,8 @@ mod checkpoint_recovery;
 mod compliance_review;
 mod decision_budget_recovery;
 mod external_verification;
+#[cfg(test)]
+mod idempotence_tests;
 mod output_protocol_recovery;
 mod policy;
 mod product_findings;
@@ -89,6 +91,12 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
     } else {
         policy::Ledger::default()
     };
+    // Readiness precedes any pending work: an operator instruction can occupy
+    // the first cycle with a long AI call, and launchers wait for this record.
+    write_json(
+        &paths.root.join(".macc/state/supervisor-health.json"),
+        &json!({"checked_at":chrono::Utc::now().to_rfc3339(),"health":{"status":"starting"},"detail":"Supervisor started; processing pending work before the first health check"}),
+    )?;
     let mut stall_observation = None;
     let mut publication_incident = None;
     let response_owner = responses::owner();
@@ -390,6 +398,14 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
                                 );
                             }
                         }
+                    }
+                    if policy::pending_exhausted(
+                        pending,
+                        &report.status,
+                        config.max_restart_attempts,
+                    ) {
+                        // Only changed evidence (or an explicit retry) wakes it again.
+                        pending.next_check = None;
                     }
                     if report.status == tool_pool::WAITING_TOOL {
                         // Waiting for a tool is not a failed attempt.

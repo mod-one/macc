@@ -1336,3 +1336,121 @@ fn resolved_autonomous_decision_refreshes_checkpoint_without_accepting_new_requi
         .to_string()
         .contains("unresolved"));
 }
+
+#[test]
+fn unassigned_task_without_retained_work_restarts_on_the_published_contract() {
+    let (tmp, id, _) = setup();
+    let root = tmp.path();
+    let paths = crate::ProjectPaths::from_root(root);
+    let mut config = crate::config::CanonicalConfig::default();
+    config
+        .automation
+        .coordinator
+        .get_or_insert_with(Default::default)
+        .reference_branch = Some("main".into());
+    crate::save_canonical_config(&paths, &config).unwrap();
+    // The worker was released (no assignment) after an invocation that changed
+    // nothing; a replan was then published for the task.
+    let storage = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+    let mut snapshot = storage.load_snapshot().unwrap();
+    snapshot.registry.tasks[0].worktree = None;
+    storage.save_snapshot(&snapshot).unwrap();
+    let prd = root.join("prd.json");
+    std::fs::write(
+        &prd,
+        std::fs::read_to_string(&prd)
+            .unwrap()
+            .replace("Validate", "Published replan"),
+    )
+    .unwrap();
+    // Diagnostics name the difference with the published contract instead of
+    // reporting the stale worker copy as unchanged.
+    let preview = reconcile(root, &id, None).unwrap();
+    let published = &preview["diagnostic"]["published_contract"];
+    assert_eq!(published["differs_from_worker_prd"], true, "{preview}");
+    assert!(!published["changed_task_fields"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let state = |root: &Path| -> String {
+        let (db, _) = db::active(root).unwrap();
+        db.query_row(
+            "SELECT validation_state FROM task_checkpoints WHERE id=?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    // Uncommitted bytes in the old worker are retained work: never retired.
+    let old = root.join(".macc/worktree/worker-02");
+    std::fs::write(old.join("unfinished.txt"), "retain me").unwrap();
+    assert!(!workless::retire(root, "A", true).unwrap());
+    assert_ne!(state(root), "retired");
+    std::fs::remove_file(old.join("unfinished.txt")).unwrap();
+    // A preview reports eligibility without writing.
+    assert!(workless::retire(root, "A", false).unwrap());
+    assert_ne!(state(root), "retired");
+    ensure_task_ready(root, "A").unwrap();
+    assert_eq!(state(root), "retired");
+    ensure_decision_context_ready(root, "A").unwrap();
+    assert!(!has_task_checkpoint(root, "A").unwrap());
+    let (db, _) = db::active(root).unwrap();
+    let events: i64 = db
+        .query_row(
+            "SELECT count(*) FROM session_events WHERE event_type='checkpoints_retired'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(events, 1);
+    // A fresh dispatch starts from the published contract, with no stale
+    // checkpoint to reconcile.
+    let worker = root.join(".macc/worktree/worker-01");
+    crate::coordinator::helpers::write_worktree_prd_for_task(&prd, "A", &worker).unwrap();
+    let resumed = prepare(root, &request_for(root, &worker)).unwrap();
+    assert!(resumed.prompt.contains("Published replan"));
+}
+
+#[test]
+fn committed_task_work_keeps_its_checkpoint() {
+    let (tmp, id, _) = setup();
+    let root = tmp.path();
+    let paths = crate::ProjectPaths::from_root(root);
+    let mut config = crate::config::CanonicalConfig::default();
+    config
+        .automation
+        .coordinator
+        .get_or_insert_with(Default::default)
+        .reference_branch = Some("main".into());
+    crate::save_canonical_config(&paths, &config).unwrap();
+    let storage = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+    let mut snapshot = storage.load_snapshot().unwrap();
+    snapshot.registry.tasks[0].worktree = None;
+    storage.save_snapshot(&snapshot).unwrap();
+    // A commit on the worker branch that the reference does not contain.
+    let old = root.join(".macc/worktree/worker-02");
+    std::fs::write(old.join("delivered.txt"), "task work").unwrap();
+    git(&old, &["add", "delivered.txt"]);
+    git(
+        &old,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e.invalid",
+            "commit",
+            "-qm",
+            "work",
+        ],
+    );
+    assert!(!workless::retire(root, "A", true).unwrap());
+    let (db, _) = db::active(root).unwrap();
+    let state: String = db
+        .query_row(
+            "SELECT validation_state FROM task_checkpoints WHERE id=?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_ne!(state, "retired");
+}

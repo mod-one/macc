@@ -243,48 +243,120 @@ fn retention_reason(root: &Path, path: &Path) -> Result<Option<Retention>> {
     }
 }
 
-/// Copy every supervisor evidence file, plus generated text/log files, before removal.
-/// Dependency trees and Git internals are not intervention evidence. Symlinks are never followed.
-pub fn archive(path: &Path, dir: &Path) -> Result<()> {
-    fn copy(source: &Path, relative: &Path, target: &Path) -> Result<()> {
-        for entry in std::fs::read_dir(source).map_err(|e| io(source, e))? {
-            let entry = entry.map_err(|e| io(source, e))?;
-            let kind = entry.file_type().map_err(|e| io(&entry.path(), e))?;
-            let name = entry.file_name();
-            let rel = relative.join(&name);
-            if kind.is_symlink() {
+/// Files that `archive` copies: supervisor evidence plus generated text/log
+/// files. Dependency trees and Git internals are not intervention evidence.
+/// Symlinks are never followed.
+fn evidence_files(
+    source: &Path,
+    relative: &Path,
+    found: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<()> {
+    for entry in std::fs::read_dir(source).map_err(|e| io(source, e))? {
+        let entry = entry.map_err(|e| io(source, e))?;
+        let kind = entry.file_type().map_err(|e| io(&entry.path(), e))?;
+        let name = entry.file_name();
+        let rel = relative.join(&name);
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            if name == ".git" || name == "node_modules" {
                 continue;
             }
-            if kind.is_dir() {
-                if name == ".git" || name == "node_modules" {
-                    continue;
-                }
-                copy(&entry.path(), &rel, target)?;
-            } else if kind.is_file()
-                && (rel.starts_with(".macc")
-                    || matches!(
-                        rel.extension().and_then(|s| s.to_str()),
-                        Some("txt" | "log")
-                    ))
-            {
-                let dest = target.join(&rel);
-                std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| io(&dest, e))?;
-                std::fs::copy(entry.path(), &dest).map_err(|e| io(&dest, e))?;
-            }
+            evidence_files(&entry.path(), &rel, found)?;
+        } else if kind.is_file()
+            && (rel.starts_with(".macc")
+                || matches!(
+                    rel.extension().and_then(|s| s.to_str()),
+                    Some("txt" | "log")
+                ))
+        {
+            found.push((entry.path(), rel));
         }
-        Ok(())
     }
-    copy(path, Path::new(""), &dir.join("evidence"))?;
-    std::fs::write(
-        dir.join("worktree-status.txt"),
-        git(path, &["status", "--porcelain"])?,
-    )
-    .map_err(|e| io(dir, e))?;
-    std::fs::write(
-        dir.join("worktree-diff.txt"),
-        git(path, &["diff", "HEAD", "--binary"])?,
-    )
-    .map_err(|e| io(dir, e))?;
+    Ok(())
+}
+
+const EVIDENCE_FINGERPRINT: &str = "evidence-fingerprint.txt";
+const EVIDENCE_REFERENCE: &str = "evidence-reference.json";
+
+/// An earlier attempt of the same incident that archived identical evidence.
+fn archived_copy(dir: &Path, fingerprint: &str) -> Option<PathBuf> {
+    let name = dir.file_name()?.to_str()?;
+    let prefix = &name[..name.rfind("-attempt-")? + "-attempt-".len()];
+    let mut matches: Vec<(u32, PathBuf)> = std::fs::read_dir(dir.parent()?)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let attempt = entry
+                .file_name()
+                .to_str()?
+                .strip_prefix(prefix)?
+                .parse()
+                .ok()?;
+            let path = entry.path();
+            (path != dir
+                && path.join("evidence").is_dir()
+                && !path.join(EVIDENCE_REFERENCE).exists()
+                && std::fs::read_to_string(path.join(EVIDENCE_FINGERPRINT))
+                    .is_ok_and(|saved| saved.trim() == fingerprint))
+            .then_some((attempt, path))
+        })
+        .collect();
+    matches.sort();
+    matches.pop().map(|(_, path)| path)
+}
+
+/// Copy every supervisor evidence file, plus generated text/log files, before removal.
+/// An unchanged worktree is archived once per incident: later attempts record a
+/// reference to that copy instead of duplicating it.
+pub fn archive(path: &Path, dir: &Path) -> Result<()> {
+    let mut files = Vec::new();
+    evidence_files(path, Path::new(""), &mut files)?;
+    files.sort();
+    let status = git(path, &["status", "--porcelain"])?;
+    let diff = git(path, &["diff", "HEAD", "--binary"])?;
+    let mut inventory = Vec::with_capacity(files.len());
+    for (source, rel) in &files {
+        let meta = std::fs::metadata(source).map_err(|e| io(source, e))?;
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos().to_string())
+            .unwrap_or_default();
+        inventory.push(serde_json::json!([rel, meta.len(), modified]));
+    }
+    let fingerprint = macc_core::coordinator::decisions::digest(&serde_json::json!({
+        "head": git(path, &["rev-parse", "HEAD"])?,
+        "status": status,
+        "diff": macc_core::coordinator::decisions::digest(&serde_json::json!(diff)),
+        "files": inventory,
+    }));
+    std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
+    std::fs::write(dir.join(EVIDENCE_FINGERPRINT), &fingerprint).map_err(|e| io(dir, e))?;
+    if let Some(previous) = archived_copy(dir, &fingerprint) {
+        std::fs::write(
+            dir.join(EVIDENCE_REFERENCE),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "unchanged_since": previous.file_name().and_then(|n| n.to_str()),
+                "path": previous,
+                "fingerprint": fingerprint,
+                "notice": "Worktree evidence is identical to that attempt; it was not copied again",
+            }))
+            .map_err(|e| MaccError::Validation(e.to_string()))?,
+        )
+        .map_err(|e| io(dir, e))?;
+        return Ok(());
+    }
+    let target = dir.join("evidence");
+    for (source, rel) in &files {
+        let dest = target.join(rel);
+        std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| io(&dest, e))?;
+        std::fs::copy(source, &dest).map_err(|e| io(&dest, e))?;
+    }
+    std::fs::write(dir.join("worktree-status.txt"), status).map_err(|e| io(dir, e))?;
+    std::fs::write(dir.join("worktree-diff.txt"), diff).map_err(|e| io(dir, e))?;
     Ok(())
 }
 

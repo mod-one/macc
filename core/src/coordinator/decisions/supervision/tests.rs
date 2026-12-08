@@ -570,3 +570,40 @@ fn a_supervisor_question_about_an_operator_instruction_reaches_the_inbox_under_n
         "the operator started this exchange; never_ask must not hide it"
     );
 }
+
+#[test]
+fn repeating_an_instruction_after_the_blocked_state_changed_is_a_new_request() {
+    let (tmp, _store, _plan, mut reg, p) = super::super::tests::fixture();
+    let paths = crate::ProjectPaths::from_root(tmp.path());
+    let mut cfg = crate::load_canonical_config(&paths.config_path).unwrap();
+    cfg.automation.coordinator.as_mut().unwrap().decisions = Some(p.clone());
+    crate::save_canonical_config(&paths, &cfg).unwrap();
+    let block = |reg: &mut crate::coordinator::model::TaskRegistry, message: &str| {
+        let task = reg.find_task_mut("A").unwrap();
+        task.state = "blocked".into();
+        task.task_runtime
+            .set_last_error_details("E903", "precondition", message);
+        crate::coordinator::state::coordinator_state_registry_save(
+            tmp.path(),
+            &BTreeMap::new(),
+            &reg.to_value().unwrap(),
+        )
+        .unwrap();
+    };
+    let exact = "Rebuild the discrepancies against the approved mockup.";
+    block(&mut reg, "First precondition");
+    let first = submit_unblock_instruction(tmp.path(), "A", exact, "").unwrap();
+    // Same instruction, same blocked state: an idempotent replay.
+    assert_eq!(
+        submit_unblock_instruction(tmp.path(), "A", exact, "")
+            .unwrap()
+            .id,
+        first.id
+    );
+    // The task was blocked again for another reason: the same words are a new
+    // request about the new state, not a conflicting replay of the first.
+    block(&mut reg, "Second precondition after a published replan");
+    let second = submit_unblock_instruction(tmp.path(), "A", exact, "").unwrap();
+    assert_ne!(second.id, first.id);
+    assert!(second.request.context.contains("Second precondition"));
+}

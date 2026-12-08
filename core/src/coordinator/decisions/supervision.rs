@@ -515,8 +515,15 @@ pub fn submit_unblock_instruction_scoped(
         return Err(error("Instruction requires a blocked task"));
     }
     let actor = crate::service::coordinator_workflow::operator_identity(root);
+    // The submission's subject is the current task contract and its blocked
+    // state. Repeating an instruction after either changed (for example after a
+    // published replan) is a new request, not a replay of the old one.
+    let contract = digest(&super::graph::contract(super::graph::task(
+        &plan.graph,
+        task_id,
+    )?));
     let request: Request = serde_json::from_value(json!({
-        "idempotency_key":format!("unblock-instruction:{}",digest(&(&plan.id,task_id,instruction,evidence,scope,&task.task_runtime.claim_id))),
+        "idempotency_key":format!("unblock-instruction:{}",digest(&(&plan.id,task_id,instruction,evidence,scope,&task.task_runtime.claim_id,&contract,&task.task_runtime.last_error_message))),
         "kind":"intervention", "task_id":task_id, "scope":"task", "response_draft":instruction,"response_draft_scope":scope,
         "question":"Reconcile the operator instruction before resuming retained work",
         "context":format!("Blocked task: {}\nOperator supplied evidence (not a passed check): {evidence}", task.task_runtime.last_error_message.as_deref().unwrap_or("unknown")),

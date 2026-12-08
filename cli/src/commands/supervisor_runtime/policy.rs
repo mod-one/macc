@@ -205,7 +205,12 @@ pub fn ready(pending: &mut Pending, context: Value, now: i64, max_attempts: u32)
         };
     }
     if super::candidate::pending(&pending.status) {
-        return pending.next_check.is_none_or(|t| now >= t);
+        // Reaching here means the evidence is unchanged since the last attempt
+        // (a change resets this record above). Retrying the same handoff cannot
+        // produce a different result, so it shares the attempt budget. Only an
+        // approval can arrive outside the recorded evidence.
+        return (pending.status == "awaiting_approval" || pending.attempts < max_attempts)
+            && pending.next_check.is_none_or(|t| now >= t);
     }
     if pending.status == super::tool_pool::WAITING_TOOL {
         // Only the tool's availability gates this retry, not the attempt budget.
@@ -255,7 +260,7 @@ pub fn settle(
     pending.diagnosis = report.diagnosis.clone();
     if super::candidate::pending(&report.status) {
         pending.status = report.status.clone();
-        pending.next_check = Some(now.saturating_add(delay.max(60) as i64));
+        pending.next_check = Some(now.saturating_add(pending_backoff(delay, pending.attempts)));
         return;
     }
     if matches!(report.status.as_str(), "recovered" | "repair_integrated") {
@@ -281,6 +286,25 @@ pub fn settle(
     }
 }
 
+/// Longest wait between rechecks of a pending handoff with unchanged evidence.
+const MAX_PENDING_BACKOFF_SECONDS: i64 = 3600;
+
+/// Exponential backoff for a pending handoff: one interval (at least a minute),
+/// doubled after each unchanged attempt, capped at an hour.
+pub fn pending_backoff(delay: u64, attempts: u32) -> i64 {
+    let base = delay.max(60) as i64;
+    let doublings = attempts.saturating_sub(1).min(16);
+    base.saturating_mul(1_i64 << doublings)
+        .min(MAX_PENDING_BACKOFF_SECONDS.max(base))
+}
+
+/// A pending handoff whose automatic budget is spent on unchanged evidence.
+pub fn pending_exhausted(pending: &Pending, status: &str, max_attempts: u32) -> bool {
+    super::candidate::pending(status)
+        && status != "awaiting_approval"
+        && pending.attempts >= max_attempts
+}
+
 const RETRY: &str = "macc supervisor stop && macc supervisor start --daemon --retry";
 
 /// The exact step that moves a settled, unrecovered intervention forward.
@@ -294,6 +318,9 @@ pub fn next_action(pending: &Pending, report: &Intervention, max_attempts: u32) 
             "integration_deferred"=>"Reconcile the reference branch or overlapping checkout changes. MACC retries publication of the retained commit.",
             _=>"Inspect the retained worker and checkpoint. MACC retries the handoff using the published commit.",
         };
+        if pending_exhausted(pending, &report.status, max_attempts) {
+            return Some(format!("Automatic retries stopped: {} attempts produced the same result with unchanged evidence. {action} MACC retries automatically once the evidence changes (task state, checkpoint, decisions or reference branch); to retry now run `{RETRY}`. {}", pending.attempts, report.detail));
+        }
         return Some(format!("{action} {}", report.detail));
     }
     if report.status == "ready_to_resume" {
