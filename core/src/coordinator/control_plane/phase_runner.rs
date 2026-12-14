@@ -777,7 +777,23 @@ impl coordinator_runtime::PhaseExecutor for NativePhaseExecutor<'_> {
                 // The review phase explicitly must not commit; implement/dev commits
                 // are managed by performer.sh. Fix phases may leave
                 // uncommitted file changes that must be committed before merging.
-                if crate::git::stage_task_changes(&worktree)? {
+                let merge = match crate::session_store::checkpoints::worker_merge::resolved_parent(
+                    self.repo_root,
+                    &worktree,
+                    task_id,
+                ) {
+                    Ok(None) => false,
+                    Ok(Some(_)) if mode == "fix" => true,
+                    result => {
+                        let reason = result
+                            .err()
+                            .map(|e| e.to_string())
+                            .unwrap_or_else(|| format!("Unexpected MERGE_HEAD during {mode}"));
+                        evidence.settle("validation_failed", Some(&reason))?;
+                        return Ok(Err(reason));
+                    }
+                };
+                if crate::git::stage_task_changes(&worktree)? || merge {
                     let commit_type = if mode == "fix" {
                         crate::commit_message::CommitType::Fix
                     } else {

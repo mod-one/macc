@@ -15,6 +15,7 @@ mod schema;
 mod slot_reassignment;
 #[cfg(test)]
 mod tests;
+pub(crate) mod worker_merge;
 use super::*;
 pub use lifecycle::{finish, prepare, rotation_guard};
 pub use model::*;
@@ -66,7 +67,15 @@ pub(super) fn make_with_binding(
     let git = if repair.is_some() {
         git_state::snapshot_for(wt, repair.as_ref())?
     } else {
-        git_state::snapshot(wt)?
+        let parent = if v["role"] == "performer"
+            && request.phase == "fix"
+            && reason == "invocation_finished"
+        {
+            worker_merge::resolved_parent(root, wt, task_id)?
+        } else {
+            None
+        };
+        git_state::snapshot_inner(wt, None, parent.as_deref())?
     };
     let (task, source_hashes) = if let Some(repair) = &repair {
         merge_repair::sources(repair)?

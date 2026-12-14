@@ -114,7 +114,10 @@ pub fn classify_completion_error(
     ErrorClassification {
         canonical_class,
         error_code,
-        error_origin: if reported_preconditions && !runner_failure {
+        error_origin: if reported_preconditions
+            && !runner_failure
+            && error_origin != "checkpoint_preflight"
+        {
             "precondition".into()
         } else {
             error_origin

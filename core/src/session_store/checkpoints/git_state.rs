@@ -48,6 +48,13 @@ pub(super) fn snapshot_for(
     root: &Path,
     repair: Option<&super::merge_repair::MergeRepair>,
 ) -> Result<GitState> {
+    snapshot_inner(root, repair, None)
+}
+pub(super) fn snapshot_inner(
+    root: &Path,
+    repair: Option<&super::merge_repair::MergeRepair>,
+    parent: Option<&str>,
+) -> Result<GitState> {
     if repair.is_none() && !git(root, &["ls-files", "--unmerged", "-z"])?.is_empty() {
         return Err(error(
             "Unresolved Git index entries require reconciliation before checkpoint restore",
@@ -69,7 +76,7 @@ pub(super) fn snapshot_for(
                 operation,
             ],
         )?;
-        if !(repair.is_some() && operation == "MERGE_HEAD")
+        if !((repair.is_some() || parent.is_some()) && operation == "MERGE_HEAD")
             && Path::new(String::from_utf8_lossy(&location).trim()).exists()
         {
             return Err(error(format!(
@@ -86,7 +93,13 @@ pub(super) fn snapshot_for(
         text(root, &["symbolic-ref", "--short", "HEAD"])?
     };
     // Index identity captures partially staged changes independently of file bytes.
-    let index = git(root, &["ls-files", "--stage", "-z"])?;
+    let mut index = git(root, &["ls-files", "--stage", "-z"])?;
+    if let Some(parent) = parent {
+        if text(root, &["rev-parse", "MERGE_HEAD"])? != parent {
+            return Err(error("Merge parent changed during checkpoint"));
+        }
+        index.extend_from_slice(parent.as_bytes());
+    }
     let mut evidence = Vec::new();
     let mut files = names(&git(
         root,

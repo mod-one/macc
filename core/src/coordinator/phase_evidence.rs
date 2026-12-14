@@ -101,7 +101,13 @@ impl PhaseEvidence {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let mut trailer = stderr.lines().rev();
         let detail = trailer.next()?.strip_prefix("MACC_TASK_RESULT_EXP: ")?;
-        (trailer.next()? == "MACC_RUNNER_ERROR: E103").then(|| format!("E103: {detail}"))
+        match trailer.next()? {
+            "MACC_RUNNER_ERROR: E103" => Some(format!("E103: {detail}")),
+            "MACC_RUNNER_ERROR: E901" if detail.starts_with("Checkpoint finalization failed:") => {
+                Some(format!("E901: {detail}"))
+            }
+            _ => None,
+        }
     }
 
     pub fn settle(&mut self, status: &str, error: Option<&str>) -> Result<()> {

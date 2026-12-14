@@ -147,6 +147,26 @@ if run_tool .macc/prompt 1 1; then exit 1; fi
 jq -e '.result_kind == "precondition_unmet" and .error_code == "E903" and .exit_status == 1 and .unmet_preconditions == ["dependency API missing"]' .macc/precondition-payload >/dev/null
 printf 'Non-zero structured precondition test passed.\n'
 
+# A refused preflight never entered the provider. Its native cause must reach
+# the coordinator even when a decision binding was prepared.
+cat > .macc/fake-tool <<'RUNNER'
+#!/usr/bin/env bash
+echo 'MACC_TASK_PRECONDITION: MACC_SESSION_AUTHORITY_BUSY: pid=123'
+echo 'MACC_TASK_RESULT_EXP: Session store busy after bounded retries.'
+echo 'MACC_TASK_RESULT: precondition_unmet'
+exit "${MACC_PREFLIGHT_EXIT:?}"
+RUNNER
+cat > .macc/fake-decision <<'DECISION'
+#!/usr/bin/env bash
+[[ "$4" == receipt ]] && exit 0
+touch .macc/decision-complete-called
+exit 1
+DECISION
+chmod +x .macc/fake-decision
+if MACC_DECISION_CONTEXT_FILE=.macc/context MACC_DECISION_ROOT="$PWD" MACC_DECISION_CLI=.macc/fake-decision run_tool .macc/prompt 1 1; then exit 1; fi
+[[ ! -e .macc/decision-complete-called ]]
+jq -e '.origin == "checkpoint_preflight" and .exit_status == 75 and .unmet_preconditions == ["MACC_SESSION_AUTHORITY_BUSY: pid=123"] and .result_exp == "Session store busy after bounded retries."' .macc/precondition-payload >/dev/null
+
 # Optional metadata remains structured and cannot leak between invocations.
 get_active_model() { printf '%s' "${fixture_model:-}"; }
 get_active_effort() { printf '%s' "${fixture_effort:-}"; }

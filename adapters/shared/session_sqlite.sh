@@ -51,17 +51,31 @@ run_sqlite_session() {
   local generate=false request grant interval new_sid rc=0
   local checkpoint_rc=0
   prepare_checkpoint || checkpoint_rc=$?
-  if [[ "$checkpoint_rc" == 2 ]]; then return 0; elif [[ "$checkpoint_rc" != 0 ]]; then return 1; fi
+  if [[ "$checkpoint_rc" == 2 ]]; then
+    # Reserve a transport status for failures before any provider invocation.
+    return "${MACC_PREFLIGHT_EXIT:-0}"
+  elif [[ "$checkpoint_rc" != 0 ]]; then return 1; fi
   if [[ "$session_enabled" == true && -n "$session_resume_command" && "$session_id_strategy" == generated ]] && jq -e '.performer.session.create.command and .performer.session.create.args' "$tool_json" >/dev/null; then
     generate=true
   fi
   request="$(jq -nc --argjson identity "$session_identity" --arg request "runner-$$-$(date +%s)-${RANDOM}" \
     --arg checkpoint "$checkpoint_id" --argjson pid "$$" --arg preferred "$caller_session_id" --argjson generate "$generate" '
     {identity:$identity,request_id:$request,owner_pid:$pid,preferred_provider_id:(if $preferred=="" then null else $preferred end),generate_provider_id:$generate,checkpoint_id:(if $checkpoint=="" then null else $checkpoint end)}')"
-  if ! grant="$(printf '%s' "$request" | session_service acquire)"; then
+  local diagnostic
+  diagnostic="$(mktemp)" || return 1
+  if ! grant="$(printf '%s' "$request" | session_service acquire 2>"$diagnostic")"; then
+    local cause
+    cause="$(cat "$diagnostic")"
+    rm -f -- "$diagnostic"
+    if [[ "$cause" == *MACC_SESSION_AUTHORITY_BUSY* ]]; then
+      checkpoint_precondition "$cause"
+      return "${MACC_PREFLIGHT_EXIT:-0}"
+    fi
+    printf '%s\n' "$cause" >&2
     runner_failure E901 "Could not acquire the session lease; inspect its owner before resuming"
     return 1
   fi
+  rm -f -- "$diagnostic"
   sqlite_lease_key="$(jq -c '{session_id,lease_token,generation}' <<<"$grant")"
   sid="$(jq -r '.provider_session_id // empty' <<<"$grant")"
   sid_is_new="$(jq -r 'if .is_new then 1 else 0 end' <<<"$grant")"

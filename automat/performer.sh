@@ -923,7 +923,7 @@ run_tool() {
   if [[ -n "$performer_session_id" ]]; then
     session_args=("--session-id" "$performer_session_id")
   fi
-  MACC_PERFORMER_PROTOCOL_ONLY=1 MACC_SESSION_PHASE="${CURRENT_PHASE:-dev}" MACC_SESSION_ROLE=performer "$script" \
+  MACC_PREFLIGHT_EXIT=75 MACC_PERFORMER_PROTOCOL_ONLY=1 MACC_SESSION_PHASE="${CURRENT_PHASE:-dev}" MACC_SESSION_ROLE=performer "$script" \
     --prompt-file "$prompt_file" \
     --tool-json "$tool_json" \
     --repo "$repo" \
@@ -948,6 +948,12 @@ run_tool() {
   spinner_stop "Runner finished (${tool})"
   set -e
 
+  # A preflight refusal cannot authorize a successful result. Preserve the
+  # runner's terminal fields without asking an unstarted model for an ACK.
+  local preflight=false
+  if [[ "$status" == 75 && "$(tail -n 1 "$output_capture")" == "MACC_TASK_RESULT: precondition_unmet" ]]; then
+    preflight=true
+  fi
   if [[ -n "${MACC_DECISION_CONTEXT_FILE:-}" && "$status" -eq 0 ]]; then
     local decision_check
     if ! decision_check="$("${MACC_DECISION_CLI:-macc}" --cwd "$MACC_DECISION_ROOT" decisions complete --output-file "$output_capture" 2>&1)"; then
@@ -988,7 +994,9 @@ run_tool() {
       # The tool emitted an explicit error or precondition result marker
       # This is a failure or an intentional terminal block, not a successful
       # completion. Preserve the failed outcome.
-      if [[ "$result_kind" == "precondition_unmet" ]]; then
+      if [[ "$preflight" == true ]]; then
+        set_last_error E903 checkpoint_preflight "Native checkpoint preflight failed"
+      elif [[ "$result_kind" == "precondition_unmet" ]]; then
         set_last_error "E903" "precondition" "task precondition is not met"
       elif [[ -z "$LAST_ERROR_CODE" ]]; then
         set_last_error "E101" "runner" "tool reported ${result_kind}"

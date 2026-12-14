@@ -6,7 +6,7 @@ pub(super) fn idle(db: &rusqlite::Connection, worktree: &str) -> Result<()> {
 }
 pub fn prepare(root: &Path, request: &ContextRequest) -> Result<PreparedContext> {
     let freshness = super::memory_context::preflight(root, request)?;
-    let _guard = lock(root)?;
+    let _guard = super::super::authority_lock::checkpoint_lock(root, "checkpoint-prepare")?;
     let (mut db, a) = db::active(root)?;
     if !ready(&db)? {
         return Ok(PreparedContext {
@@ -224,7 +224,7 @@ pub fn rotation_guard(
     Ok(())
 }
 pub fn finish(root: &Path, request: &FinishRequest) -> Result<Checkpoint> {
-    let _guard = lock(root)?;
+    let _guard = super::super::leases::lease_lock(root, &request.key)?;
     let (mut db, a) = db::active(root)?;
     let tx = sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
     super::super::leases::verify(&tx, &request.key)?;

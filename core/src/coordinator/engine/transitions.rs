@@ -475,6 +475,7 @@ pub(super) fn apply_state_transitions(
                 }
             }
             BlockOutcome::ToolReportedTerminal {
+                preflight,
                 completion_kind,
                 error_code,
                 attempts,
@@ -545,7 +546,9 @@ pub(super) fn apply_state_transitions(
                     };
                     format!("{} ({})", described, suffix)
                 };
-                let origin = if *completion_kind == PerformerCompletionKind::PreconditionUnmet {
+                let origin = if *preflight {
+                    "checkpoint_preflight"
+                } else if *completion_kind == PerformerCompletionKind::PreconditionUnmet {
                     "precondition"
                 } else {
                     "coordinator"
@@ -553,13 +556,13 @@ pub(super) fn apply_state_transitions(
                 task.set_workflow_state(WorkflowState::Blocked);
                 preserve_active_session_chain(task);
                 capture_last_assignment_before_clear(task);
-                if *completion_kind != PerformerCompletionKind::ErrorWithChanges {
+                if !preflight && *completion_kind != PerformerCompletionKind::ErrorWithChanges {
                     task.worktree = None;
                 }
                 let runtime = task.ensure_runtime();
                 runtime.completion_kind = Some(completion_kind.as_str().to_string());
                 runtime.set_status(RuntimeStatus::Failed);
-                runtime.current_phase = None;
+                runtime.current_phase = preflight.then(|| "dev".into());
                 runtime.pid = None;
                 runtime.set_last_error_details(*error_code, origin, detail.clone());
                 runtime.last_error = Some(detail.clone());
@@ -744,6 +747,7 @@ mod context_refresh_tests {
             &RetryStrategy::Block {
                 reason: "native context changed".into(),
                 outcome: BlockOutcome::ToolReportedTerminal {
+                    preflight: false,
                     completion_kind: PerformerCompletionKind::PreconditionUnmet,
                     error_code: "E903",
                     attempts: 1,

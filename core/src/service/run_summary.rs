@@ -450,6 +450,17 @@ fn severity_for(
 fn headline_for(run: &CoordinatorRun, blocked: Option<&Task>, dependent_count: usize) -> String {
     if let Some(task) = blocked {
         if crate::session_store::checkpoints::recovery::prelaunch_block(task) {
+            if task
+                .task_runtime
+                .last_error_message
+                .as_deref()
+                .is_some_and(|s| s.contains("MACC_SESSION_AUTHORITY_BUSY"))
+            {
+                return format!(
+                    "{} · session store busy before provider launch. Worker retained.",
+                    task.id
+                );
+            }
             return task
                 .retained_attempt_summary()
                 .unwrap_or_else(|| format!("{} · retained worker recovery required", task.id));

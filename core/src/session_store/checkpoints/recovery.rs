@@ -1,5 +1,7 @@
 //! Reviewed recovery of checkpoint/dispatch context drift. No provider-specific behavior.
 mod active;
+mod infrastructure;
+pub use infrastructure::{authority_timeout, merge_checkpoint_failure};
 mod assignment;
 pub(crate) use assignment::retry_worker;
 pub use assignment::{guard_fresh_retry, prelaunch_block, queued_prelaunch, recover_prelaunch};
@@ -40,7 +42,7 @@ pub fn diagnostic_code(message: &str) -> &'static str {
 pub(crate) fn idle_worktrees(
     root: &Path,
     worktrees: &[&Path],
-) -> Result<Option<crate::fs_lock::AdvisoryLock>> {
+) -> Result<Option<crate::session_store::AuthorityGuard>> {
     if !root.join(".macc/memory.db").exists()
         || !authority(root)?.is_some_and(|a| a.mode == "sqlite")
     {

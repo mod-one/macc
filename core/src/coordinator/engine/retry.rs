@@ -74,6 +74,8 @@ fn terminal_tool_report(
     Some(RetryStrategy::Block {
         reason: input.status_text.clone(),
         outcome: BlockOutcome::ToolReportedTerminal {
+            preflight: completion_kind == PerformerCompletionKind::PreconditionUnmet
+                && input.error_origin.as_deref() == Some("checkpoint_preflight"),
             completion_kind,
             error_code,
             attempts,

@@ -143,7 +143,12 @@ request="$(cat)"
 jq -nc --arg operation "${4:?session operation}" --argjson request "$request" \
   '{operation:$operation,request:$request}' >> "$SESSION_CALLS"
 case "${4:?session operation}" in
-  checkpoint-prepare) jq -nc --arg ack "$ACK" '{enabled:true,checkpoint_id:"checkpoint-1",acknowledgement:$ack,prompt:$ack}' ;;
+  checkpoint-prepare)
+    if [[ "$SCENARIO" == checkpoint_busy ]]; then
+      echo 'MACC_SESSION_AUTHORITY_BUSY: holder pid=123' >&2
+      exit 1
+    fi
+    jq -nc --arg ack "$ACK" '{enabled:true,checkpoint_id:"checkpoint-1",acknowledgement:$ack,prompt:$ack}' ;;
   acquire) echo '{"session_id":"fixture","lease_token":"token","generation":1,"is_new":true,"heartbeat_seconds":60}' ;;
   mcp-options|compaction-options) echo '{"env":{}}' ;;
   bind)
@@ -256,3 +261,16 @@ for scenario in checkpoint_valid checkpoint_tool checkpoint_stale checkpoint_std
   esac
   echo "PASS: $scenario; checkpoint saved, diagnostics preserved, release clean=$clean"
 done
+
+# Native preparation is not a model turn. Its refusal must not request an ACK.
+scenario=checkpoint_busy
+rc=0
+: > "$SESSION_CALLS"
+MACC_PREFLIGHT_EXIT=75 SCENARIO="$scenario" CALL_LOG="$WORK/busy.calls" timeout 30 bash "$REPO_ROOT/adapters/codex/codex.performer.sh" \
+  --prompt-file "$WORK/prompt.txt" --tool-json "$WORK/repo/.macc/tool.json" \
+  --repo "$WORK/repo" --worktree "$WORK/repo" --task-id T-1 > "$WORK/check.log" 2>&1 || rc=$?
+[[ "$rc" == 75 && ! -s "$WORK/busy.calls" ]] || fail_checkpoint "unexpected provider invocation or status $rc"
+grep -q '^MACC_TASK_PRECONDITION: .*MACC_SESSION_AUTHORITY_BUSY: holder pid=123' "$WORK/check.log"
+grep -q '^MACC_TASK_RESULT_EXP: Session store busy' "$WORK/check.log"
+[[ "$(tail -1 "$WORK/check.log")" == 'MACC_TASK_RESULT: precondition_unmet' ]]
+echo "PASS: checkpoint preflight retains original lock diagnostics without provider invocation"

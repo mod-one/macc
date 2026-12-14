@@ -7,11 +7,14 @@ checkpoint_ack=""
 checkpoint_id=""
 checkpoint_phase="${MACC_SESSION_PHASE:-dev}"
 prepare_checkpoint() {
-  local context
-  if ! context="$(jq -nc --argjson identity "$session_identity" --arg phase "$checkpoint_phase" '{identity:$identity,phase:$phase}' | session_service checkpoint-prepare 2>&1)"; then
-    checkpoint_precondition "$context"
+  local context diagnostic
+  diagnostic="$(mktemp)" || return 1
+  if ! context="$(jq -nc --argjson identity "$session_identity" --arg phase "$checkpoint_phase" '{identity:$identity,phase:$phase}' | session_service checkpoint-prepare 2>"$diagnostic")"; then
+    checkpoint_precondition "$(cat "$diagnostic")${context:+ $context}"
+    rm -f -- "$diagnostic"
     return 2
   fi
+  rm -f -- "$diagnostic"
   checkpoint_enabled="$(jq -r .enabled <<<"$context")"
   [[ "$checkpoint_enabled" == true ]] || return 0
   checkpoint_id="$(jq -r .checkpoint_id <<<"$context")"
@@ -36,8 +39,8 @@ finish_checkpoint() {
       '$key+{phase:$phase,result:$result,acknowledged:$ack}' | session_service checkpoint-finish 2>&1)"; then
     echo "$response" >&2
     if [[ "$response" == *"requires reconciliation"* || "$response" == *"DM_PENDING:"* || "$response" == *"DM_STALE:"* || "$response" == *"DM_COMPLIANCE:"* ]]; then checkpoint_precondition "$response"; return 2; fi
-    printf 'MACC_RUNNER_ERROR: E901\nMACC_TASK_RESULT_EXP: Checkpoint finalization failed: %s; existing Git work is retained.\n' "$(printf '%s' "$response" | tr '\n' ' ')" >&2
     echo 'Error: task checkpoint could not be persisted; existing Git work is retained' >&2
+    printf 'MACC_RUNNER_ERROR: E901\nMACC_TASK_RESULT_EXP: Checkpoint finalization failed: %s; existing Git work is retained.\n' "$(printf '%s' "$response" | tr '\n' ' ')" >&2
     return 1
   fi
   checkpoint_finished=true
@@ -62,7 +65,9 @@ checkpoint_acknowledged() {
 
 checkpoint_precondition() {
   printf 'MACC_TASK_PRECONDITION: Validated task checkpoint required: %s\n' "$(printf '%s' "$1" | tr '\n' ' ')"
-  if [[ "$1" == *"DM_PENDING:"* || "$1" == *"DM_STALE:"* || "$1" == *"DM_COMPLIANCE:"* ]]; then
+  if [[ "$1" == *MACC_SESSION_AUTHORITY_BUSY* ]]; then
+    echo 'MACC_TASK_RESULT_EXP: Session store busy after bounded retries. Retry native checkpoint preflight when the authority lock is available.'
+  elif [[ "$1" == *"DM_PENDING:"* || "$1" == *"DM_STALE:"* || "$1" == *"DM_COMPLIANCE:"* ]]; then
     echo 'MACC_TASK_RESULT_EXP: Native decision prerequisite is unresolved; inspect the recorded decision and preserve the existing work.'
   else
     echo 'MACC_TASK_RESULT_EXP: Checkpoint validation requires reconciliation before another AI invocation; existing work is preserved.'

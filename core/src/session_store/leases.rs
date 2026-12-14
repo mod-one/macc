@@ -108,7 +108,7 @@ pub(super) fn checkpoint_idle(db: &rusqlite::Connection, worktree: &str) -> Resu
     Ok(())
 }
 pub fn acquire(root: &Path, request: &AcquireRequest) -> Result<LeaseGrant> {
-    let _guard = lock(root)?;
+    let _guard = super::authority_lock::checkpoint_lock(root, "session-acquire")?;
     let (mut db, a) = db::active(root)?;
     validate_import_identity(root, &request.identity)?;
     if request.generate_provider_id {
@@ -305,7 +305,10 @@ pub fn bind(root: &Path, key: &LeaseKey, provider: &str) -> Result<()> {
 }
 /// Only the current, live owner may wait past the normal authority lock timeout.
 /// Verification runs again inside the write transaction after acquisition.
-fn lease_lock(root: &Path, key: &LeaseKey) -> Result<crate::fs_lock::AdvisoryLock> {
+pub(super) fn lease_lock(
+    root: &Path,
+    key: &LeaseKey,
+) -> Result<crate::session_store::AuthorityGuard> {
     lease_lock_after(root, key, std::time::Duration::from_secs(8))
 }
 
@@ -313,7 +316,7 @@ pub(super) fn lease_lock_after(
     root: &Path,
     key: &LeaseKey,
     first_wait: std::time::Duration,
-) -> Result<crate::fs_lock::AdvisoryLock> {
+) -> Result<crate::session_store::AuthorityGuard> {
     match super::lock_with_timeout(root, first_wait) {
         Err(crate::MaccError::Io { source, .. })
             if source.kind() == std::io::ErrorKind::TimedOut =>

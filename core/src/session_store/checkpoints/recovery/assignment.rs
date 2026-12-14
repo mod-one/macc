@@ -245,7 +245,16 @@ pub fn recover_prelaunch(root: &Path, expected: &Task) -> Result<Value> {
         &Default::default(),
     )?;
     let roles = worktree_roles::lock(root)?;
-    let registry = reader.registry()?;
+    // Heartbeats overlay the read model independently of registry CAS.
+    let registry = super::maintenance::registry(root)?;
+    let mut observed = expected.clone();
+    if let Some(raw) = registry.find_task(&expected.id) {
+        observed
+            .task_runtime
+            .last_heartbeat
+            .clone_from(&raw.task_runtime.last_heartbeat);
+    }
+    let expected = &observed;
     if !prelaunch_block(expected) || registry.find_task(&expected.id) != Some(expected) {
         return Err(error(
             "Retained pre-launch incident changed; refresh the task",

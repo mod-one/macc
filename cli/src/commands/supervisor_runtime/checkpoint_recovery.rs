@@ -24,13 +24,18 @@ fn run(
     dir: &Path,
     apply: bool,
 ) -> Result<Option<Vec<String>>> {
+    use macc_core::session_store::checkpoints::recovery;
     let mut roots = Vec::new();
     for task in incident
         .tasks
         .iter()
         .filter(|t| macc_core::supervisor::incident::repair_candidate(t))
     {
-        if apply && macc_core::session_store::checkpoints::recovery::prelaunch_block(task) {
+        if apply
+            && (recovery::prelaunch_block(task)
+                || recovery::authority_timeout(&paths.root, task)
+                || recovery::merge_checkpoint_failure(&paths.root, task))
+        {
             roots.push(task);
             continue;
         }
@@ -93,7 +98,11 @@ fn run(
                     )
                 };
             }
-            use macc_core::session_store::checkpoints::recovery;
+            // The coordinator owns the checkout and revalidates the incident
+            // under the unblock lock before touching any native Git state.
+            if recovery::merge_checkpoint_failure(&paths.root, task) {
+                return Ok(());
+            }
             let transfer = if recovery::prelaunch_block(task) {
                 recovery::recover_prelaunch(&paths.root, task)?
             } else {
@@ -108,7 +117,6 @@ fn run(
             Ok(())
         })();
         if let Err(error) = result {
-            use macc_core::session_store::checkpoints::recovery;
             let message = error.to_string();
             let code = recovery::diagnostic_code(&message);
             let next_action = match code {
@@ -285,6 +293,8 @@ mod tests {
         let mut snapshot = storage.load_snapshot().unwrap();
         snapshot.registry.tasks[0] = task.clone();
         storage.save_snapshot(&snapshot).unwrap();
+        // Telemetry can be newer than the registry used by compare-and-swap.
+        task.task_runtime.last_heartbeat = Some("2026-12-14T20:00:00Z".into());
         let dir = paths.macc_dir.join("log/native-prelaunch");
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(recover(&paths, &incident, &dir).unwrap().unwrap(), ["A"]);
@@ -297,6 +307,67 @@ mod tests {
             .join("worktree/worker-02/retained.txt")
             .exists());
     }
+    #[test]
+    fn retained_merge_is_requeued_for_fix_not_delivery_or_fresh_dev() {
+        let (_temp, paths, mut incident) = fixture(false);
+        let wt = paths.macc_dir.join("worktree/worker-01");
+        let git = |dir: &Path, args: &[&str]| {
+            let out = macc_core::git::run_git_output_mapped(dir, args, "checkpoint merge fixture")
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        std::fs::create_dir_all(wt.join(".macc")).unwrap();
+        std::fs::write(wt.join(".macc/worktree.json"),r#"{"id":"worker-01","slug":"worker-01","tool":"test","branch":"worker-01","base":"main"}"#).unwrap();
+        git(&wt, &["add", "retained.txt"]);
+        git(&wt, &["commit", "-m", "worker"]);
+        git(
+            &paths.root,
+            &["commit", "--allow-empty", "-m", "integrated"],
+        );
+        git(&wt, &["merge", "--no-ff", "--no-commit", "main"]);
+        std::fs::write(wt.join("retained.txt"), "corrected").unwrap();
+        git(&wt, &["add", "retained.txt"]);
+        git(&paths.root, &["commit", "--allow-empty", "-m", "advance"]);
+        let task = &mut incident.tasks[0];
+        task.ensure_worktree().worktree_path = Some(wt.display().to_string());
+        task.ensure_worktree().branch = Some("worker-01".into());
+        task.task_runtime.current_phase = Some("fix".into());
+        task.task_runtime.set_last_error_details(
+            "E901",
+            "runner",
+            "Checkpoint finalization failed: Incomplete Git operation MERGE_HEAD",
+        );
+        let storage = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+        let mut snapshot = storage.load_snapshot().unwrap();
+        snapshot.registry.tasks[0] = task.clone();
+        storage.save_snapshot(&snapshot).unwrap();
+        let dir = paths.macc_dir.join("log/native-merge");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(recover(&paths, &incident, &dir).unwrap().unwrap(), ["A"]);
+        let config =
+            serde_json::from_value(serde_json::json!({"reference_branch":"main"})).unwrap();
+        macc_core::service::coordinator_workflow::coordinator_unblock_task(
+            &paths,
+            Some(&config),
+            &Default::default(),
+            "A",
+            "supervisor restart: checkpoint repair",
+        )
+        .unwrap();
+        let registry = storage.load_registry().unwrap();
+        let task = registry.find_task("A").unwrap();
+        assert_eq!(
+            task.workflow_state(),
+            Some(macc_core::coordinator::WorkflowState::ChangesRequested)
+        );
+        assert_eq!(task.branch(), Some("worker-01"));
+        assert_eq!(
+            std::fs::read_to_string(wt.join("retained.txt")).unwrap(),
+            "corrected"
+        );
+        assert!(!macc_core::git::rev_parse_verify(&wt, "MERGE_HEAD").unwrap());
+    }
+
     #[test]
     fn unrelated_human_decision_stays_blocked_during_checkpoint_recovery() {
         let (_temp, paths, mut incident) = fixture(false);

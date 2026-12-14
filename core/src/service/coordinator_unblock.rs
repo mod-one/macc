@@ -108,6 +108,11 @@ pub(crate) fn apply(
         }
     }
     crate::coordinator::decisions::check_unblock_owner(&paths.root, task)?;
+    let merge_checkpoint =
+        crate::session_store::checkpoints::recovery::merge_checkpoint_failure(&paths.root, task);
+    if merge_checkpoint {
+        crate::session_store::checkpoints::worker_merge::retain(&paths.root, &registry, task)?;
+    }
     let scoped_recovery = crate::coordinator::scoped_prd::is_dispatch_failure(task);
     let release_worker = if scoped_recovery {
         let prd =
@@ -150,11 +155,30 @@ pub(crate) fn apply(
     let repaired_base = if task.has_worktree_attached() {
         let reference =
             crate::config::CoordinatorConfigResolved::resolve(coordinator_cfg).reference_branch;
-        Some(crate::coordinator::repair_handoff::reconcile_task(
-            &paths.root,
-            task,
-            &reference,
-        )?)
+        if merge_checkpoint {
+            let base = crate::coordinator::retained_reconciliation::reconcile(
+                &paths.root,
+                task,
+                &reference,
+                None,
+                true,
+            );
+            if base.is_none() && !crate::coordinator::conflict_repair::repairing(task) {
+                return Err(MaccError::Validation(
+                    task.task_runtime
+                        .last_error_message
+                        .clone()
+                        .unwrap_or_else(|| "Retained integration requires reconciliation".into()),
+                ));
+            }
+            base
+        } else {
+            Some(crate::coordinator::repair_handoff::reconcile_task(
+                &paths.root,
+                task,
+                &reference,
+            )?)
+        }
     } else {
         None
     };
@@ -170,10 +194,12 @@ pub(crate) fn apply(
                 tracking_id: block.tracking_id.clone(),
             });
     }
-    let next_state = if matches!(
-        task.task_runtime.last_error_origin.as_deref(),
-        Some("worktree_ownership" | "review_budget")
-    ) || task.task_runtime.last_error_code.as_deref() == Some("DM_CONTEXT")
+    let next_state = if merge_checkpoint
+        || matches!(
+            task.task_runtime.last_error_origin.as_deref(),
+            Some("worktree_ownership" | "review_budget")
+        )
+        || task.task_runtime.last_error_code.as_deref() == Some("DM_CONTEXT")
         || crate::coordinator::phase_diagnostics::retained_phase_precondition(task)
     {
         crate::coordinator::retained_reconciliation::resume_state(&paths.root, task)

@@ -23,6 +23,14 @@ A verification explicitly disabled or superseded by a plan decision may finish i
 
 Resume checks manually integrated task commits against the reference branch. An open external check appears alongside the Git result. Supply its result or request a governed deferral in the Inbox. With supervisor automatic restart enabled, MACC records the wait and rechecks it when the answer is recorded. Otherwise, run `macc coordinator resume` again. Dependent tasks become eligible when their prerequisites satisfy delivery.
 
+### Session contention and interrupted fixes
+
+Checkpoint preparation and session acquisition wait for the project lock in three windows of 8, 16 and 32 seconds. Only lock acquisition repeats. If all three windows expire, `MACC_SESSION_AUTHORITY_BUSY` identifies the operation and last observed holder. No model acknowledgement is due before a provider starts. For a retained development attempt, use `macc coordinator resume` once the store is available.
+
+The latest observations live beside `.macc/state/tool-sessions.json.lock`. The suffixes `.owner`, `.wait` and `.slow` record the last holder, retry and hold of at least two seconds respectively. These observations can outlive a process. Do not remove the lock file to force a retry.
+
+A fix that resolves a merge in a managed worker can finish its checkpoint before the coordinator commits the resolution. MACC checks the worker, the original revision, the integration parent and the index. If an earlier runner stopped at this step, supervisor recovery can preserve the resolution in a local commit and resume the fix against the latest base. A local recovery commit grants no approval or delivery credit. Unresolved index entries require reconciliation.
+
 ## Review and acceptance
 
 ```sh

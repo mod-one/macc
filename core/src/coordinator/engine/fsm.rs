@@ -1295,6 +1295,7 @@ pub(super) enum BlockOutcome {
     /// A semantically terminal performer report. Unlike retry exhaustion this
     /// does not imply malfunction and consumes no additional dispatch.
     ToolReportedTerminal {
+        preflight: bool,
         completion_kind: PerformerCompletionKind,
         error_code: &'static str,
         attempts: usize,
@@ -4884,6 +4885,31 @@ mod tests {
         assert!(!out.should_retry);
         assert!(out.detail.contains("retry budget exhausted"));
         assert!(!out.detail.contains("same worktree"));
+    }
+
+    #[test]
+    fn preflight_preserves_assignment_and_native_condition_without_spending_an_attempt() {
+        let mut task = json!({"id":"PRE","state":"claimed","tool":"test","worktree":{"worktree_path":"worker-01","branch":"feature"},"task_runtime":{"status":"running","retries":0}});
+        let mut input = make_error_completion_input(PerformerCompletionKind::PreconditionUnmet);
+        input.success = false;
+        input.error_code = Some("E903".into());
+        input.error_origin = Some("checkpoint_preflight".into());
+        input.unmet_preconditions = vec!["MACC_SESSION_AUTHORITY_BUSY: holder pid=123".into()];
+        apply_job_completion(
+            &mut task,
+            &input,
+            &NormalizerRegistry::empty(),
+            "2026-08-30T10:00:00Z",
+        );
+        let task: crate::coordinator::model::Task = serde_json::from_value(task).unwrap();
+        assert!(crate::session_store::checkpoints::recovery::prelaunch_block(&task));
+        assert_eq!(task.worktree_path(), Some("worker-01"));
+        assert_eq!(task.task_runtime.retries_count(), 0);
+        assert!(task
+            .task_runtime
+            .last_error_message
+            .unwrap()
+            .contains("holder pid=123"));
     }
 
     #[test]
