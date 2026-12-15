@@ -61,7 +61,8 @@ impl Schedule {
                         .resume_checks
                         .iter()
                         .any(|r| r.category == Category::TechnicalCondition)
-            }) {
+            }) && !macc_core::prd_queue::has_parked_checks(&paths.root, config)?
+            {
                 // Check cheaply for new registrations, without replaying human waits.
                 self.delay = 0;
                 self.due = Some(Instant::now() + Duration::from_secs(30));

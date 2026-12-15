@@ -75,6 +75,23 @@ For compatibility, a supervisor can return `keep_blocked` with an optional `veri
 
 Use `{"kind":"adb_session","serial":"reserved-serial"}` with the [unlock check](adb-session.sql) when authorized transport alone is insufficient. The observation includes the current user’s lock state and the foreground package when known. A test that requires a particular foreground package must check that too.
 
+## Recovering existing waits
+
+When a task is waiting on a scoped external intervention and has no check,
+or only an old unclassified external-action packet, MACC can request a
+`resume_check_diagnosis`. This includes earlier `keep_blocked` responses.
+One durable job per decision revision preserves the operator exchange across
+restarts. The supervisor can propose a verifier or explain why the action
+still needs manual verification. The job cannot edit the PRD, change settings,
+approve work or consume a review slot. An explicit manual classification,
+an approval or a changed contract retains its own authority requirements.
+
+Periodic checks include parked PRDs. Each observation is bound to the task,
+candidate and PRD it belongs to. An observed intervention records a decision
+receipt. A ready external PRD condition makes the entry eligible for another
+turn and is checked again on activation. The active PRD keeps its workers
+until the normal queue handoff. No observation awards delivery credit.
+
 ## Review protocol
 
 MACC records unknown or duplicate identifiers against the original review attempt. A negative finding with one unambiguously shortened UUID (one or two missing characters) can be reattached to its binding on a changes-requested verdict. MACC never reconstructs a passing result. Ambiguous identifiers and missing evidence require protocol reconciliation. Human review requests retain their governance requirements.

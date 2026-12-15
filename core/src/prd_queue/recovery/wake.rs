@@ -133,9 +133,10 @@ pub(crate) fn arm_blocked_run(
     // A parked PRD can receive an answer while the active PRD is waiting on
     // an ordinary external condition. The ticket stays bound to the active
     // entry. Eligibility of other entries is checked against their own plans.
-    let parked_waits = crate::prd_queue::retained_tasks(&paths.root)?
-        .iter()
-        .any(|task| crate::coordinator::phase_diagnostics::blocked_decision_id(task).is_some());
+    let parked_waits = crate::prd_queue::has_parked_checks(&paths.root, Some(cfg))?
+        || crate::prd_queue::retained_tasks(&paths.root)?
+            .iter()
+            .any(|task| crate::coordinator::phase_diagnostics::blocked_decision_id(task).is_some());
     // Publish before reading decision status so an answer racing this stop is observed.
     if ticket.decisions.is_empty() && !parked_waits {
         cancel_wait(&paths.root)?;

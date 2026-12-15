@@ -3,21 +3,29 @@ use macc_core::supervisor::live::{SupervisorLive, SupervisorWorkKind};
 use macc_core::ProjectPaths;
 use serde_json::Value;
 pub fn status_strip(paths: &ProjectPaths) -> Option<String> {
-    if let Some(live) = macc_core::supervisor::live::load(paths) {
-        return Some(format!("Supervisor: {} | {}", live.status, live.subject()));
+    let live = macc_core::supervisor::live::load(paths);
+    let value = std::fs::read(paths.root.join(".macc/state/supervisor-health.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    if live.is_none() && value.is_none() {
+        return None;
     }
-    let raw =
-        std::fs::read_to_string(paths.root.join(".macc/state/supervisor-health.json")).ok()?;
-    let value: Value = serde_json::from_str(&raw).ok()?;
-    let alive = macc_core::supervisor::live::process_running(paths);
+    let alive = live.as_ref().map_or_else(
+        || macc_core::supervisor::live::process_running(paths),
+        |l| l.running,
+    );
     let status = if alive {
         value
-            .pointer("/health/status")
+            .as_ref()
+            .and_then(|v| v.pointer("/health/status"))
             .and_then(Value::as_str)
             .unwrap_or("running")
     } else {
         "stopped"
     };
+    if let Some(work) = live {
+        return Some(work_status(status, &work));
+    }
     let last = std::fs::read_to_string(paths.root.join(".macc/log/supervisor/latest.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok());
@@ -27,8 +35,23 @@ pub fn status_strip(paths: &ProjectPaths) -> Option<String> {
         .and_then(Value::as_str)
         .unwrap_or("none");
     Some(format!(
-        "Supervisor: {status} | intervention: {phase} | macc supervisor report"
+        "Supervisor: {status} | last intervention: {phase} | macc supervisor report"
     ))
+}
+
+fn work_status(health: &str, work: &SupervisorLive) -> String {
+    let label = if work.active {
+        "active"
+    } else if work.kind == SupervisorWorkKind::Repair {
+        "last intervention"
+    } else {
+        "response status"
+    };
+    format!(
+        "Supervisor: {health} | {label}: {} · {}",
+        work.status,
+        work.subject()
+    )
 }
 
 /// The supervisor's intervention to show beside the live tasks, if any.
@@ -225,6 +248,13 @@ mod tests {
     }
     fn now() -> chrono::DateTime<chrono::Utc> {
         "2026-10-12T02:21:30Z".parse().unwrap()
+    }
+
+    #[test]
+    fn process_health_is_distinct_from_past_interventions() {
+        let line = work_status("healthy", &sample(false));
+        assert!(line.starts_with("Supervisor: healthy | last intervention: escalated"));
+        assert!(work_status("running", &sample(true)).contains("active: validating"));
     }
 
     #[test]

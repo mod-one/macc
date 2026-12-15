@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 mod checkpoints;
+mod diagnosis;
 pub(crate) use checkpoints::reviewed_checkpoint_transition;
 mod instruction_wait;
 mod processing;
@@ -182,13 +183,18 @@ pub(super) fn enqueue(
     policy: &Policy,
     legacy: bool,
 ) -> crate::Result<()> {
-    let id = digest(&(d.id.as_str(), d.version));
+    let diagnosis = d.status == "blocked_external";
+    let id = if diagnosis {
+        digest(&("resume-diagnosis", &d.id, d.version))
+    } else {
+        digest(&(d.id.as_str(), d.version))
+    };
     let job = SupervisedResponse {
         id: id.clone(), plan_id: d.plan_id.clone(), decision_id: d.id.clone(),
         answer_version: d.version, status: "queued".into(), recorded_at: now(),
         delivered_at: None, acknowledged_at: None, applied_at: None,
         interpretation: String::new(),
-        detail: "Response recorded. Waiting for the supervisor; no prerequisite is satisfied by this message.".into(),
+        detail: if diagnosis { "Waiting for a scoped diagnosis of an unverified external condition" } else { "Response recorded. Waiting for the supervisor; no prerequisite is satisfied by this message." }.into(),
         proposal_decision_id: None, original: d.clone(), policy_digest: digest(policy),
         context_digest: None, prompt_digest: None, owner: None, lease_until: 0,
         attempts: 0, legacy, proposal: None, configuration_applied: false, resume: Vec::new(),
@@ -260,7 +266,11 @@ impl Store {
         let current_policy = policy(&self.root)?;
         if d.version != job.answer_version
             || d.resolution != job.original.resolution
-            || d.status != "awaiting_supervisor"
+            || (if job.check_diagnosis() {
+                d != job.original
+            } else {
+                d.status != "awaiting_supervisor"
+            })
             || !current_policy.enabled
             || digest(&current_policy) != job.policy_digest
         {

@@ -3,23 +3,69 @@
 use super::{binding, packets, Category, CheckRef, Packet, Proposal};
 use crate::{
     config::CoordinatorConfig,
-    coordinator::{decisions as dm, model::Task, phase_diagnostics, retained_reconciliation},
+    coordinator::{decisions as dm, model::Task, retained_reconciliation},
     Result,
 };
 use std::path::Path;
 
-pub(super) fn refresh(root: &Path, prd: &Path, task: &Task) -> Result<Option<Vec<CheckRef>>> {
-    let Some(id) = phase_diagnostics::decision_wait_id(task) else {
-        return Ok(None);
-    };
-    let store = dm::Store::open(root)?;
-    let d = store.decision(id)?;
-    let Some(job) = store.observation_response(&d)? else {
-        return Ok(None);
-    };
+pub(super) fn refresh(
+    root: &Path,
+    prd: &Path,
+    task: &Task,
+    store: &mut dm::Store,
+    d: &dm::Decision,
+) -> Result<Option<Vec<CheckRef>>> {
+    let id = d.id.as_str();
     let Some(intervention) = d.request.intervention.as_ref() else {
         return Ok(None);
     };
+    if d.status != "blocked_external" || d.request.task_id != task.id {
+        return Ok(None);
+    }
+    let job = store.observation_response(d)?;
+    // Older agents retained a human action without saying how its outcome
+    // could be observed. Never replace an explicit manual classification.
+    let passive = match task.task_runtime.resume_checks.as_slice() {
+        [] => true,
+        [check]
+            if check.category == Category::ExternalAction
+                && check.classification.is_none()
+                && check.criterion == intervention.expected_result =>
+        {
+            let packet = packets::load(root, check)?;
+            packet
+                .proposal
+                .decision
+                .as_ref()
+                .is_some_and(|r| r.id == id)
+        }
+        _ => false,
+    };
+    if passive
+        && job.as_ref().is_none_or(|j| {
+            !j.check_diagnosis()
+                && j.proposal.as_ref().is_some_and(|p| {
+                    p.action == dm::SupervisorResponseAction::KeepBlocked
+                        && p.classification.is_none()
+                        && p.verification.is_none()
+                })
+        })
+        && (job.is_some() || d.resolution.is_none())
+        && matches!(
+            task.task_runtime.last_error_code.as_deref(),
+            Some("E903" | "E904")
+        )
+        && task.gate.is_none()
+        && root
+            .join(store.plan(&d.plan_id)?.source)
+            .canonicalize()
+            .ok()
+            == Some(prd.canonicalize().map_err(super::error)?)
+    {
+        store.request_check_diagnosis(d)?;
+    }
+    let Some(job) = job else { return Ok(None) };
+    let diagnosis = job.check_diagnosis();
     let Some(reply) = job.proposal else {
         return Ok(None);
     };
@@ -49,15 +95,21 @@ pub(super) fn refresh(root: &Path, prd: &Path, task: &Task) -> Result<Option<Vec
             ));
         }
         matched = true;
-        if old.version == d.version {
+        if old.version == d.version
+            && !(diagnosis
+                && p.category == Category::ExternalAction
+                && p.classification.is_none()
+                && (reply.verification.is_some() || reply.classification.is_some()))
+        {
             continue;
         }
-        if Some(old.version)
-            != job
-                .original
-                .resolution
-                .as_ref()
-                .and_then(|r| r.answered_version)
+        if old.version != d.version
+            && Some(old.version)
+                != job
+                    .original
+                    .resolution
+                    .as_ref()
+                    .and_then(|r| r.answered_version)
         {
             return Err(super::error(
                 "Response does not match the recorded decision version",

@@ -127,6 +127,7 @@ fn check_task(
     config: Option<&CoordinatorConfig>,
     task: &mut Task,
     refs: &mut [CheckRef],
+    parked: bool,
 ) -> Result<bool> {
     let mut packets = refs
         .iter_mut()
@@ -137,6 +138,11 @@ fn check_task(
         &packets.iter().map(|p| &p.proposal).collect::<Vec<_>>(),
     )?;
     if !observe_all(batch, root, task, &packets, refs) {
+        return Ok(false);
+    }
+    // A parked external PRD can request a turn. Only its active owner
+    // may reconcile Git or clear the block, after a fresh observation.
+    if parked && packets.iter().all(|p| p.proposal.decision.is_none()) {
         return Ok(false);
     }
     // Stage recovery in a copy. A failed reconciliation keeps the original task blocked.
@@ -255,6 +261,44 @@ pub fn replay_at_startup(
     let args = packets::storage_args(config, env);
     let original = state::coordinator_state_registry_load(root, &args)?;
     let mut registry = TaskRegistry::from_value(&original)?;
+    if let Some(cfg) = config.filter(|c| !c.prd_files.is_empty()) {
+        crate::prd_queue::replay_parked(root, prd, cfg, |path, saved| {
+            sweep(root, path, config, saved, true).map(|(checked, _)| checked)
+        })?;
+    }
+    let (checked, released) = sweep(root, prd, config, &mut registry, false)?;
+    if checked {
+        // SQLite synthesizes a read timestamp for legacy snapshots. Crossing
+        // a second during observation does not constitute a registry edit.
+        let mut current = state::coordinator_state_registry_load(root, &args)?;
+        let mut original = original;
+        for value in [&mut current, &mut original] {
+            if let Some(fields) = value.as_object_mut() {
+                fields.remove("updated_at");
+            }
+        }
+        if current != original {
+            return Err(error("The task registry changed during replay. Restart to check the current block and phase"));
+        }
+        state::coordinator_state_registry_save(root, &args, &registry.to_value()?)?;
+    }
+    if !released.is_empty() {
+        // Persist receipts before dependent projections. Startup can recover after either write.
+        dm::sync(root, prd, &mut registry)?;
+        task_selector::reconcile_task_blocks(&mut registry, &helpers::now_iso_coordinator());
+        super::wake::record(root, prd, config, &mut registry, &released)?;
+        state::coordinator_state_registry_save(root, &args, &registry.to_value()?)?;
+    }
+    Ok(())
+}
+
+fn sweep(
+    root: &Path,
+    prd: &Path,
+    config: Option<&CoordinatorConfig>,
+    registry: &mut TaskRegistry,
+    parked: bool,
+) -> Result<(bool, Vec<String>)> {
     let mut batch = Batch::default();
     let mut checked = false;
     let mut released = Vec::new();
@@ -275,19 +319,53 @@ pub fn replay_at_startup(
         if task.state != "blocked" {
             continue;
         }
-        match dm::recover_objection(root, task) {
-            Ok(true) => {
-                checked = true;
-                released.push(task.id.clone());
-                continue;
+        if !parked {
+            match dm::recover_objection(root, task) {
+                Ok(true) => {
+                    checked = true;
+                    released.push(task.id.clone());
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(task=%task.id,error=%e,"Cannot restore retained review objection");
+                    continue;
+                }
             }
-            Ok(false) => {}
-            Err(e) => {
-                tracing::warn!(task=%task.id,error=%e,"Cannot restore retained review objection");
+        }
+        let mut decision = None;
+        if let Some(id) = crate::coordinator::phase_diagnostics::decision_wait_id(task) {
+            match dm::Store::open(root).and_then(|store| store.decision(id).map(|d| (store, d))) {
+                Ok(pair) => decision = Some(pair),
+                Err(error) => {
+                    tracing::warn!(task=%task.id, %error, "Cannot inspect retained decision");
+                    continue;
+                }
+            }
+        }
+        if parked {
+            if let Some((_, current)) = &decision {
+                if !matches!(
+                    current.status.as_str(),
+                    "blocked_external" | "pending_human"
+                ) || current.request.task_id != task.id
+                    || registry
+                        .extra
+                        .get("decision_plan_id")
+                        .and_then(|v| v.as_str())
+                        != Some(current.plan_id.as_str())
+                {
+                    continue;
+                }
+            } else if task.task_runtime.last_error_code.as_deref() != Some("E904") {
                 continue;
             }
         }
-        let mut references = match super::response::refresh(root, prd, task) {
+        let refreshed = match decision {
+            Some((mut store, d)) => super::response::refresh(root, prd, task, &mut store, &d),
+            None => Ok(None),
+        };
+        let mut references = match refreshed {
             Ok(Some(refs)) => {
                 checked = true;
                 task.task_runtime.resume_checks.clone_from(&refs);
@@ -306,7 +384,7 @@ pub fn replay_at_startup(
             continue;
         }
         batch.consumer = initial.then_some(index);
-        match check_task(&mut batch, root, prd, config, task, &mut references) {
+        match check_task(&mut batch, root, prd, config, task, &mut references, parked) {
             Ok(true) => released.push(task.id.clone()),
             Ok(false) => {}
             Err(error) => {
@@ -360,29 +438,7 @@ pub fn replay_at_startup(
         }
         task.task_runtime.resume_checks = references;
     }
-    if checked {
-        // SQLite synthesizes a read timestamp for legacy snapshots. Crossing
-        // a second during observation does not constitute a registry edit.
-        let mut current = state::coordinator_state_registry_load(root, &args)?;
-        let mut original = original;
-        for value in [&mut current, &mut original] {
-            if let Some(fields) = value.as_object_mut() {
-                fields.remove("updated_at");
-            }
-        }
-        if current != original {
-            return Err(error("The task registry changed during replay. Restart to check the current block and phase"));
-        }
-        state::coordinator_state_registry_save(root, &args, &registry.to_value()?)?;
-    }
-    if !released.is_empty() {
-        // Persist receipts before dependent projections. Startup can recover after either write.
-        dm::sync(root, prd, &mut registry)?;
-        task_selector::reconcile_task_blocks(&mut registry, &helpers::now_iso_coordinator());
-        super::wake::record(root, prd, config, &mut registry, &released)?;
-        state::coordinator_state_registry_save(root, &args, &registry.to_value()?)?;
-    }
-    Ok(())
+    Ok((checked, released))
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Scope, prerequisite and deferred-verification invariants for supervised effects.
 use super::*;
 
-pub(super) fn validate_proposal(
+pub(in crate::coordinator::decisions::supervision) fn validate_proposal(
     store: &Store,
     plan: &Plan,
     source: &Decision,

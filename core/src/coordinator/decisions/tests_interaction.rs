@@ -706,7 +706,7 @@ fn revoked_evidence_disclosure_cannot_be_rolled_back_to_an_earlier_valid_permiss
 
 #[test]
 fn resume_check_observes_intervention_and_restores_only_retained_fix() {
-    check_intervention(None, false);
+    check_intervention(None, false, false);
 }
 #[test]
 fn answered_intervention_replays_prior_or_supervisor_supplied_check() {
@@ -722,10 +722,15 @@ fn answered_intervention_replays_prior_or_supervisor_supplied_check() {
         (ReclassifyBlocker, true),
         (RequestCorrection, false),
     ] {
-        check_intervention(Some(action), supply);
+        check_intervention(Some(action), supply, false);
     }
 }
-fn check_intervention(action: Option<SupervisorResponseAction>, supply: bool) {
+#[test]
+fn legacy_passive_intervention_is_diagnosed_once_and_replayed_while_parked() {
+    check_intervention(Some(SupervisorResponseAction::KeepBlocked), true, true);
+}
+
+fn check_intervention(action: Option<SupervisorResponseAction>, supply: bool, parked: bool) {
     let answer = action.is_some();
     use crate::coordinator::{delivery_evidence, resume_check as checks, state};
     let (tmp, mut store, plan, mut registry, policy) = fixture();
@@ -840,11 +845,12 @@ fn check_intervention(action: Option<SupervisorResponseAction>, supply: bool) {
                     resolution: checks::ResolutionActor::Human,
                     verification: checks::VerificationMethod::Automatic,
                 }),
-            verification: (supply || action == Some(SupervisorResponseAction::ProposeResumeCheck))
-                .then(|| checks::ResponseCheck {
-                    target: dossier.target,
-                    verifier: dossier.verifier.unwrap(),
-                }),
+            verification: (!parked
+                && (supply || action == Some(SupervisorResponseAction::ProposeResumeCheck)))
+            .then(|| checks::ResponseCheck {
+                target: dossier.target.clone(),
+                verifier: dossier.verifier.clone().unwrap(),
+            }),
             patch: None,
             configuration: None,
             deferred_verifications: vec![],
@@ -856,6 +862,10 @@ fn check_intervention(action: Option<SupervisorResponseAction>, supply: bool) {
         let wait = store.decision(&d.id).unwrap();
         assert_eq!(wait.status, "blocked_external");
         observed_version = wait.version;
+        if parked {
+            check_parked_diagnosis(root, &mut store, &wait, proposal, dossier, &worker);
+            return;
+        }
         if supply {
             assert!(checks::replay_requested(root));
             checks::consume_replay(root, graph).unwrap();
@@ -998,5 +1008,99 @@ fn manual_integration_defers_only_the_confirmed_qualification_across_queue_entri
     assert!(store
         .confirm_qualification_transfer(&s, &token, "operator", None)
         .is_err());
+    store.verify().unwrap();
+}
+
+fn check_parked_diagnosis(
+    root: &Path,
+    store: &mut Store,
+    wait: &Decision,
+    mut proposal: SupervisorResponseProposal,
+    dossier: crate::coordinator::resume_check::Proposal,
+    worker: &Path,
+) {
+    use crate::{
+        coordinator::{resume_check as checks, state},
+        prd_queue,
+    };
+    let config_file = root.join(".macc/macc.yaml");
+    let mut canonical = crate::load_canonical_config(&config_file).unwrap();
+    let files = vec!["prd.json".to_string(), "later.json".to_string()];
+    canonical
+        .automation
+        .coordinator
+        .as_mut()
+        .unwrap()
+        .prd_files
+        .clone_from(&files);
+    let cfg = canonical.automation.coordinator.as_ref();
+    std::fs::write(&config_file, canonical.to_yaml().unwrap()).unwrap();
+    let active = root.join("later.json");
+    std::fs::write(&active, r#"{"tasks":[{"id":"OTHER"}]}"#).unwrap();
+    let mut snapshot = state::coordinator_state_registry_load(root, &Default::default()).unwrap();
+    snapshot["decision_plan_id"] = json!(wait.plan_id);
+    let progress: prd_queue::Progress = serde_json::from_value(json!({
+        "entries":prd_queue::validate(root, &files).unwrap(), "status":"running","next":1,
+        "continuity":{"floor":0, "delivered":[], "switching":false, "parked":{"0":snapshot}}
+    }))
+    .unwrap();
+    prd_queue::save(root, &progress).unwrap();
+    state::coordinator_state_registry_save(
+        root,
+        &Default::default(),
+        &json!({"tasks":[{"id":"OTHER","state":"todo"}]}),
+    )
+    .unwrap();
+    let replay = || checks::replay_at_startup(root, &active, cfg, &Default::default()).unwrap();
+    replay();
+    replay();
+    let ctx = store
+        .claim_supervisor_response("diagnosis")
+        .unwrap()
+        .unwrap();
+    assert_eq!(ctx.payload["purpose"], "resume_check_diagnosis");
+    assert_eq!(ctx.payload["retained_work"]["id"], "A");
+    assert!(store.claim_supervisor_response("second").unwrap().is_none());
+    store
+        .record_supervisor_delivery(&ctx.job.id, "diagnosis", "digest")
+        .unwrap();
+    proposal.acknowledgement = ctx.digest;
+    proposal.action = SupervisorResponseAction::Context;
+    assert!(store
+        .complete_supervisor_response(&ctx.job.id, "diagnosis", &proposal)
+        .is_err());
+    proposal.action = SupervisorResponseAction::ProposeResumeCheck;
+    proposal.verification = Some(checks::ResponseCheck {
+        target: dossier.target,
+        verifier: dossier.verifier.unwrap(),
+    });
+    store
+        .complete_supervisor_response(&ctx.job.id, "diagnosis", &proposal)
+        .unwrap();
+    assert_eq!(store.decision(&wait.id).unwrap(), *wait);
+    checks::consume_replay(root, &active).unwrap();
+    assert!(prd_queue::has_parked_checks(root, cfg).unwrap());
+    assert_eq!(store.decision(&wait.id).unwrap().status, "blocked_external");
+    std::fs::create_dir_all(worker.join("reports")).unwrap();
+    std::fs::write(
+        worker.join("reports/devices.json"),
+        r#"[{"serial":"reserved-serial","state":"device"}]"#,
+    )
+    .unwrap();
+    replay();
+    assert_eq!(
+        store.decision(&wait.id).unwrap().resolution.unwrap().origin,
+        "resume_verifier"
+    );
+    assert_eq!(prd_queue::load(root).unwrap().next, 1);
+    let active_registry =
+        state::coordinator_state_registry_load(root, &Default::default()).unwrap();
+    assert_eq!(active_registry["tasks"][0]["id"], "OTHER");
+    assert_eq!(active_registry["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(worker.join("unmerged.txt")).unwrap(),
+        "retained fix"
+    );
+    assert_eq!(store.supervisor_responses().unwrap().len(), 2);
     store.verify().unwrap();
 }

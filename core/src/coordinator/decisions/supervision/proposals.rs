@@ -12,7 +12,7 @@ mod validation;
 
 use configuration::configured;
 use request::proposal_request;
-use validation::validate_proposal;
+pub(super) use validation::validate_proposal;
 
 #[derive(Serialize, Deserialize)]
 struct ApplicationReceipt {
@@ -84,6 +84,13 @@ impl Store {
             job.interpretation = proposal.interpretation.clone();
             job.proposal = Some(proposal.clone());
             job.owner = None;
+            if job.check_diagnosis() {
+                self.finish_check_diagnosis(&mut job, proposal)?;
+                drop(_lock);
+                return crate::coordinator::resume_check::request_replay(
+                    &crate::ProjectPaths::from_root(&self.root),
+                );
+            }
             job.status = "awaiting_approval".into();
             job.detail = "Response acknowledged; proposed effects are not yet applied".into();
             self.save_supervised_response(&job)?;

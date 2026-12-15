@@ -121,6 +121,10 @@ remains visible even when the coordinator is running. Applied effects with pendi
 or blocked resume checks stay visible until the recorded worker-context receipt
 or another terminal resume outcome. This does not claim that the task is accepted.
 
+The TUI reports watchdog health separately from the active job or last
+intervention. Completed responses that retain a prerequisite stay in Inbox
+history. Their old heartbeats do not appear as active supervisor work.
+
 Response execution details live under `.macc/state/supervisor-response-activity/`,
 correlated to the job, attempt and owner. `agent-status.json` records `spawned_at`
 only after spawn and `prompt_delivered_at` only after successful prompt transport.

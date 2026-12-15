@@ -198,7 +198,7 @@ impl Store {
             Vec::new()
         };
         Ok(json!({
-            "purpose":"supervisor_response_reconciliation", "project":self.root,
+            "purpose":if job.check_diagnosis() {"resume_check_diagnosis"} else {"supervisor_response_reconciliation"}, "project":self.root,
             "project_instruction":project_directive.as_ref().map(|directive| json!({
                 "id":directive.id,"version":directive.version,"project_id":directive.project_id,
                 "source_decision_id":directive.original.id,"original_digest":digest(&directive.original),

@@ -15,29 +15,12 @@ pub(super) fn load(paths: &ProjectPaths) -> Result<Option<SupervisorLive>> {
         return Ok(None);
     };
     let jobs = store.supervisor_responses()?;
-    let selected = jobs
-        .iter()
-        .filter(|job| {
-            if !visible(job) {
-                return false;
-            }
-            // Retain the immutable answer in the audit history, but stop showing a
-            // blocked row after native observation has resolved that intervention.
-            job.status != "no_change"
-                || !job
-                    .proposal
-                    .as_ref()
-                    .is_some_and(|p| p.action.retains_block())
-                || !store
-                    .decision(&job.decision_id)
-                    .is_ok_and(|d| matches!(d.status.as_str(), "resolved" | "superseded"))
-        })
-        .max_by_key(|job| {
-            (
-                matches!(job.status.as_str(), "processing" | "applying"),
-                job.recorded_at.as_str(),
-            )
-        });
+    let selected = jobs.iter().filter(|job| visible(job)).max_by_key(|job| {
+        (
+            matches!(job.status.as_str(), "processing" | "applying"),
+            job.recorded_at.as_str(),
+        )
+    });
     selected
         .map(|job| {
             let (activity, notice) = match ResponseActivity::read(&paths.root, job) {
@@ -61,14 +44,10 @@ pub(super) fn load(paths: &ProjectPaths) -> Result<Option<SupervisorLive>> {
 }
 
 fn visible(job: &SupervisedResponse) -> bool {
+    // Finished responses remain in the Inbox history. Only outstanding
+    // work (including an actual retained resume) belongs in Live Tasks.
     resume::pending(job).is_some()
-        || (!matches!(job.status.as_str(), "applied" | "superseded")
-            && (job.status != "no_change"
-                || job.proposal.as_ref().is_some_and(|proposal| {
-                    proposal.action.retains_block()
-                        || proposal.action
-                            == crate::coordinator::decisions::SupervisorResponseAction::Clarify
-                })))
+        || !matches!(job.status.as_str(), "applied" | "superseded" | "no_change")
 }
 
 fn from_job(
@@ -104,8 +83,6 @@ fn from_job(
         )
     {
         "analyzing"
-    } else if job.status == "no_change" {
-        "blocked"
     } else {
         job.status.as_str()
     };

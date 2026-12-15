@@ -578,3 +578,60 @@ fn reconciliation_rechecks_the_retained_phase_on_its_new_commit() {
         assert!(resumed.external_block_is_cleared());
     }
 }
+
+#[test]
+fn parked_report_requests_a_turn_without_clearing_or_dispatching_the_task() {
+    use crate::{config::CoordinatorConfig, prd_queue};
+    let project = Project::new();
+    project.install();
+    let root = project.root();
+    let other = root.join("other.json");
+    fs::write(
+        &other,
+        r#"{"tasks":[{"id":"ACTIVE","dependencies":["CI"]}]}"#,
+    )
+    .unwrap();
+    let cfg = CoordinatorConfig {
+        reference_branch: Some("main".into()),
+        prd_files: vec!["prd.json".into(), "other.json".into()],
+        ..Default::default()
+    };
+    let saved = state::coordinator_state_registry_load(root, &Default::default()).unwrap();
+    let progress: prd_queue::Progress = serde_json::from_value(json!({
+        "entries":prd_queue::validate(root, &cfg.prd_files).unwrap(),
+        "status":"running", "next":1,
+        "continuity":{"floor":0, "delivered":[], "switching":false, "parked":{"0":saved}}
+    }))
+    .unwrap();
+    prd_queue::save(root, &progress).unwrap();
+    // This PRD can yield because it is waiting on the parked task.
+    // A fully delivered PRD uses the separate completion handoff.
+    let active = json!({"tasks":[{"id":"ACTIVE","state":"todo","dependencies":["CI"]}]});
+    state::coordinator_state_registry_save(root, &Default::default(), &active).unwrap();
+    let replay = || {
+        replay_at_startup(root, &other, Some(&cfg), &Default::default()).unwrap();
+        prd_queue::retained_tasks(root)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == "CI")
+            .unwrap()
+    };
+    assert_eq!(outcome(&replay()).status, Status::Waiting);
+    project.report(&crate::git::head_commit(root).unwrap());
+    let ready = replay();
+    assert_eq!(outcome(&ready).status, Status::Ready);
+    assert_eq!(ready.state, "blocked");
+    assert!(!ready.external_block_is_cleared());
+    assert_eq!(project.tasks()[0].id, "ACTIVE");
+    let queue = prd_queue::load(root).unwrap();
+    assert_eq!(
+        queue
+            .next_after_wait_with_registry(root, &cfg, &TaskRegistry::from_value(&active).unwrap())
+            .unwrap()
+            .unwrap()
+            .path,
+        "prd.json"
+    );
+    project.report("another-candidate");
+    assert_eq!(outcome(&replay()).status, Status::Waiting);
+}

@@ -41,7 +41,14 @@ fn queued_processing_applying_and_blocked_responses_are_not_repair_tasks() {
     }
     assert!(!visible(&job("applied")));
     assert!(!visible(&job("superseded")));
-    assert!(!visible(&job("no_change")));
+    let mut retained = job("no_change");
+    retained.proposal = Some(
+        serde_json::from_value(json!({
+            "action":"keep_blocked","interpretation":"Check the device","acknowledgement":"digest"
+        }))
+        .unwrap(),
+    );
+    assert!(!visible(&retained));
 }
 
 #[test]

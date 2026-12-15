@@ -9,17 +9,18 @@ impl Store {
         &self,
         d: &Decision,
     ) -> crate::Result<Option<SupervisedResponse>> {
-        if d.status != "blocked_external"
-            || d.request.kind != "intervention"
-            || d.resolution.is_none()
-        {
+        if d.status != "blocked_external" || d.request.kind != "intervention" {
             return Ok(None);
         }
         let policy = digest(&policy(&self.root)?);
-        Ok(self.supervisor_responses()?.into_iter().find(|job| {
+        Ok(self.supervisor_responses()?.into_iter().rev().find(|job| {
             job.decision_id == d.id
                 && job.plan_id == d.plan_id
-                && job.answer_version.checked_add(1) == Some(d.version)
+                && (if job.check_diagnosis() {
+                    job.original == *d
+                } else {
+                    d.resolution.is_some() && job.answer_version.checked_add(1) == Some(d.version)
+                })
                 && job.status == "no_change"
                 && job.acknowledged_at.is_some()
                 && job.policy_digest == policy
@@ -41,7 +42,10 @@ impl Store {
         let p = policy(&self.root)?;
         let plan = self.plan(&d.plan_id)?;
         let node = super::graph::task(&plan.graph, &r.task_id)?;
-        if !p.enabled
+        if r.expires_at.as_ref().is_some_and(|s| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .map_or(true, |at| at.timestamp() <= chrono::Utc::now().timestamp())
+        }) || !p.enabled
             || r.kind != "intervention"
             || r.scope != "task"
             || !matches!(d.status.as_str(), "blocked_external" | "pending_human")

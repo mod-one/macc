@@ -170,7 +170,8 @@ pub(super) fn next_ready(
                 effective.blocked_on_external = task.blocked_on_external.clone();
             }
             (task.extra.get("decision_disposition").is_none())
-                && effective.external_block_is_cleared()
+                && (effective.external_block_is_cleared()
+                    || super::probes::observed_external(root, entry, &effective))
                 && task
                     .exclusive_resources
                     .iter()

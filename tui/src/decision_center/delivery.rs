@@ -58,7 +58,11 @@ impl Center {
                 }
         }) {
             let status = record["status"].as_str().unwrap_or("unknown");
-            lines.push(format!("Recipient: supervisor | {status}"));
+            if record["original"]["status"] == "blocked_external" {
+                lines.push(format!("Resume check diagnosis | {status}"));
+            } else {
+                lines.push(format!("Recipient: supervisor | {status}"));
+            }
             if let Some(plan) = plans.iter().find(|p| p["response_id"] == record["id"]) {
                 lines.push(format!(
                     "PRD: {}",
