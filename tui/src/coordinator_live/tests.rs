@@ -261,5 +261,7 @@ fn live_detail_shows_every_prerequisite_including_pending_human_approval() {
     let screen = text(&render(&state, 140, 40));
     assert!(screen.contains("CI report verified"));
     assert!(screen.contains("Release owner approval"));
+    assert!(screen.contains("resolve human · verify quorum"));
+    assert!(screen.contains("resolve external · verify automatic"));
     assert_eq!(state.coordinator_snapshot.as_ref().unwrap().blocked, 1);
 }

@@ -1,6 +1,6 @@
 # Resuming a blocked task
 
-Once the supervisor has recorded a technical check, restore the missing condition and run `macc coordinator run` in the project. In the TUI, use **Operate → Coordinator live → Run coordinator**. Select a blocked row to see its condition, retained phase and most recent result. A missing phone, an unauthorized transport and a failure to contact the runner's ADB server can require different operator actions.
+Restore the missing condition. When the supervisor is running with automatic restart enabled, MACC rechecks it and resumes eligible work. For a manual start, run `macc coordinator run` in the project. In the TUI, use **Operate → Coordinator live → Run coordinator**. Select a blocked row to see its condition, retained phase and most recent result. A missing phone, an unauthorized transport and a failure to contact the runner's ADB server can require different operator actions.
 
 | What the task is waiting for | What releases it |
 | --- | --- |
@@ -51,7 +51,27 @@ The examples are executed by the regression tests. The [device check](adb.sql) m
 
 ## Supervised responses and shared observations
 
-For a task intervention, a supervisor can return `keep_blocked` with an optional `verification` containing `target` and `verifier`. MACC binds this to the existing criterion and records the operator response separately. A reply alone supplies no independent evidence. Existing technical checks are reused only when the answered version, policy and retained candidate still match. Within one replay, identical raw observations may be reused for up to three seconds. Each task still validates its own bindings and runs its own query. File readings are isolated by worktree and commit.
+Resolution and verification are independent. In each dossier the supervisor can supply
+`"classification":{"resolution":"human","verification":"automatic"}` for a device
+that someone must unlock. Resolution can be `external` for a service outage, `agent`
+for a missing dependency or `human_or_agent` for test environment setup.
+Verification can also be `manual`, `recorded_decision`, `quorum` or `review`.
+Existing packets without classification keep their original content addresses.
+
+A technical check runs on coordinator and supervisor startup, after operator
+responses and during waits. The periodic delay doubles from 5 seconds to
+5 minutes, rounded up to the next watchdog tick. A response or run change
+resets the delay. MACC rechecks earlier waiters when a shared input recovers.
+A stopped run can wake only under the current restart policy and matching run,
+task and PRD. Draining and explicit stops take precedence.
+
+For a task intervention, use `propose_resume_check` for a new program or
+`reclassify_blocker` to change the classification. Both require the original
+scope. `recheck_condition` and `request_resume` use the recorded checks.
+`request_correction` resumes an authorized fix while preserving the review
+counter. A new review still requires a remaining slot. PRD edits follow the
+versioned `replan` path and its existing approval policy.
+For compatibility, a supervisor can return `keep_blocked` with an optional `verification` containing `target` and `verifier`. MACC binds this to the existing criterion and records the operator response separately. A reply alone supplies no independent evidence. Existing technical checks are reused only when the answered version, policy and retained candidate still match. Within one replay, identical raw observations may be reused for up to three seconds. Each task still validates its own bindings and runs its own query. File readings are isolated by worktree and commit.
 
 Use `{"kind":"adb_session","serial":"reserved-serial"}` with the [unlock check](adb-session.sql) when authorized transport alone is insufficient. The observation includes the current user’s lock state and the foreground package when known. A test that requires a particular foreground package must check that too.
 

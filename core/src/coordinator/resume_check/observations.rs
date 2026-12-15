@@ -82,8 +82,33 @@ pub(super) enum Reading {
 // Scoped to one registry pass. Share raw inputs only. Each packet still runs
 // its own verifier and must match its own decision and candidate version.
 #[derive(Default)]
-pub(super) struct Batch(std::collections::BTreeMap<String, (Instant, Reading)>);
+pub(super) struct Batch {
+    readings: std::collections::BTreeMap<String, (Instant, Reading)>,
+    pub(super) consumer: Option<usize>,
+    inputs: std::collections::BTreeSet<String>,
+    waiting: std::collections::BTreeMap<String, std::collections::BTreeSet<usize>>,
+    pub(super) retry: std::collections::BTreeSet<usize>,
+}
 impl Batch {
+    // A later probe can be the first to observe recovery, e.g. after a
+    // transient read error or cache expiry. Recheck earlier consumers once.
+    pub(super) fn finish(&mut self, ready: bool) {
+        let Some(task) = self.consumer else {
+            self.inputs.clear();
+            return;
+        };
+        for key in std::mem::take(&mut self.inputs) {
+            if ready {
+                if let Some(waiting) = self.waiting.remove(&key) {
+                    self.retry
+                        .extend(waiting.into_iter().filter(|&i| i != task));
+                }
+            } else {
+                self.waiting.entry(key).or_default().insert(task);
+            }
+        }
+    }
+
     pub(super) fn collect(
         &mut self,
         source: &Source,
@@ -98,14 +123,15 @@ impl Batch {
             _ => json!([wt, commit]),
         };
         let key = crate::coordinator::decisions::digest(&json!([source, scope]));
-        if let Some((at, value)) = self.0.get(&key) {
+        self.inputs.insert(key.clone());
+        if let Some((at, value)) = self.readings.get(&key) {
             if at.elapsed() < Duration::from_secs(3) {
                 return Ok(value.clone());
             }
         }
         let value = read_source(self, source, wt, commit, deadline)?;
-        if self.0.len() < 64 {
-            self.0.insert(key, (Instant::now(), value.clone()));
+        if self.readings.len() < 64 || self.readings.contains_key(&key) {
+            self.readings.insert(key, (Instant::now(), value.clone()));
         }
         Ok(value)
     }

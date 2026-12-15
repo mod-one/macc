@@ -375,6 +375,7 @@ fn deferred_windows_check_remains_an_obligation_while_implementation_can_continu
         .record_supervisor_delivery(&context.job.id, "supervisor", "prompt")
         .unwrap();
     let proposal = SupervisorResponseProposal {
+        classification: None,
         verification: None,
         acknowledgement: context.digest,
         interpretation: "Continue implementation without claiming supported-environment acceptance"
@@ -548,6 +549,7 @@ fn a_supervisor_question_about_an_operator_instruction_reaches_the_inbox_under_n
         .unwrap();
     // The supervisor cannot settle the instruction alone and asks the operator.
     let proposal = SupervisorResponseProposal {
+        classification: None,
         verification: None,
         acknowledgement: context.digest.clone(),
         interpretation: "The instruction names a contract owned by A".into(),

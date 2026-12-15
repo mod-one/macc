@@ -1287,6 +1287,13 @@ impl Store {
             }
             decision = self.decision(id)?;
         }
+        // Queue one replay for all clients. Supervised replies are checked again
+        // after reconciliation, never treated as proof by the answering process.
+        if let Err(error) = crate::coordinator::resume_check::request_replay(
+            &crate::ProjectPaths::from_root(&self.root),
+        ) {
+            tracing::warn!(%error,"Decision recorded; readiness replay deferred");
+        }
         if let Err(error) = crate::prd_queue::recovery::wake_after_answer(&self.root, id) {
             tracing::warn!(%error,"Decision recorded; coordinator wake deferred");
         }

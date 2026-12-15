@@ -70,6 +70,16 @@ pub(super) fn version(root: &Path, prd: &Path, task: &Task, p: &Proposal) -> Res
         ));
     }
     let contract = read_contract(prd, &task.id)?;
+    if let Some(classification) = p.classification {
+        classification.validate(p.category)?;
+        if classification.verification == super::VerificationMethod::RecordedDecision
+            && p.decision.is_none()
+        {
+            return Err(error(
+                "Decision verification requires an exact decision reference",
+            ));
+        }
+    }
     let technical = p.category == Category::TechnicalCondition;
     if technical != p.verifier.is_some() {
         return Err(error("Only a technical condition takes a verifier"));

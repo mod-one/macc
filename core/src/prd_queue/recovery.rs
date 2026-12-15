@@ -189,7 +189,9 @@ mod wake;
 pub(crate) use projection::reconcile_projected_wake;
 pub use wake::wake_after_decision;
 use wake::Wake;
-pub(crate) use wake::{arm_blocked_run, arm_publication_wait, cancel_wait, wake_after_answer};
+pub(crate) use wake::{
+    arm_blocked_run, arm_observed_release, arm_publication_wait, cancel_wait, wake_after_answer,
+};
 
 fn running_pid(paths: &ProjectPaths) -> Result<Option<u32>> {
     if let Some(pid) = crate::engine::active_coordinator_pid(paths) {
@@ -225,6 +227,45 @@ pub(crate) fn live_resume_status(
         }
     }
     Ok(Some(message))
+}
+
+/// Single-file projects have no queue cursor or decision wake ticket.
+pub fn wake_observed_single(paths: &ProjectPaths) -> Result<Option<String>> {
+    if running(paths)? {
+        return Ok(None);
+    }
+    let Some(launch) = AdvisoryLock::try_acquire(
+        &paths.macc_dir.join("state/supervisor-intervention.lock"),
+        "resume observed condition",
+    )?
+    else {
+        return Ok(None);
+    };
+    let canonical = crate::load_canonical_config(&paths.config_path)?;
+    if !canonical
+        .automation
+        .supervisor
+        .unwrap_or_default()
+        .auto_restart
+        || !canonical
+            .automation
+            .coordinator
+            .as_ref()
+            .is_none_or(|cfg| cfg.prd_files.is_empty())
+        || running(paths)?
+    {
+        return Ok(None);
+    }
+    let config = canonical.automation.coordinator.unwrap_or_default();
+    let registry = transition::registry(&paths.root, &config)?;
+    if !crate::coordinator::resume_check::wake::ready(&paths.root, &config, &registry)? {
+        return Ok(None);
+    }
+    if let Ok((_, plan)) = decisions::read_active_plan(&paths.root) {
+        decisions::check_supervised_resume(&paths.root, &plan.id)?;
+    }
+    let (startup, supervision) = start_recovered(paths, &config, launch)?;
+    Ok(Some(format!("{startup}{supervision}")))
 }
 
 pub fn stopped(paths: &ProjectPaths, selected: Option<&str>) -> Result<Option<String>> {

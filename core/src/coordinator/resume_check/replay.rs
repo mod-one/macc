@@ -112,6 +112,7 @@ fn observe_all(
                 status: Status::Error,
                 detail: e.to_string(),
             });
+        batch.finish(outcome.status == Status::Ready);
         ready &= outcome.status == Status::Ready;
         reference.last = Some(outcome);
         reference.checked_at = Some(helpers::now_iso_coordinator());
@@ -256,15 +257,28 @@ pub fn replay_at_startup(
     let mut registry = TaskRegistry::from_value(&original)?;
     let mut batch = Batch::default();
     let mut checked = false;
-    let mut released = false;
-    for task in &mut registry.tasks {
+    let mut released = Vec::new();
+    let first = registry.tasks.len();
+    let mut cursor = 0;
+    loop {
+        let initial = cursor < first;
+        let index = if initial {
+            let i = cursor;
+            cursor += 1;
+            i
+        } else if let Some(i) = batch.retry.pop_first() {
+            i
+        } else {
+            break;
+        };
+        let task = &mut registry.tasks[index];
         if task.state != "blocked" {
             continue;
         }
         match dm::recover_objection(root, task) {
             Ok(true) => {
                 checked = true;
-                released = true;
+                released.push(task.id.clone());
                 continue;
             }
             Ok(false) => {}
@@ -274,7 +288,11 @@ pub fn replay_at_startup(
             }
         }
         let mut references = match super::response::refresh(root, prd, task) {
-            Ok(Some(refs)) => refs,
+            Ok(Some(refs)) => {
+                checked = true;
+                task.task_runtime.resume_checks.clone_from(&refs);
+                refs
+            }
             Ok(None) => task.task_runtime.resume_checks.clone(),
             Err(e) => {
                 tracing::warn!(task=%task.id,error=%e,"Cannot refresh supervised prerequisite");
@@ -287,8 +305,10 @@ pub fn replay_at_startup(
         {
             continue;
         }
+        batch.consumer = initial.then_some(index);
         match check_task(&mut batch, root, prd, config, task, &mut references) {
-            Ok(ready) => released |= ready,
+            Ok(true) => released.push(task.id.clone()),
+            Ok(false) => {}
             Err(error) => {
                 for reference in &mut references {
                     if reference.category == Category::TechnicalCondition {
@@ -355,10 +375,11 @@ pub fn replay_at_startup(
         }
         state::coordinator_state_registry_save(root, &args, &registry.to_value()?)?;
     }
-    if released {
+    if !released.is_empty() {
         // Persist receipts before dependent projections. Startup can recover after either write.
         dm::sync(root, prd, &mut registry)?;
         task_selector::reconcile_task_blocks(&mut registry, &helpers::now_iso_coordinator());
+        super::wake::record(root, prd, config, &mut registry, &released)?;
         state::coordinator_state_registry_save(root, &args, &registry.to_value()?)?;
     }
     Ok(())
@@ -392,4 +413,28 @@ fn shared_reading_is_confined_to_candidate_and_batch() {
     assert_eq!(read(&mut batch, "a"), "first");
     assert_eq!(read(&mut batch, "b"), "next");
     assert_eq!(read(&mut Batch::default(), "a"), "next");
+}
+
+#[test]
+fn recovery_notifies_only_earlier_consumers_of_the_same_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut batch = Batch::default();
+    let mut sample = |index, commit: &str, ready| {
+        batch.consumer = Some(index);
+        batch
+            .collect(
+                &super::Source::PathInfo {
+                    path: "artifact".into(),
+                },
+                dir.path(),
+                &json!(commit),
+                Instant::now() + Duration::from_secs(3),
+            )
+            .unwrap();
+        batch.finish(ready);
+    };
+    sample(0, "same", false);
+    sample(1, "different", false);
+    sample(2, "same", true);
+    assert_eq!(batch.retry.into_iter().collect::<Vec<_>>(), [0]);
 }

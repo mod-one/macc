@@ -217,3 +217,114 @@ fn legacy_singular_reference_reads_but_new_writes_are_plural() {
         "ambiguous legacy/new fields must fail closed"
     );
 }
+
+#[test]
+fn same_resource_is_rechecked_without_sharing_verdicts() {
+    let p = Project::new();
+    let mut second = p.proposal.clone();
+    second.task_id = "OTHER".into();
+    second.target = "production".into();
+    second.criterion = "Candidate passes production CI".into();
+    let graph = json!({"tasks":([&p.proposal,&second]).iter().map(|proposal|json!({
+        "id":proposal.task_id,"state":"todo","blocked_on_external":{"reason":"Report required","clears_when":proposal.criterion}
+    })).collect::<Vec<_>>()});
+    fs::write(p.root().join("prd.json"), graph.to_string()).unwrap();
+    let mut registry = TaskRegistry::from_value(&graph).unwrap();
+    crate::coordinator::task_selector::reconcile_task_blocks(&mut registry, "2026-01-01T00:00:00Z");
+    state::coordinator_state_registry_save(
+        p.root(),
+        &Default::default(),
+        &registry.to_value().unwrap(),
+    )
+    .unwrap();
+    DiagnosisSnapshot::capture(p.root(), None, &p.tasks())
+        .register(p.root(), None, &[p.proposal.clone(), second])
+        .unwrap();
+    p.replay();
+    assert!(p
+        .tasks()
+        .iter()
+        .all(|t| outcome(t).status == Status::Waiting));
+    p.report(&crate::git::head_commit(p.root()).unwrap());
+    p.replay();
+    let tasks = p.tasks();
+    let [ci, other] = tasks.as_slice() else {
+        panic!()
+    };
+    assert_eq!(ci.state, "todo");
+    assert_eq!(other.state, "blocked");
+    assert_eq!(outcome(other).status, Status::Waiting);
+    assert_eq!(
+        ci.task_runtime.resume_checks[0].observation_sha256,
+        other.task_runtime.resume_checks[0].observation_sha256
+    );
+}
+
+#[test]
+fn observation_wake_requires_same_stopped_run_and_graph() {
+    use crate::coordinator_storage::{CoordinatorRun, CoordinatorStoragePaths, SqliteStorage};
+    let project = Project::new();
+    let root = project.root();
+    project.install();
+    let storage = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(
+        &crate::ProjectPaths::from_root(root),
+    ));
+    let mut run = CoordinatorRun {
+        run_id: "run".into(),
+        epoch: 1,
+        status: "blocked".into(),
+        pid: 0,
+        hostname: String::new(),
+        started_at: "2026-01-01T00:00:00Z".into(),
+        last_tick_at: None,
+        stopped_at: None,
+        version: String::new(),
+        stop_reason: None,
+    };
+    storage.upsert_coordinator_run(&run).unwrap();
+    project.report(&crate::git::head_commit(root).unwrap());
+    assert_eq!(project.replay().state, "todo");
+    let config = crate::config::CoordinatorConfig {
+        reference_branch: Some("main".into()),
+        ..Default::default()
+    };
+    let ready = || {
+        let reg = TaskRegistry::from_value(
+            &state::coordinator_state_registry_load(root, &Default::default()).unwrap(),
+        )
+        .unwrap();
+        super::super::wake::ready(root, &config, &reg).unwrap()
+    };
+    assert!(ready());
+    run.epoch += 1;
+    storage.upsert_coordinator_run(&run).unwrap();
+    assert!(!ready());
+    run.epoch -= 1;
+    run.status = "stopped_by_user".into();
+    storage.upsert_coordinator_run(&run).unwrap();
+    assert!(!ready());
+    run.status = "blocked".into();
+    storage.upsert_coordinator_run(&run).unwrap();
+    fs::write(root.join("prd.json"), r#"{"tasks":[]}"#).unwrap();
+    assert!(!ready());
+}
+
+#[test]
+fn human_resolution_can_be_automatically_verified_but_approval_cannot() {
+    let mut p = Project::new();
+    let class = Classification {
+        resolution: ResolutionActor::Human,
+        verification: VerificationMethod::Automatic,
+    };
+    p.proposal.classification = Some(class);
+    p.install();
+    assert_eq!(
+        p.replay().task_runtime.resume_checks[0].classification(),
+        class
+    );
+    p.proposal.category = Category::HumanApproval;
+    p.proposal.verifier = None;
+    assert!(DiagnosisSnapshot::capture(p.root(), None, &p.tasks())
+        .register(p.root(), None, &[p.proposal.clone()])
+        .is_err());
+}

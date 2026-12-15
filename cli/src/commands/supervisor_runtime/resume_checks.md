@@ -10,6 +10,21 @@ Keep ordinary source defects on the repair path. Name unrelated repairable roots
 separately. Never replace device measurements, review, authorization or acceptance
 with an observation that only establishes readiness to run them.
 
+Supply classification with two independent fields. Set resolution to human,
+external, agent or human_or_agent. Set verification to automatic for a
+technical_condition, manual for an external_action, recorded_decision for a
+human arbitration bound to a decision, quorum for human_approval and review
+for review_correction. A locked device can require a human and still have an
+automatic check. Never classify approval or arbitration as a technical condition.
+
+For a new program set action to propose_resume_check. For a changed classification
+use reclassify_blocker with the complete dossier and all sibling prerequisites.
+For native changes_requested use request_correction with review_correction.
+To rerun an existing set, send only {"task_id":"ID","action":"recheck_condition"}
+or {"task_id":"ID","action":"request_resume"}. MACC validates all current
+conditions before resuming the exact phase. Do not send a verdict or reset a
+review counter. Keep per-task waits out of global external_prerequisites.
+
 Each dossier has task_id, phase (the retained dev/test/review/fix/merge),
 category, target (exact stable identifier), criterion (verbatim expected_result
 of a native intervention, PRD blocked_on_external.clears_when, or one unmet
@@ -41,7 +56,7 @@ ready, waiting or error and an actionable nonempty detail (up to 1024 bytes).
 Check the exact target and every part of the prerequisite. For CI include the
 candidate commit, environment, result and timestamp window. For ADB require
 the reserved serial and authorized device state. Only MACC executes this script
-at coordinator startup and decides whether the original phase can resume.
+at startup, after replies and during waits, and decides whether the original phase can resume.
 Passing one observation never satisfies another prerequisite, a required human
 approval, or a future acceptance test. Every observation is rerun against the
 current bound source and candidate; stale packets require a fresh diagnosis.

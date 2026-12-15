@@ -28,7 +28,7 @@ impl Store {
                 && job
                     .proposal
                     .as_ref()
-                    .is_some_and(|p| p.action == SupervisorResponseAction::KeepBlocked)
+                    .is_some_and(|p| p.action.retains_block())
         }))
     }
 

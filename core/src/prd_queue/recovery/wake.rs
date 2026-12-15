@@ -237,6 +237,13 @@ pub(super) fn eligible_wake(root: &Path) -> Result<Option<Wake>> {
             .automation
             .coordinator
             .as_ref()
+            .map(|config| observed_release(root, config))
+            .transpose()?
+            .unwrap_or(false)
+        && !cfg
+            .automation
+            .coordinator
+            .as_ref()
             .map(|cfg| continuity::can_continue(root, cfg))
             .transpose()?
             .unwrap_or(false)
@@ -244,4 +251,40 @@ pub(super) fn eligible_wake(root: &Path) -> Result<Option<Wake>> {
         return Ok(None);
     }
     Ok(Some(ticket))
+}
+
+fn observed_release(root: &Path, config: &CoordinatorConfig) -> Result<bool> {
+    crate::coordinator::resume_check::wake::ready(
+        root,
+        config,
+        &transition::registry(root, config)?,
+    )
+}
+
+/// A successful native observation may have no associated decision. Keep
+/// operator and projection tickets intact, including their stronger fences.
+pub(crate) fn arm_observed_release(root: &Path, config: &CoordinatorConfig) -> Result<()> {
+    if config.prd_files.is_empty() || !state_path(root).is_file() {
+        return Ok(());
+    }
+    let progress = load(root)?;
+    if !matches!(progress.status.as_str(), "blocked" | "failed") || !progress.matches_config(config)
+    {
+        return Ok(());
+    }
+    let Some(entry) = progress.entries.get(progress.next) else {
+        return Ok(());
+    };
+    let _guard = super::projection::wake_lock(root)?;
+    if Wake::load(root)?.is_none() {
+        Wake {
+            entry: entry.clone(),
+            reference: CoordinatorConfigResolved::resolve(Some(config)).reference_branch,
+            decisions: Default::default(),
+            operator_requested: false,
+            projection: None,
+        }
+        .save_locked(&ProjectPaths::from_root(root))?;
+    }
+    Ok(())
 }

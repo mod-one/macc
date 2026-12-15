@@ -82,7 +82,7 @@ fn clarified_custom_instruction_resumes_retained_fix_after_parent_reconciliation
         &original.job.id,
         "supervisor",
         &dm::SupervisorResponseProposal {
-            verification: None,
+            classification: None, verification: None,
             acknowledgement: original.digest.clone(),
             interpretation: "Clarify the implementation environment without claiming successful verification".into(),
             action: dm::SupervisorResponseAction::Clarify,

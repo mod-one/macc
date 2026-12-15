@@ -191,6 +191,16 @@ pub(super) fn draw(f: &mut Frame, state: &AppState, body_area: Rect) {
                 Style::default().fg(theme.accent),
             ));
         }
+        if let Some(classification) = full_task
+            .as_ref()
+            .filter(|task| task.task_runtime.resume_checks.is_empty())
+            .and_then(|task| task.native_blocker_classification())
+        {
+            detail_lines.push(Line::styled(
+                format!("Prerequisite · {classification}"),
+                Style::default().fg(theme.muted),
+            ));
+        }
         for check in full_task
             .as_ref()
             .map(macc_core::coordinator::phase_diagnostics::current_resume_checks)

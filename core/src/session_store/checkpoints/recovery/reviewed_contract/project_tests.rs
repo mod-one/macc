@@ -31,6 +31,7 @@ fn applied_originating_plan_resumes_while_another_prd_is_pending_or_kept_blocked
                         &other.job.id,
                         "other-supervisor",
                         &dm::SupervisorResponseProposal {
+                            classification: None,
                             verification: None,
                             acknowledgement: other.digest,
                             interpretation:

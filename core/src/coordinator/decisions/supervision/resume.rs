@@ -117,10 +117,7 @@ impl Store {
             .filter(|j| matches!(j.status.as_str(), "applied" | "no_change"))
             .filter(|j| {
                 !j.proposal.as_ref().is_some_and(|p| {
-                    matches!(
-                        p.action,
-                        SupervisorResponseAction::KeepBlocked | SupervisorResponseAction::Clarify
-                    )
+                    p.action.retains_block() || p.action == SupervisorResponseAction::Clarify
                 })
             })
         {

@@ -57,6 +57,7 @@ pub(super) fn load(root: &Path, r: &CheckRef) -> Result<Packet> {
             .map(|v| dm::evidence_digest(v.script.as_bytes()))
             != packet.script_sha256
         || packet.proposal.category != r.category
+        || packet.proposal.classification != r.classification
         || packet.proposal.phase != r.phase
         || packet.proposal.criterion != r.criterion
     {
@@ -233,6 +234,7 @@ impl DiagnosisSnapshot {
                         .unwrap_or_else(|| CheckRef {
                             id: id.clone(),
                             category: proposal.category,
+                            classification: proposal.classification,
                             phase: proposal.phase.clone(),
                             criterion: proposal.criterion.clone(),
                             last: None,
@@ -252,5 +254,53 @@ impl DiagnosisSnapshot {
         }
         state::coordinator_state_registry_save(root, &args, &registry.to_value()?)?;
         Ok(ids)
+    }
+}
+
+impl DiagnosisSnapshot {
+    /// Replay requests carry no replacement script or verdict. Validate the
+    /// exact set delivered to the supervisor before admitting the request.
+    pub fn existing(
+        &self,
+        root: &Path,
+        config: Option<&CoordinatorConfig>,
+        reported: &Task,
+    ) -> Result<Vec<(Proposal, String)>> {
+        let prd = crate::prd_queue::active_path(root, config, None)?;
+        let registry = TaskRegistry::from_value(&state::coordinator_state_registry_load(
+            root,
+            &storage_args(config, &Default::default()),
+        )?)?;
+        let task = registry
+            .find_task(&reported.id)
+            .ok_or_else(|| error("Task disappeared during diagnosis"))?;
+        let original = self
+            .0
+            .get(&task.id)
+            .ok_or_else(|| error("Missing diagnosis scope"))?;
+        let refs = &task.task_runtime.resume_checks;
+        if task.state != "blocked"
+            || refs.is_empty()
+            || !refs.iter().map(|r| &r.id).eq(reported
+                .task_runtime
+                .resume_checks
+                .iter()
+                .map(|r| &r.id))
+        {
+            return Err(error("No matching retained check set"));
+        }
+        let mut entries = Vec::new();
+        for r in refs {
+            let packet = load(root, r)?;
+            if packet.binding != original.anchor
+                || binding::version(root, &prd, task, &packet.proposal)? != packet.binding
+                || packet.proposal.category != super::Category::TechnicalCondition
+            {
+                return Err(error("Replay requires an unchanged technical condition"));
+            }
+            entries.push((packet.proposal, r.id.clone()));
+        }
+        binding::coverage(task, &entries.iter().map(|(p, _)| p).collect::<Vec<_>>())?;
+        Ok(entries)
     }
 }

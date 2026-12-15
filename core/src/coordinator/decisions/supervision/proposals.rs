@@ -159,7 +159,7 @@ impl Store {
                 }
                 transaction::revision(&configured(config, effect)?)
             }).transpose()?;
-            if proposal.action == SupervisorResponseAction::KeepBlocked {
+            if proposal.action.retains_block() {
                 return self.finish_supervised_proposal(job, "blocked_external", "no_change");
             }
             let receipt = ApplicationReceipt {

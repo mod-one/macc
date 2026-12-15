@@ -1,4 +1,5 @@
 //! Bind supervisor-authored proposals to MACC's pre-diagnosis snapshot.
+mod group;
 use super::repair::{scope_diagnosis, Diagnosis};
 use macc_core::{
     config::CoordinatorConfig,
@@ -36,7 +37,12 @@ pub(super) fn recorded_wait(
                 .last
                 .as_ref()
                 .map_or(check.criterion.as_str(), |r| r.detail.as_str());
-            conditions.push(format!("{} ({}): {detail}", task.id, check.phase));
+            conditions.push(format!(
+                "{} ({} · {}): {detail}",
+                task.id,
+                check.phase,
+                check.classification()
+            ));
         }
     }
     Some(Diagnosis {
@@ -159,26 +165,40 @@ impl Response {
         } = self;
         diagnosis.resume_check_ids.clear();
         scope_diagnosis(&mut diagnosis, incident);
-        let resume_checks: Vec<Proposal> = if resume_checks.is_null() {
-            Vec::new()
-        } else {
-            serde_json::from_value(resume_checks).map_err(|e| {
-                MaccError::Validation(format!("Invalid resume check proposals: {e}"))
-            })?
-        };
-        if resume_checks.is_empty() {
+        let groups = group::split(resume_checks, &diagnosis.task_ids)?;
+        if groups.is_empty() {
             return Ok(diagnosis);
         }
-
-        if resume_checks
-            .iter()
-            .any(|p| !diagnosis.task_ids.contains(&p.task_id))
-        {
-            return Err(MaccError::Validation(
-                "Resume check must name a diagnosed incident root".into(),
-            ));
+        let mut accepted = Vec::new();
+        let mut rejected = std::collections::BTreeSet::new();
+        for (id, group) in groups {
+            let task = incident
+                .tasks
+                .iter()
+                .find(|t| t.id == id)
+                .expect("scoped diagnosis");
+            match group::register(bindings, root, config, task, group) {
+                Ok(entries) => accepted.extend(entries),
+                Err(error) => {
+                    diagnosis
+                        .summary
+                        .push_str(&format!(" {id}: recovery withheld ({error})."));
+                    rejected.insert(id);
+                }
+            }
         }
-        let ids = bindings.register(root, config, &resume_checks)?;
+        if !rejected.is_empty() {
+            super::scope::include_dependants(incident, &mut rejected);
+            diagnosis.task_ids.retain(|id| !rejected.contains(id));
+            diagnosis.related_task_ids.extend(rejected);
+            if diagnosis.task_ids.is_empty() {
+                return Err(MaccError::Validation(diagnosis.summary));
+            }
+        }
+        if accepted.is_empty() {
+            return Ok(diagnosis);
+        }
+        let (resume_checks, ids): (Vec<_>, Vec<_>) = accepted.into_iter().unzip();
         // Do not wait for an operator restart after a successful diagnosis.
         if resume_checks
             .iter()
@@ -255,7 +275,12 @@ fn route_registered(
                 note
             }
         };
-        diagnosis.summary.push_str(&format!(" {note}"));
+        let classification = proposal
+            .classification
+            .unwrap_or_else(|| proposal.category.classification());
+        diagnosis
+            .summary
+            .push_str(&format!(" {note} ({classification})"));
     }
     // A restart or source repair for another incident root must never requeue a checked task.
     if diagnosis
@@ -278,6 +303,7 @@ fn route_registered(
             );
             diagnosis.task_ids = corrections;
         }
+        // The resolver may be a human while verification is fully automatic.
         diagnosis.requires_human = false;
         diagnosis.requires_human = !diagnosis.restart_only && !diagnosis.waiting_for_checks();
     } else {

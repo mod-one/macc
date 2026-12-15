@@ -62,6 +62,7 @@ impl Project {
         Proposal {
             task_id: "CI".into(),
             phase: "dev".into(),
+            classification: None,
             category: Category::TechnicalCondition,
             target: "staging".into(),
             criterion: "Candidate passes staging CI".into(),
@@ -297,6 +298,7 @@ fn restart_checks_the_dataset_and_writer_lock_without_a_domain_handler() {
     let p = Project::with_proposal(Proposal {
         task_id: "IMPORT".into(),
         phase: "dev".into(),
+        classification: None,
         category: Category::TechnicalCondition,
         criterion: format!("Dataset {expected} is available and its writer has released the lock"),
         target: expected,
@@ -387,7 +389,7 @@ fn a_custom_time_window_can_run_without_an_artifact_or_device() {
         let p = Project::with_proposal(Proposal {
             task_id: "MAINTENANCE".into(),
             phase: "dev".into(),
-            category: Category::TechnicalCondition,
+            classification: None, category: Category::TechnicalCondition,
             target: start.to_string(),
             criterion: format!("The maintenance window opens at Unix timestamp {start}"),
             decision: None,

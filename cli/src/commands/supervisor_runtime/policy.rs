@@ -330,7 +330,7 @@ pub fn next_action(pending: &Pending, report: &Intervention, max_attempts: u32) 
         return Some("No action needed: the supervisor retries when a tool is available (see detail). Add another tool to `tools.enabled` to give it a fallback.".into());
     }
     if report.status == "waiting_condition" {
-        return Some("Supply the outstanding condition, then run `macc coordinator run`. MACC will check each target and resume its retained phase when ready.".into());
+        return Some("MACC rechecks technical conditions automatically. With automatic restart enabled, each verified task resumes its retained phase. Otherwise run `macc coordinator run` when ready.".into());
     }
     if report.status == "repair_integrated" {
         return Some("Repair integrated and retained work reconciled. Automatic restart is disabled; start `macc coordinator run` when ready.".into());

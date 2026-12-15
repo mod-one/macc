@@ -27,6 +27,7 @@ fn proposal(
     action: SupervisorResponseAction,
 ) -> SupervisorResponseProposal {
     SupervisorResponseProposal {
+        classification: None,
         verification: None,
         acknowledgement: context.digest.clone(),
         interpretation:

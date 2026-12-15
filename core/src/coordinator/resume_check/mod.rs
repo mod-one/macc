@@ -1,13 +1,16 @@
 //! Version-bound, supervisor-authored observations for retained task phases.
 mod adb;
+mod classification;
+pub use classification::{Classification, ResolutionActor, VerificationMethod};
 pub(super) mod binding;
 mod observations;
 mod packets;
 mod replay;
 mod response;
 pub(crate) use response::consume_replay;
-pub use response::{replay_after_responses, request_replay};
+pub use response::{replay_after_responses, replay_requested, request_replay};
 mod verifier;
+pub(crate) mod wake;
 pub use packets::DiagnosisSnapshot;
 pub use replay::{replay_at_startup, waiting_checks};
 
@@ -94,6 +97,8 @@ pub struct Proposal {
     pub task_id: String,
     pub phase: String,
     pub category: Category,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classification: Option<Classification>,
     pub target: String,
     pub criterion: String,
     pub decision: Option<DecisionRef>,
@@ -128,6 +133,8 @@ pub struct Outcome {
 pub struct CheckRef {
     pub id: String,
     pub category: Category,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classification: Option<Classification>,
     pub phase: String,
     pub criterion: String,
     pub last: Option<Outcome>,
@@ -155,6 +162,11 @@ where
 }
 
 impl CheckRef {
+    pub fn classification(&self) -> Classification {
+        self.classification
+            .unwrap_or_else(|| self.category.classification())
+    }
+
     pub(crate) fn next_action(&self, task_id: &str) -> Option<String> {
         let action = match self.category {
             Category::TechnicalCondition => match self.last.as_ref().map(|r| r.status) {

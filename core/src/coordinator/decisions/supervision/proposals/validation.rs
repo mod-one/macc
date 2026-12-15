@@ -8,16 +8,75 @@ pub(super) fn validate_proposal(
     proposal: &SupervisorResponseProposal,
 ) -> crate::Result<()> {
     use SupervisorResponseAction::*;
-    if let Some(check) = &proposal.verification {
-        if proposal.action != KeepBlocked
+    let action = proposal.action;
+    let recovery = action.retains_block() && action != KeepBlocked;
+    if recovery || proposal.verification.is_some() || proposal.classification.is_some() {
+        if !action.retains_block()
             || source.request.kind != "intervention"
             || source.request.intervention.is_none()
+            || proposal.clarification.is_some()
         {
+            return Err(error("Native recovery requires an unresolved intervention"));
+        }
+        if matches!(action, RecheckCondition | RequestResume | RequestCorrection)
+            || (action == ReclassifyBlocker
+                && proposal.verification.is_none()
+                && proposal.classification.is_some_and(|c| {
+                    c.verification
+                        == crate::coordinator::resume_check::VerificationMethod::Automatic
+                }))
+        {
+            let registry = registry_for_plan(&store.root, plan)?;
+            let task = registry
+                .find_task(&source.request.task_id)
+                .ok_or_else(|| error("No retained task to replay"))?;
+            if !task.task_runtime.resume_checks.iter().any(|r| {
+                r.category == crate::coordinator::resume_check::Category::TechnicalCondition
+                    && source
+                        .request
+                        .intervention
+                        .as_ref()
+                        .is_some_and(|i| i.expected_result == r.criterion)
+            }) {
+                return Err(error(
+                    "No technical check for this condition. Propose a resume check first",
+                ));
+            }
+            if action == RequestCorrection
+                && crate::coordinator::retained_reconciliation::retained_phase(task) != "fix"
+            {
+                return Err(error("No retained correction authorized by a review"));
+            }
+        }
+        if action == ProposeResumeCheck && proposal.verification.is_none() {
+            return Err(error("A new resume check requires a verification program"));
+        }
+        if action == ReclassifyBlocker && proposal.classification.is_none() {
             return Err(error(
-                "Only an unresolved intervention accepts a readiness check",
+                "Reclassification requires both resolution and verification",
             ));
         }
-        check.validate()?;
+        if let Some(check) = &proposal.verification {
+            if !matches!(action, KeepBlocked | ProposeResumeCheck | ReclassifyBlocker) {
+                return Err(error("A replay request cannot replace the verifier"));
+            }
+            check.validate()?;
+        }
+        if let Some(classification) = proposal.classification {
+            use crate::coordinator::resume_check::{Category, VerificationMethod};
+            if !matches!(action, KeepBlocked | ProposeResumeCheck | ReclassifyBlocker) {
+                return Err(error("A replay request cannot reclassify the intervention"));
+            }
+            classification.validate(
+                if proposal.verification.is_some()
+                    || classification.verification == VerificationMethod::Automatic
+                {
+                    Category::TechnicalCondition
+                } else {
+                    Category::ExternalAction
+                },
+            )?;
+        }
     }
     let protected = matches!(
         source.request.kind.as_str(),
@@ -30,8 +89,8 @@ pub(super) fn validate_proposal(
             "The recorded response prohibits graph changes"),
         (proposal.action != Replan && (proposal.patch.is_some() || !proposal.deferred_verifications.is_empty()),
             "Only a governed replan can defer verification"),
-        (matches!(proposal.action, KeepBlocked | Clarify) && proposal.configuration.is_some(),
-            "Clarification and keep-blocked cannot modify configuration"),
+        ((action.retains_block() || action == Clarify) && proposal.configuration.is_some(),
+            "Clarification and recovery cannot modify configuration"),
         (proposal.action == Context && protected, "Context is not evidence or approval; keep blocked or replan"),
         (matches!(source.request.kind.as_str(), "approval" | "authorization") && !matches!(proposal.action, KeepBlocked | Clarify),
             "A custom response cannot resolve approval or authorization, including through a replan"),

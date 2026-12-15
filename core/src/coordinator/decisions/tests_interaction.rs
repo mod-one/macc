@@ -706,14 +706,27 @@ fn revoked_evidence_disclosure_cannot_be_rolled_back_to_an_earlier_valid_permiss
 
 #[test]
 fn resume_check_observes_intervention_and_restores_only_retained_fix() {
-    check_intervention(false, false);
+    check_intervention(None, false);
 }
 #[test]
 fn answered_intervention_replays_prior_or_supervisor_supplied_check() {
-    check_intervention(true, false);
-    check_intervention(true, true);
+    use SupervisorResponseAction::*;
+    for (action, supply) in [
+        (KeepBlocked, false),
+        (KeepBlocked, true),
+        (ProposeResumeCheck, true),
+        (ProposeResumeCheck, false),
+        (RequestResume, false),
+        (RecheckCondition, false),
+        (ReclassifyBlocker, false),
+        (ReclassifyBlocker, true),
+        (RequestCorrection, false),
+    ] {
+        check_intervention(Some(action), supply);
+    }
 }
-fn check_intervention(answer: bool, supply: bool) {
+fn check_intervention(action: Option<SupervisorResponseAction>, supply: bool) {
+    let answer = action.is_some();
     use crate::coordinator::{delivery_evidence, resume_check as checks, state};
     let (tmp, mut store, plan, mut registry, policy) = fixture();
     let root = tmp.path();
@@ -766,6 +779,7 @@ fn check_intervention(answer: bool, supply: bool) {
     let dossier = checks::Proposal {
         task_id: "A".into(),
         phase: "fix".into(),
+        classification: None,
         category: checks::Category::TechnicalCondition,
         target: "reserved-serial".into(),
         criterion: criterion.into(),
@@ -787,11 +801,13 @@ fn check_intervention(answer: bool, supply: bool) {
     wrong_revision.decision.as_mut().unwrap().version += 1;
     assert!(diagnosed.register(root, cfg, &[wrong_revision]).is_err());
     let mut original = dossier.clone();
-    if supply {
+    if supply && action != Some(SupervisorResponseAction::ProposeResumeCheck) {
         original.category = checks::Category::ExternalAction;
         original.verifier = None;
     }
-    diagnosed.register(root, cfg, &[original]).unwrap();
+    if !(supply && action == Some(SupervisorResponseAction::ProposeResumeCheck)) {
+        diagnosed.register(root, cfg, &[original]).unwrap();
+    }
     let mut observed_version = d.version;
     if answer {
         store
@@ -818,11 +834,17 @@ fn check_intervention(answer: bool, supply: bool) {
             acknowledgement: ctx.digest,
             interpretation:
                 "Verify availability on the exact runner before resuming the retained fix".into(),
-            action: SupervisorResponseAction::KeepBlocked,
-            verification: supply.then(|| checks::ResponseCheck {
-                target: dossier.target,
-                verifier: dossier.verifier.unwrap(),
-            }),
+            action: action.unwrap(),
+            classification: (action == Some(SupervisorResponseAction::ReclassifyBlocker))
+                .then_some(checks::Classification {
+                    resolution: checks::ResolutionActor::Human,
+                    verification: checks::VerificationMethod::Automatic,
+                }),
+            verification: (supply || action == Some(SupervisorResponseAction::ProposeResumeCheck))
+                .then(|| checks::ResponseCheck {
+                    target: dossier.target,
+                    verifier: dossier.verifier.unwrap(),
+                }),
             patch: None,
             configuration: None,
             deferred_verifications: vec![],
@@ -835,12 +857,22 @@ fn check_intervention(answer: bool, supply: bool) {
         assert_eq!(wait.status, "blocked_external");
         observed_version = wait.version;
         if supply {
-            checks::request_replay(&crate::ProjectPaths::from_root(root)).unwrap();
+            assert!(checks::replay_requested(root));
             checks::consume_replay(root, graph).unwrap();
         } else {
             checks::replay_after_responses(root, cfg).unwrap();
         }
         assert_eq!(store.decision(&d.id).unwrap().status, "blocked_external");
+        assert!(!checks::replay_requested(root));
+        let current = TaskRegistry::from_value(
+            &state::coordinator_state_registry_load(root, &Default::default()).unwrap(),
+        )
+        .unwrap();
+        let bound = &current.find_task("A").unwrap().task_runtime.resume_checks[0];
+        assert_eq!(bound.last.as_ref().unwrap().status, checks::Status::Waiting);
+        if proposal.action == SupervisorResponseAction::ReclassifyBlocker {
+            assert_eq!(bound.classification, proposal.classification);
+        }
     }
     std::fs::create_dir_all(worker.join("reports")).unwrap();
     std::fs::write(

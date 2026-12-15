@@ -29,6 +29,23 @@ pub(super) fn separate(incident: &mut Incident) -> Vec<String> {
             parked.insert(task.id.clone());
         }
     }
+    include_dependants(incident, &mut parked);
+    if parked.is_empty()
+        || !incident
+            .tasks
+            .iter()
+            .any(|t| !parked.contains(&t.id) && incident::repair_candidate(t))
+    {
+        return Vec::new();
+    }
+    incident.tasks.retain(|t| !parked.contains(&t.id));
+    parked.into_iter().collect()
+}
+
+pub(super) fn include_dependants(
+    incident: &Incident,
+    parked: &mut std::collections::BTreeSet<String>,
+) {
     loop {
         let n = parked.len();
         for t in &incident.tasks {
@@ -40,16 +57,6 @@ pub(super) fn separate(incident: &mut Incident) -> Vec<String> {
             break;
         }
     }
-    if parked.is_empty()
-        || !incident
-            .tasks
-            .iter()
-            .any(|t| !parked.contains(&t.id) && incident::repair_candidate(t))
-    {
-        return Vec::new();
-    }
-    incident.tasks.retain(|t| !parked.contains(&t.id));
-    parked.into_iter().collect()
 }
 
 #[test]

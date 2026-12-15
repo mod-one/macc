@@ -118,6 +118,26 @@ pub enum SupervisorResponseAction {
     Replan,
     Clarify,
     KeepBlocked,
+    ProposeResumeCheck,
+    RecheckCondition,
+    RequestResume,
+    ReclassifyBlocker,
+    RequestCorrection,
+}
+
+impl SupervisorResponseAction {
+    /// These actions preserve the block until the native workflow authorizes a transition.
+    pub fn retains_block(self) -> bool {
+        matches!(
+            self,
+            Self::KeepBlocked
+                | Self::ProposeResumeCheck
+                | Self::RecheckCondition
+                | Self::RequestResume
+                | Self::ReclassifyBlocker
+                | Self::RequestCorrection
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -139,6 +159,8 @@ pub struct DeferredVerification {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SupervisorResponseProposal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classification: Option<crate::coordinator::resume_check::Classification>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<crate::coordinator::resume_check::ResponseCheck>,
     pub acknowledgement: String,
