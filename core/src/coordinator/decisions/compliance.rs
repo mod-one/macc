@@ -1,5 +1,6 @@
 //! Native review objections, scoped to the exact task/context/decision versions.
 use super::{store::*, *};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -69,6 +70,9 @@ impl ReviewComplianceBlock {
         )
     }
     pub fn next_action(&self) -> String {
+        if self.findings.iter().any(|f| f.status == "protocol_error") {
+            return format!("Repair decision identifiers for the recorded review attempt {}. Preserve the original evidence and verdict. No new review slot is authorized.",self.attempt_id);
+        }
         let refs = self
             .findings
             .iter()
@@ -80,6 +84,18 @@ impl ReviewComplianceBlock {
 }
 
 impl Store {
+    pub(crate) fn review_receipt(
+        &self,
+        plan: &str,
+        attempt: &str,
+    ) -> crate::Result<Option<ContextReceipt>> {
+        let raw:Option<String>=sql(self.db.query_row(
+            "SELECT receipt FROM contexts WHERE plan_id=?1 AND attempt_id=?2 AND phase='review'",
+            rusqlite::params![plan,attempt],|r|r.get(0),
+        ).optional())?;
+        raw.map(|r| decode(&r)).transpose()
+    }
+
     /// An arbitrary error string or cached projection cannot supply this proof.
     pub fn review_compliance_block(
         &self,
@@ -111,13 +127,9 @@ impl Store {
         {
             return Ok(None);
         }
-        let raw: Option<String> = sql(self.db.query_row(
-            "SELECT receipt FROM contexts WHERE plan_id=?1 AND attempt_id=?2 AND phase='review'",
-            rusqlite::params![plan_id, attempt],
-            |r| r.get(0),
-        ))?;
-        let Some(raw) = raw else { return Ok(None) };
-        let receipt: ContextReceipt = decode(&raw)?;
+        let Some(receipt) = self.review_receipt(plan_id, attempt)? else {
+            return Ok(None);
+        };
         if !receipt.acknowledged
             || receipt.context_digest != digest
             || receipt.completion_status != "compliance_failed"
@@ -134,7 +146,20 @@ impl Store {
                     .get(&b.id)
                     .is_none_or(|c| c.status != "pass")
             })
-            .map(|b| ComplianceFinding::from_binding(b, receipt.compliance.get(&b.id)))
+            .map(|b| {
+                let mut finding = ComplianceFinding::from_binding(b, receipt.compliance.get(&b.id));
+                if finding.status == "missing" {
+                    if let Some(message) = receipt
+                        .verification_error
+                        .as_ref()
+                        .filter(|s| s.contains("Invalid or duplicate decision identifiers"))
+                    {
+                        finding.status = "protocol_error".into();
+                        finding.evidence = message.clone();
+                    }
+                }
+                finding
+            })
             .collect::<Vec<_>>();
         if findings.is_empty() {
             return Ok(None);

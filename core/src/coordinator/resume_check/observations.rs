@@ -8,7 +8,7 @@ use std::{
     io::Read,
     net::SocketAddr,
     path::{Component, Path},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const MAX_INPUT: usize = 128 * 1024;
@@ -39,6 +39,17 @@ pub(super) fn validate(source: &Source) -> Result<()> {
             }
             return Ok(());
         }
+        Source::AdbSession { serial } => {
+            if serial.is_empty()
+                || serial.len() > 128
+                || !serial
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+            {
+                return Err(error("Invalid ADB transport serial"));
+            }
+            return Ok(());
+        }
         Source::AdbDevices => return Ok(()),
         Source::JsonFile { path }
         | Source::TextFile { path }
@@ -62,14 +73,42 @@ pub(super) fn validate(source: &Source) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub(super) enum Reading {
     Observed(Value),
     Missing(String),
 }
 
-pub(super) fn collect(source: &Source, worktree: &Path, deadline: Instant) -> Result<Reading> {
-    validate(source)?;
-    read_source(source, worktree, deadline)
+// Scoped to one registry pass. Share raw inputs only. Each packet still runs
+// its own verifier and must match its own decision and candidate version.
+#[derive(Default)]
+pub(super) struct Batch(std::collections::BTreeMap<String, (Instant, Reading)>);
+impl Batch {
+    pub(super) fn collect(
+        &mut self,
+        source: &Source,
+        wt: &Path,
+        commit: &serde_json::Value,
+        deadline: Instant,
+    ) -> Result<Reading> {
+        check_time(deadline)?;
+        validate(source)?;
+        let scope = match source {
+            Source::AdbDevices | Source::AdbSession { .. } => json!(null),
+            _ => json!([wt, commit]),
+        };
+        let key = crate::coordinator::decisions::digest(&json!([source, scope]));
+        if let Some((at, value)) = self.0.get(&key) {
+            if at.elapsed() < Duration::from_secs(3) {
+                return Ok(value.clone());
+            }
+        }
+        let value = read_source(self, source, wt, commit, deadline)?;
+        if self.0.len() < 64 {
+            self.0.insert(key, (Instant::now(), value.clone()));
+        }
+        Ok(value)
+    }
 }
 
 fn check_time(deadline: Instant) -> Result<()> {
@@ -79,7 +118,13 @@ fn check_time(deadline: Instant) -> Result<()> {
     Ok(())
 }
 
-fn read_source(source: &Source, worktree: &Path, deadline: Instant) -> Result<Reading> {
+fn read_source(
+    batch: &mut Batch,
+    source: &Source,
+    worktree: &Path,
+    commit: &Value,
+    deadline: Instant,
+) -> Result<Reading> {
     check_time(deadline)?;
     let checked_path = |relative: &str| -> Result<_> {
         crate::project_ownership::validate_path(
@@ -94,7 +139,7 @@ fn read_source(source: &Source, worktree: &Path, deadline: Instant) -> Result<Re
             // The object delimiters occupy one byte beyond the per-field accounting.
             let mut size = 1;
             for (name, field) in fields {
-                let reading = read_source(field, worktree, deadline)?;
+                let reading = batch.collect(field, worktree, commit, deadline)?;
                 let Reading::Observed(value) = reading else {
                     return Ok(reading);
                 };
@@ -105,6 +150,9 @@ fn read_source(source: &Source, worktree: &Path, deadline: Instant) -> Result<Re
                 values.insert(name.clone(), value);
             }
             Ok(Reading::Observed(Value::Object(values)))
+        }
+        Source::AdbSession { serial } => {
+            adb::device_session(serial, deadline).map(Reading::Observed)
         }
         Source::AdbDevices => adb::inventory(SocketAddr::from(([127, 0, 0, 1], 5037)), deadline)
             .map(Reading::Observed),

@@ -823,7 +823,17 @@ pub fn worktree_content_tree(worktree: &Path) -> Result<String> {
     };
     if index.exists() {
         // Seeding from the real index keeps its stat cache: unchanged files are not re-hashed.
-        std::fs::copy(&index, &scratch).map_err(io)?;
+        // Preserve the Git racy-clean boundary. A fresh copy timestamp can
+        // hide a same-size edit made in the index timestamp's clock tick.
+        let mut source = std::fs::File::open(&index).map_err(io)?;
+        let modified = source.metadata().and_then(|m| m.modified()).map_err(io)?;
+        let mut target = std::fs::File::create_new(&scratch).map_err(io)?;
+        if let Err(e) =
+            std::io::copy(&mut source, &mut target).and_then(|_| target.set_modified(modified))
+        {
+            let _ = std::fs::remove_file(&scratch);
+            return Err(io(e));
+        }
     }
     let scratch_text = scratch.to_string_lossy().into_owned();
     let envs = [("GIT_INDEX_FILE", scratch_text.as_str())];

@@ -41,7 +41,7 @@ pub(super) fn recorded_wait(
     }
     Some(Diagnosis {
         summary: format!(
-            "{}. Restart the coordinator after restoring the condition.",
+            "{}. The supervisor will recheck these conditions. A manual start also rechecks them.",
             conditions.join("; ")
         ),
         task_ids: ids.keys().cloned().collect(),
@@ -179,6 +179,17 @@ impl Response {
             ));
         }
         let ids = bindings.register(root, config, &resume_checks)?;
+        // Do not wait for an operator restart after a successful diagnosis.
+        if resume_checks
+            .iter()
+            .any(|p| p.category == Category::TechnicalCondition)
+        {
+            if let Err(error) =
+                macc_core::coordinator::resume_check::replay_after_responses(root, config)
+            {
+                tracing::warn!(%error,"Deferred newly registered resume checks");
+            }
+        }
         route_registered(&mut diagnosis, incident, &resume_checks, ids);
         Ok(diagnosis)
     }
@@ -190,6 +201,7 @@ fn route_registered(
     resume_checks: &[Proposal],
     ids: Vec<String>,
 ) {
+    let global_constraints = diagnosis.external_prerequisites.len();
     let mut corrections = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for (proposal, id) in resume_checks.iter().zip(ids) {
@@ -199,7 +211,7 @@ fn route_registered(
         let note = match proposal.category {
             Category::TechnicalCondition => {
                 let note = format!(
-                    "{}: {}. Restart the coordinator to check {} and resume {} when ready ({}).",
+                    "{}: {}. MACC will check {} and resume {} when ready ({}).",
                     proposal.task_id, proposal.criterion, proposal.target, proposal.phase, id
                 );
                 let ids = diagnosis
@@ -252,14 +264,33 @@ fn route_registered(
         .all(|id| resume_checks.iter().any(|p| p.task_id == *id))
     {
         diagnosis.repairable = false;
-        diagnosis.restart_only =
-            !corrections.is_empty() && diagnosis.external_prerequisites.is_empty();
+        diagnosis.restart_only = !corrections.is_empty() && global_constraints == 0;
         if diagnosis.restart_only {
+            diagnosis
+                .external_prerequisites
+                .truncate(global_constraints);
+            diagnosis.related_task_ids.extend(
+                diagnosis
+                    .task_ids
+                    .iter()
+                    .filter(|id| !corrections.contains(id))
+                    .cloned(),
+            );
             diagnosis.task_ids = corrections;
         }
         diagnosis.requires_human = false;
         diagnosis.requires_human = !diagnosis.restart_only && !diagnosis.waiting_for_checks();
     } else {
+        // Per-task waits remain in the summary and registry. Pre-existing
+        // unscoped requirements still fence the remaining source repair.
+        diagnosis
+            .external_prerequisites
+            .truncate(global_constraints);
+        for p in resume_checks {
+            if !diagnosis.related_task_ids.contains(&p.task_id) {
+                diagnosis.related_task_ids.push(p.task_id.clone());
+            }
+        }
         diagnosis
             .task_ids
             .retain(|id| !resume_checks.iter().any(|p| p.task_id == *id));
@@ -418,4 +449,28 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn external_action_cannot_stop_an_independent_fix_or_be_requeued_with_it() {
+    let incident:Incident=serde_json::from_value(serde_json::json!({"id":"i","run_id":"run","epoch":1,"reason":"blocked","tasks":[{"id":"FIX","state":"changes_requested"},{"id":"DEVICE","state":"blocked"}],"recent_events":[]})).unwrap();
+    let mut diagnosis = Diagnosis {
+        task_ids: vec!["FIX".into(), "DEVICE".into()],
+        ..Default::default()
+    };
+    let checks:Vec<Proposal>=serde_json::from_value(serde_json::json!([
+        {"task_id":"FIX","phase":"fix","category":"review_correction","criterion":"Fix","target":"worker"},
+        {"task_id":"DEVICE","phase":"dev","category":"external_action","criterion":"Unlock","target":"phone"}
+    ])).unwrap();
+    route_registered(
+        &mut diagnosis,
+        &incident,
+        &checks,
+        vec!["one".into(), "two".into()],
+    );
+    assert_eq!(diagnosis.task_ids, ["FIX"]);
+    assert_eq!(diagnosis.related_task_ids, ["DEVICE"]);
+    assert!(diagnosis.restart_only);
+    assert!(!diagnosis.requires_human);
+    assert!(diagnosis.summary.contains("Unlock"));
 }

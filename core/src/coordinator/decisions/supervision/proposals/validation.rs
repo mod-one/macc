@@ -8,6 +8,17 @@ pub(super) fn validate_proposal(
     proposal: &SupervisorResponseProposal,
 ) -> crate::Result<()> {
     use SupervisorResponseAction::*;
+    if let Some(check) = &proposal.verification {
+        if proposal.action != KeepBlocked
+            || source.request.kind != "intervention"
+            || source.request.intervention.is_none()
+        {
+            return Err(error(
+                "Only an unresolved intervention accepts a readiness check",
+            ));
+        }
+        check.validate()?;
+    }
     let protected = matches!(
         source.request.kind.as_str(),
         "intervention" | "approval" | "authorization"

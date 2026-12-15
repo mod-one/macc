@@ -1,3 +1,4 @@
+pub(super) mod protocol;
 use super::{store::*, *};
 use rusqlite::{OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
@@ -640,10 +641,10 @@ impl Store {
             receipt.completion_status = "planning_only".into();
             verification_error=Some("DM_STALE: this was a decision-planning invocation, not implementation. Preserve work; the coordinator must re-dispatch with the applied graph.".into());
         }
+        let mut duplicate = false;
         for line in output.lines() {
             if let Some(value) = line.trim().strip_prefix("MACC_DECISION_COMPLIANCE:") {
-                let checks: std::collections::BTreeMap<String, Compliance> =
-                    serde_json::from_str(value.trim()).map_err(|e| error(e.to_string()))?;
+                let checks = protocol::parse(value.trim()).map_err(|e| error(e.to_string()))?;
                 for (id, check) in checks {
                     if !matches!(
                         check.status.as_str(),
@@ -654,15 +655,37 @@ impl Store {
                             "Compliance needs a recognized status and concrete evidence",
                         ));
                     }
-                    receipt.compliance.insert(id, check);
+                    duplicate |= receipt.compliance.insert(id, check).is_some();
                 }
             }
         }
+        let mut repair = None;
         if phase == "review" {
-            // A complete negative review is a completed objection, never an
-            // approval. Missing/uncertain evidence and stale contexts still fail.
-            let negative = crate::coordinator::runtime::parse_review_verdict(output)
-                == Some(crate::coordinator::engine::ReviewVerdict::ChangesRequested)
+            use crate::coordinator::engine::ReviewVerdict;
+            let verdict = crate::coordinator::runtime::parse_review_verdict(output);
+            if verification_error.is_none() {
+                repair = protocol::repair(
+                    &context.bindings,
+                    &mut receipt.compliance,
+                    duplicate,
+                    verdict == Some(ReviewVerdict::ChangesRequested),
+                );
+                if let Some(problem) = repair.as_ref().filter(|v| v["repaired"].is_null()) {
+                    receipt.completion_status = "compliance_failed".into();
+                    verification_error=Some(format!("DM_COMPLIANCE: Invalid or duplicate decision identifiers. Repair the compliance envelope for attempt {attempt} using its original evidence, without another review. {problem}"));
+                }
+            }
+            // An explicit binding failure overrides a contradictory OK, never
+            // the reverse. Missing verdicts and uncertain findings stay closed.
+            let negative = (verdict == Some(ReviewVerdict::ChangesRequested)
+                || (verdict == Some(ReviewVerdict::Ok)
+                    && context.bindings.iter().any(|b| {
+                        !b.resolution.as_ref().is_some_and(|r| r.advisory)
+                            && receipt
+                                .compliance
+                                .get(&b.id)
+                                .is_some_and(|c| c.status == "fail")
+                    })))
                 && context.bindings.iter().all(|binding| {
                     binding.resolution.as_ref().is_some_and(|r| r.advisory)
                         || receipt
@@ -703,6 +726,14 @@ impl Store {
             "UPDATE contexts SET receipt=?4 WHERE plan_id=?1 AND attempt_id=?2 AND phase=?3",
             rusqlite::params![plan, attempt, phase, encode(&receipt)?],
         ))?;
+        if let Some(details) = repair {
+            event(
+                &tx,
+                plan,
+                "task.review.protocol_repair_requested",
+                &json!({"task":context.task_id,"attempt":attempt,"details":details}),
+            )?;
+        }
         event(
             &tx,
             plan,

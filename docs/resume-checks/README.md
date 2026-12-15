@@ -15,7 +15,7 @@ A successful readiness check resumes the task's work. For example, Android measu
 
 The supervisor can include a `resume_checks` array in its diagnosis. Each item names the task, phase (`dev`, `test`, `review`, `fix` or `merge`), category, target and exact criterion. A native intervention also requires its decision ID and version. A technical item includes a verifier with `source` and `script`. Other categories omit the verifier. The supervisor generates each script for the incident without requiring the operator to register a command.
 
-MACC stores the complete dossier under `.macc/state/resume-checks/`. The registry references its SHA-256 ID. The dossier binds the script digest, PRD contract, error and attempt, candidate commit, worker assignment and decision version when applicable. An altered dossier, decision, phase or candidate leaves the task blocked. Checks run once at startup for the active PRD, before dispatch. Opening the TUI or refreshing status reads the recorded result.
+MACC stores the complete dossier under `.macc/state/resume-checks/`. The registry references its SHA-256 ID. The dossier binds the script digest, PRD contract, error and attempt, candidate commit, worker assignment and decision version when applicable. An altered dossier, decision, phase or candidate leaves the task blocked. Checks run before dispatch on the active PRD. While the coordinator is stopped on a blockage or failure, the supervisor also replays checks after processing an operator response and periodically while waiting. The normal queue wake rules, manual stops and automatic restart policy still apply. Opening the TUI or refreshing status reads the recorded result.
 
 ## Writing a check
 
@@ -47,3 +47,16 @@ For example, a dataset import can wait for an exact binary export and the releas
 The supervisor chooses the fields and writes the query for each incident. Field names contain 1–64 ASCII letters, digits or underscores. Groups use a single deadline and a 128 KiB limit on their combined JSON. Each field is a single observation. A live system outside the supported inputs can publish evidence to the retained working directory. When it cannot provide observable evidence, its access or action stays pending.
 
 The examples are executed by the regression tests. The [device check](adb.sql) matches the reserved serial and requires an authorized transport. The [CI check](ci.sql) requires a passing result for the candidate commit and target environment, finished within the last hour.
+
+
+## Supervised responses and shared observations
+
+For a task intervention, a supervisor can return `keep_blocked` with an optional `verification` containing `target` and `verifier`. MACC binds this to the existing criterion and records the operator response separately. A reply alone supplies no independent evidence. Existing technical checks are reused only when the answered version, policy and retained candidate still match. Within one replay, identical raw observations may be reused for up to three seconds. Each task still validates its own bindings and runs its own query. File readings are isolated by worktree and commit.
+
+Use `{"kind":"adb_session","serial":"reserved-serial"}` with the [unlock check](adb-session.sql) when authorized transport alone is insufficient. The observation includes the current user’s lock state and the foreground package when known. A test that requires a particular foreground package must check that too.
+
+## Review protocol
+
+MACC records unknown or duplicate identifiers against the original review attempt. A negative finding with one unambiguously shortened UUID (one or two missing characters) can be reattached to its binding on a changes-requested verdict. MACC never reconstructs a passing result. Ambiguous identifiers and missing evidence require protocol reconciliation. Human review requests retain their governance requirements.
+
+A concrete noncompliance on a complete acknowledged review overrides a contradictory OK. The requested fix may run after the last review slot. The fix does not authorize another review or replace a mandatory publication verdict.

@@ -706,6 +706,14 @@ fn revoked_evidence_disclosure_cannot_be_rolled_back_to_an_earlier_valid_permiss
 
 #[test]
 fn resume_check_observes_intervention_and_restores_only_retained_fix() {
+    check_intervention(false, false);
+}
+#[test]
+fn answered_intervention_replays_prior_or_supervisor_supplied_check() {
+    check_intervention(true, false);
+    check_intervention(true, true);
+}
+fn check_intervention(answer: bool, supply: bool) {
     use crate::coordinator::{delivery_evidence, resume_check as checks, state};
     let (tmp, mut store, plan, mut registry, policy) = fixture();
     let root = tmp.path();
@@ -778,7 +786,62 @@ fn resume_check_observes_intervention_and_restores_only_retained_fix() {
     let mut wrong_revision = dossier.clone();
     wrong_revision.decision.as_mut().unwrap().version += 1;
     assert!(diagnosed.register(root, cfg, &[wrong_revision]).is_err());
-    diagnosed.register(root, cfg, &[dossier]).unwrap();
+    let mut original = dossier.clone();
+    if supply {
+        original.category = checks::Category::ExternalAction;
+        original.verifier = None;
+    }
+    diagnosed.register(root, cfg, &[original]).unwrap();
+    let mut observed_version = d.version;
+    if answer {
+        store
+            .answer_details(
+                &d.id,
+                d.version,
+                &AnswerInput {
+                    text: "The requested device is available again".into(),
+                    response_mode: Some(AnswerMode::Custom),
+                    ..Default::default()
+                },
+                "Human",
+                &policy,
+            )
+            .unwrap();
+        let ctx = store
+            .claim_supervisor_response("supervisor")
+            .unwrap()
+            .unwrap();
+        store
+            .record_supervisor_delivery(&ctx.job.id, "supervisor", "digest")
+            .unwrap();
+        let proposal = SupervisorResponseProposal {
+            acknowledgement: ctx.digest,
+            interpretation:
+                "Verify availability on the exact runner before resuming the retained fix".into(),
+            action: SupervisorResponseAction::KeepBlocked,
+            verification: supply.then(|| checks::ResponseCheck {
+                target: dossier.target,
+                verifier: dossier.verifier.unwrap(),
+            }),
+            patch: None,
+            configuration: None,
+            deferred_verifications: vec![],
+            clarification: None,
+        };
+        store
+            .complete_supervisor_response(&ctx.job.id, "supervisor", &proposal)
+            .unwrap();
+        let wait = store.decision(&d.id).unwrap();
+        assert_eq!(wait.status, "blocked_external");
+        observed_version = wait.version;
+        if supply {
+            checks::request_replay(&crate::ProjectPaths::from_root(root)).unwrap();
+            checks::consume_replay(root, graph).unwrap();
+        } else {
+            checks::replay_after_responses(root, cfg).unwrap();
+        }
+        assert_eq!(store.decision(&d.id).unwrap().status, "blocked_external");
+    }
     std::fs::create_dir_all(worker.join("reports")).unwrap();
     std::fs::write(
         worker.join("reports/devices.json"),
@@ -805,7 +868,7 @@ fn resume_check_observes_intervention_and_restores_only_retained_fix() {
     assert!(t.task_runtime.gate_verdict.is_none());
     let resolution = store.decision(&d.id).unwrap().resolution.unwrap();
     assert_eq!(resolution.origin, "resume_verifier");
-    assert_eq!(resolution.answered_version, Some(d.version));
+    assert_eq!(resolution.answered_version, Some(observed_version));
     assert!(resolution.fields.is_empty());
     store.verify().unwrap();
 }

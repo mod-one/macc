@@ -4,6 +4,8 @@ mod approvals;
 mod backup;
 pub use backup::*;
 mod compliance;
+mod correction;
+pub(crate) use correction::recover_objection;
 mod context;
 mod repair_context;
 pub use compliance::{

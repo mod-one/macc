@@ -377,7 +377,11 @@ impl Store {
             // complementary investigation budget before it can supply evidence.
             report.rounds = rounds.max(1);
             let status = if d.request.kind == "intervention" {
-                if policy.human_question_min_risk == Consultation::NeverAsk {
+                // A reconciled reply still needs observation. A routine sync
+                // must not invalidate its version just to change the label.
+                if policy.human_question_min_risk == Consultation::NeverAsk
+                    || self.observation_response(&d)?.is_some()
+                {
                     "blocked_external"
                 } else {
                     "pending_human"

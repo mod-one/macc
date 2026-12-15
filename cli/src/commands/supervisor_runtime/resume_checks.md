@@ -49,3 +49,11 @@ current bound source and candidate; stale packets require a fresh diagnosis.
 MACC retains the exact diagnosis response before parsing or binding proposals.
 Invalid proposals do not discard the diagnosis and cannot authorize repair or
 release; the response and validation error remain in the incident log directory.
+
+For a local Android session use {"kind":"adb_session","serial":"exact serial"}
+as a top-level source. It yields serial, state ("device" or "unavailable"),
+and on connection locked (boolean) and foreground (package). Require an
+unlocked current user and the exact package when relevant. Connectivity alone
+does not establish an unlocked session. Propose technical_condition even when
+a person performs the action if the resulting state can be observed. MACC
+replays observations after supervised replies as well as at startup.

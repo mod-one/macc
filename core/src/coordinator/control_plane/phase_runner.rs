@@ -675,7 +675,7 @@ impl coordinator_runtime::PhaseExecutor for NativePhaseExecutor<'_> {
                     out.status,
                 ),
             );
-            let (mut evidence, response) =
+            let (mut evidence, mut response) =
                 crate::coordinator::phase_evidence::PhaseEvidence::capture(
                     self.repo_root,
                     task_id,
@@ -720,13 +720,22 @@ impl coordinator_runtime::PhaseExecutor for NativePhaseExecutor<'_> {
                 if let Some((context, _)) = &decision_context {
                     let mut store = crate::coordinator::decisions::Store::open(self.repo_root)?;
                     let policy = crate::coordinator::decisions::policy(self.repo_root)?;
-                    if let Err(error) = store.complete(
+                    let completed = store.complete(
                         &context.plan_id,
                         &decision_attempt,
                         mode,
                         &response,
                         &policy,
-                    ) {
+                    );
+                    if mode == "review"
+                        && completed
+                            .as_ref()
+                            .is_ok_and(|r| r.completion_status == "changes_requested")
+                    {
+                        // Preserve the original evidence. Only project the stricter verdict to the FSM.
+                        response = "REVIEW_VERDICT: CHANGES_REQUESTED".into();
+                    }
+                    if let Err(error) = completed {
                         // Freshness is computed by the native store, not from
                         // a marker claimed in model output.
                         if store

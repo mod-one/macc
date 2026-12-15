@@ -27,3 +27,40 @@ pub(super) fn attach(
     *registry = tasks.to_value()?;
     Ok(())
 }
+
+/// Supply the fix with the exact native objections even on a new tool session.
+pub(super) fn handoff(
+    root: &std::path::Path,
+    registry: &mut serde_json::Value,
+    task_id: &str,
+) -> Result<()> {
+    let mut tasks = TaskRegistry::from_value(registry)?;
+    let Some(task) = tasks.find_task_mut(task_id) else {
+        return Ok(());
+    };
+    let Some(pin) = task.task_runtime.extra.get("decision_context") else {
+        return Ok(());
+    };
+    let (Some(plan), Some(attempt)) = (pin["plan_id"].as_str(), pin["attempt_id"].as_str()) else {
+        return Ok(());
+    };
+    let store = decisions::Store::open(root)?;
+    let Some(receipt) = store.review_receipt(plan, attempt)? else {
+        return Ok(());
+    };
+    if receipt.completion_status == "changes_requested" && pin["digest"] == receipt.context_digest {
+        let failures: std::collections::BTreeMap<_, _> = receipt
+            .compliance
+            .into_iter()
+            .filter(|(_, c)| c.status == "fail")
+            .collect();
+        if !failures.is_empty() {
+            task.task_runtime.extra.insert(
+                "review_objections".into(),
+                serde_json::json!({"attempt":attempt,"findings":failures}),
+            );
+            *registry = tasks.to_value()?;
+        }
+    }
+    Ok(())
+}

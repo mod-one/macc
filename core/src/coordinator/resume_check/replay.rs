@@ -1,3 +1,4 @@
+use super::observations::Batch;
 use super::{
     binding, error, observations, packets, verifier, Category, CheckRef, Outcome, Packet, Status,
 };
@@ -57,6 +58,7 @@ pub fn waiting_checks<'a>(root: &Path, prd: &Path, task: &'a Task) -> Option<&'a
 }
 
 fn observe(
+    batch: &mut Batch,
     root: &Path,
     task: &Task,
     packet: &Packet,
@@ -70,7 +72,7 @@ fn observe(
     let candidate = binding::candidate(root, task)?;
     let commit = &packet.binding["commit"];
     let deadline = Instant::now() + Duration::from_secs(3);
-    let observation = match observations::collect(&v.source, &candidate, deadline)? {
+    let observation = match batch.collect(&v.source, &candidate, commit, deadline)? {
         observations::Reading::Observed(observation) => observation,
         observations::Reading::Missing(path) => {
             return Ok(Outcome {
@@ -90,7 +92,13 @@ fn observe(
     )
 }
 
-fn observe_all(root: &Path, task: &Task, packets: &[Packet], refs: &mut [CheckRef]) -> bool {
+fn observe_all(
+    batch: &mut Batch,
+    root: &Path,
+    task: &Task,
+    packets: &[Packet],
+    refs: &mut [CheckRef],
+) -> bool {
     let mut ready = true;
     for (packet, reference) in packets.iter().zip(refs) {
         if reference.category != Category::TechnicalCondition {
@@ -99,7 +107,7 @@ fn observe_all(root: &Path, task: &Task, packets: &[Packet], refs: &mut [CheckRe
             continue;
         }
         reference.observation_sha256 = None;
-        let outcome = observe(root, task, packet, &mut reference.observation_sha256)
+        let outcome = observe(batch, root, task, packet, &mut reference.observation_sha256)
             .unwrap_or_else(|e| Outcome {
                 status: Status::Error,
                 detail: e.to_string(),
@@ -112,6 +120,7 @@ fn observe_all(root: &Path, task: &Task, packets: &[Packet], refs: &mut [CheckRe
 }
 
 fn check_task(
+    batch: &mut Batch,
     root: &Path,
     prd: &Path,
     config: Option<&CoordinatorConfig>,
@@ -126,7 +135,7 @@ fn check_task(
         task,
         &packets.iter().map(|p| &p.proposal).collect::<Vec<_>>(),
     )?;
-    if !observe_all(root, task, &packets, refs) {
+    if !observe_all(batch, root, task, &packets, refs) {
         return Ok(false);
     }
     // Stage recovery in a copy. A failed reconciliation keeps the original task blocked.
@@ -162,7 +171,7 @@ fn check_task(
             for packet in &packets {
                 verify_binding(root, prd, &next, packet)?;
             }
-            if !observe_all(root, &next, &packets, refs) {
+            if !observe_all(&mut Batch::default(), root, &next, &packets, refs) {
                 return Ok(false);
             }
             next.task_runtime.extra.insert(
@@ -245,20 +254,40 @@ pub fn replay_at_startup(
     let args = packets::storage_args(config, env);
     let original = state::coordinator_state_registry_load(root, &args)?;
     let mut registry = TaskRegistry::from_value(&original)?;
+    let mut batch = Batch::default();
     let mut checked = false;
     let mut released = false;
     for task in &mut registry.tasks {
         if task.state != "blocked" {
             continue;
         }
-        let mut references = task.task_runtime.resume_checks.clone();
+        match dm::recover_objection(root, task) {
+            Ok(true) => {
+                checked = true;
+                released = true;
+                continue;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(task=%task.id,error=%e,"Cannot restore retained review objection");
+                continue;
+            }
+        }
+        let mut references = match super::response::refresh(root, prd, task) {
+            Ok(Some(refs)) => refs,
+            Ok(None) => task.task_runtime.resume_checks.clone(),
+            Err(e) => {
+                tracing::warn!(task=%task.id,error=%e,"Cannot refresh supervised prerequisite");
+                continue;
+            }
+        };
         if !references
             .iter()
             .any(|r| r.category == Category::TechnicalCondition)
         {
             continue;
         }
-        match check_task(root, prd, config, task, &mut references) {
+        match check_task(&mut batch, root, prd, config, task, &mut references) {
             Ok(ready) => released |= ready,
             Err(error) => {
                 for reference in &mut references {
@@ -278,6 +307,15 @@ pub fn replay_at_startup(
             let Some(outcome) = &reference.last else {
                 continue;
             };
+            if outcome.status != Status::Ready
+                && task.task_runtime.resume_checks.iter().any(|old| {
+                    old.id == reference.id
+                        && old.last == reference.last
+                        && old.observation_sha256 == reference.observation_sha256
+                })
+            {
+                continue;
+            }
             helpers::append_coordinator_event_with_severity(
                 root,
                 "resume_check",
@@ -303,7 +341,16 @@ pub fn replay_at_startup(
         task.task_runtime.resume_checks = references;
     }
     if checked {
-        if state::coordinator_state_registry_load(root, &args)? != original {
+        // SQLite synthesizes a read timestamp for legacy snapshots. Crossing
+        // a second during observation does not constitute a registry edit.
+        let mut current = state::coordinator_state_registry_load(root, &args)?;
+        let mut original = original;
+        for value in [&mut current, &mut original] {
+            if let Some(fields) = value.as_object_mut() {
+                fields.remove("updated_at");
+            }
+        }
+        if current != original {
             return Err(error("The task registry changed during replay. Restart to check the current block and phase"));
         }
         state::coordinator_state_registry_save(root, &args, &registry.to_value()?)?;
@@ -315,4 +362,34 @@ pub fn replay_at_startup(
         state::coordinator_state_registry_save(root, &args, &registry.to_value()?)?;
     }
     Ok(())
+}
+
+#[test]
+fn shared_reading_is_confined_to_candidate_and_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = super::Source::TextFile {
+        path: "report.txt".into(),
+    };
+    let file = dir.path().join("report.txt");
+    let read = |batch: &mut Batch, commit: &str| {
+        let observations::Reading::Observed(v) = batch
+            .collect(
+                &source,
+                dir.path(),
+                &json!(commit),
+                Instant::now() + Duration::from_secs(3),
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        v
+    };
+    let mut batch = Batch::default();
+    std::fs::write(&file, "first").unwrap();
+    assert_eq!(read(&mut batch, "a"), "first");
+    std::fs::write(&file, "next").unwrap();
+    assert_eq!(read(&mut batch, "a"), "first");
+    assert_eq!(read(&mut batch, "b"), "next");
+    assert_eq!(read(&mut Batch::default(), "a"), "next");
 }

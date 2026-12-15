@@ -266,6 +266,7 @@ impl Fixture {
         let response = &self.response;
         let plan = &self.plan;
         let proposal = dm::SupervisorResponseProposal {
+            verification: None,
             acknowledgement:response.digest.clone(),interpretation:"Revised notes retain qualification obligations".into(),
             action:dm::SupervisorResponseAction::Replan, configuration:None,deferred_verifications:vec![],clarification:None,
             patch:Some(dm::Patch {plan_id:plan.id.clone(),base_graph_version:plan.graph_version,idempotency_key:response.job.id.clone(),

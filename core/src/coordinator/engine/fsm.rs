@@ -835,6 +835,7 @@ pub(crate) fn apply_phase_success_typed(
     runtime.set_status(RuntimeStatus::PhaseDone);
     runtime.current_phase = Some(transition.runtime_phase.to_string());
     if transition.mode == "fix" {
+        runtime.extra.remove("review_objections");
         if runtime
             .extra
             .remove("compliance_correction_pending")
@@ -891,6 +892,7 @@ pub(crate) fn apply_review_phase_success_typed(
     runtime.pid = None;
     runtime.delayed_until = None;
     let refresh = runtime.extra.remove("review_refresh_required").is_some();
+    runtime.extra.remove("review_objections");
     let compliance = runtime.extra.remove("compliance_review_required").is_some();
     runtime.record_review_verdict(verdict == ReviewVerdict::Ok);
     if verdict == ReviewVerdict::ChangesRequested

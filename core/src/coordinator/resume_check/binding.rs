@@ -8,8 +8,16 @@ use crate::Result;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-pub(super) fn candidate(root: &Path, task: &Task) -> Result<PathBuf> {
-    let Some(path) = task.worktree_path().map(Path::new) else {
+pub(in crate::coordinator) fn candidate(root: &Path, task: &Task) -> Result<PathBuf> {
+    let historical =
+        task.worktree_path().is_none() && phase_diagnostics::decision_wait_id(task).is_some();
+    let rt = &task.task_runtime;
+    let (path, branch) = if historical {
+        (rt.last_worktree_path.as_deref(), rt.last_branch.as_deref())
+    } else {
+        (task.worktree_path(), task.branch())
+    };
+    let Some(path) = path.map(Path::new) else {
         if task.task_runtime.last_worktree_path.is_some() || task.task_runtime.last_branch.is_some()
         {
             return Err(error("Retained worker assignment must be reconciled first"));
@@ -23,8 +31,8 @@ pub(super) fn candidate(root: &Path, task: &Task) -> Result<PathBuf> {
             != crate::git::git_common_dir(root)?
                 .canonicalize()
                 .map_err(error)?
-        || task.branch().is_none()
-        || crate::git::current_branch_name(path).ok().as_deref() != task.branch()
+        || branch.is_none()
+        || crate::git::current_branch_name(path).ok().as_deref() != branch
     {
         return Err(error("Retained worker no longer owns its branch"));
     }

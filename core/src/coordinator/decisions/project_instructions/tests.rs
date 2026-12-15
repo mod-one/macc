@@ -52,6 +52,7 @@ pub(super) fn answer(store: &mut Store, p: &Policy, d: &Decision) -> Decision {
 
 pub(super) fn proposal(context: &SupervisorResponseContext) -> SupervisorResponseProposal {
     SupervisorResponseProposal {
+        verification: None,
         acknowledgement: context.digest.clone(),
         interpretation: "Current contract already preserves required verification".into(),
         action: SupervisorResponseAction::Context,

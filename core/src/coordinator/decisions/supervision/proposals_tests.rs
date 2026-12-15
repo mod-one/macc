@@ -27,6 +27,7 @@ fn proposal(
     action: SupervisorResponseAction,
 ) -> SupervisorResponseProposal {
     SupervisorResponseProposal {
+        verification: None,
         acknowledgement: context.digest.clone(),
         interpretation:
             "Preserve the user's exact instruction and revise only the implementation notes".into(),

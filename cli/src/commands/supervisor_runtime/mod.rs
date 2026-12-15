@@ -20,6 +20,7 @@ mod responses;
 mod restart_observation;
 mod resume_checks;
 mod review_protocol_recovery;
+mod scope;
 mod scoped_prd_recovery;
 mod shutdown;
 mod task_requeue;
@@ -100,6 +101,8 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
     let mut stall_observation = None;
     let mut publication_incident = None;
     let response_owner = responses::owner();
+    let mut replay_pending = true;
+    let mut replay_at = std::time::Instant::now();
     loop {
         // Response reconciliation precedes wake/replay and does not require an incident.
         let response_processed = match responses::process_one(&paths, &response_owner).await {
@@ -149,7 +152,27 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
             matches!(r.status.as_str(), "running" | "draining")
                 && macc_core::coordinator::helpers::is_pid_running(r.pid)
         });
+        replay_pending |= response_processed;
+        if running && response_processed {
+            if let Err(error) = macc_core::coordinator::resume_check::request_replay(&paths) {
+                tracing::warn!(%error,"Cannot notify live coordinator of supervised reply");
+            }
+        }
         if !running {
+            if (replay_pending || std::time::Instant::now() >= replay_at)
+                && run
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.status.as_str(), "blocked" | "failed" | "crashed"))
+            {
+                replay_pending = false;
+                replay_at = std::time::Instant::now() + Duration::from_secs(60);
+                if let Err(error) = macc_core::coordinator::resume_check::replay_after_responses(
+                    &paths.root,
+                    canonical.automation.coordinator.as_ref(),
+                ) {
+                    tracing::warn!(%error,"Deferred supervisor resume checks");
+                }
+            }
             match macc_core::prd_queue::recovery::wake_after_decision(&paths.root) {
                 Ok(Some(message)) => {
                     tracing::info!(%message, "Decision wake");

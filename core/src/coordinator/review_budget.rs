@@ -67,9 +67,14 @@ impl ReviewUsage {
         message.push_str(match self.state {
             ReviewState::AwaitingVerdict => " · no verdict recorded for this attempt",
             ReviewState::Approved => " · review approved",
-            ReviewState::ChangesRequested => " · changes requested",
+            ReviewState::ChangesRequested => " · changes requested · correction eligible",
             ReviewState::Corrected => " · no review verdict for the corrected revision",
         });
+        if self.state != ReviewState::Approved
+            && self.limit.is_some_and(|limit| self.started >= limit)
+        {
+            message.push_str(" · review budget exhausted");
+        }
         message
     }
 }
@@ -166,7 +171,7 @@ fn exhausted_reason(task: &Task, limit: usize) -> String {
         format!("; {reserved} reserved before interruption")
     };
     let reason = if task.workflow_state() == Some(WorkflowState::ChangesRequested) {
-        "the requested correction is outstanding"
+        "the requested correction remains eligible without another review"
     } else if task
         .task_runtime
         .review_usage
@@ -177,7 +182,7 @@ fn exhausted_reason(task: &Task, limit: usize) -> String {
     } else {
         "a current independent review is required for publication"
     };
-    format!("Review limit reached ({used}/{limit} review slots used{uncertainty}{corrections}): {reason}. Work retained. Increase max_review_cycles to resume.")
+    format!("Review limit reached ({used}/{limit} review slots used{uncertainty}{corrections}): {reason}. Work retained. No further review will start under this limit. Increase max_review_cycles to resume review.")
 }
 
 /// The caller persists this reservation before starting the reviewer. An interrupted

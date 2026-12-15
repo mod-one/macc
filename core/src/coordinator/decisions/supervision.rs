@@ -139,6 +139,8 @@ pub struct DeferredVerification {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SupervisorResponseProposal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<crate::coordinator::resume_check::ResponseCheck>,
     pub acknowledgement: String,
     pub interpretation: String,
     pub action: SupervisorResponseAction,

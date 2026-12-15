@@ -242,6 +242,19 @@ impl PendingDecision {
         )
     }
     pub(super) fn record_binding(&self, runtime: &mut crate::coordinator::model::TaskRuntime) {
+        // Preserve the exact performer prerequisite when the same decision
+        // changes presentation (pending, supervisor processing, external).
+        let retained_reason = runtime
+            .extra
+            .get("decision_wait")
+            .and_then(serde_json::Value::as_str)
+            == Some(self.id.as_str())
+            && runtime.last_error_origin.as_deref() == Some("precondition")
+            && runtime
+                .extra
+                .get("decision_wait_reason")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|r| runtime.unmet_preconditions.iter().any(|c| c == r));
         runtime.extra.remove("checkpoint_previous_decision");
         runtime
             .extra
@@ -261,10 +274,12 @@ impl PendingDecision {
         } else {
             runtime.extra.remove("decision_wait_action");
         }
-        runtime.extra.insert(
-            "decision_wait_reason".into(),
-            serde_json::json!(self.reason()),
-        );
+        if !retained_reason {
+            runtime.extra.insert(
+                "decision_wait_reason".into(),
+                serde_json::json!(self.reason()),
+            );
+        }
     }
     pub fn apply(&self, runtime: &mut crate::coordinator::model::TaskRuntime) {
         self.record_binding(runtime);

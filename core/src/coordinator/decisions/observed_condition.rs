@@ -3,6 +3,35 @@ use super::{store::*, *};
 use serde_json::json;
 
 impl Store {
+    // A reconciled custom reply can request a new observation. It is never
+    // itself the evidence, and cannot authorize a different decision version.
+    pub(crate) fn observation_response(
+        &self,
+        d: &Decision,
+    ) -> crate::Result<Option<SupervisedResponse>> {
+        if d.status != "blocked_external"
+            || d.request.kind != "intervention"
+            || d.resolution.is_none()
+        {
+            return Ok(None);
+        }
+        let policy = digest(&policy(&self.root)?);
+        Ok(self.supervisor_responses()?.into_iter().find(|job| {
+            job.decision_id == d.id
+                && job.plan_id == d.plan_id
+                && job.answer_version.checked_add(1) == Some(d.version)
+                && job.status == "no_change"
+                && job.acknowledged_at.is_some()
+                && job.policy_digest == policy
+                && job.original.resolution == d.resolution
+                && job.original.request == d.request
+                && job
+                    .proposal
+                    .as_ref()
+                    .is_some_and(|p| p.action == SupervisorResponseAction::KeepBlocked)
+        }))
+    }
+
     pub(crate) fn check_observable_intervention(
         &self,
         d: &Decision,
@@ -17,7 +46,7 @@ impl Store {
             || r.scope != "task"
             || !matches!(d.status.as_str(), "blocked_external" | "pending_human")
             || d.requires_human_renewal
-            || d.resolution.is_some()
+            || (d.resolution.is_some() && self.observation_response(d)?.is_none())
             || r.has_effects()
             || r.operation_spec.is_some()
             || r.operation_id.is_some()
@@ -79,6 +108,7 @@ impl Store {
         let tx = sql(self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate))?;
+        let operator_response = d.resolution.take();
         d.status = "resolved".into();
         d.version += 1;
         d.resolution = Some(Resolution {
@@ -112,7 +142,7 @@ impl Store {
             &tx,
             &plan.id,
             "decision.condition_observed",
-            &json!({"check":check,"decision":d}),
+            &json!({"check":check,"decision":d,"operator_response":operator_response}),
         )?;
         sql(tx.commit())
     }

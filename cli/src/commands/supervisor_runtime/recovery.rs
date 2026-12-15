@@ -66,6 +66,63 @@ pub(super) async fn intervene(
     if let Some(candidate) = Candidate::for_incident(&paths.root, &report.incident)? {
         return deliver(paths, canonical, report, &progress, lock, candidate).await;
     }
+    let deferred = super::scope::separate(&mut report.incident);
+    if !deferred.is_empty() {
+        write_json(
+            &dir.join("deferred-roots.json"),
+            &json!({"waiting":deferred,"active":report.incident.tasks.iter().map(|t|&t.id).collect::<Vec<_>>()}),
+        )?;
+        if report.diagnosis.as_ref().is_some_and(|d| {
+            d.task_ids.iter().any(|id| deferred.contains(id)) || d.task_ids.is_empty()
+        }) {
+            report.diagnosis = None;
+        }
+    }
+    let fixes: Vec<_> = report
+        .incident
+        .tasks
+        .iter()
+        .filter(|t| {
+            t.state == "changes_requested"
+                && !super::scope::waiting(t)
+                && incident::repair_candidate(t)
+        })
+        .map(|t| t.id.clone())
+        .collect();
+    if !fixes.is_empty() && restart_allowed && config.auto_restart && config.repair_enabled {
+        report.detail = format!(
+            "Resuming requested corrections without dispatching another review: {}",
+            fixes.join(", ")
+        );
+        return restart_only(paths, canonical, report, lock, &progress, &fixes).await;
+    }
+    if !report.incident.tasks.is_empty()
+        && report
+            .incident
+            .tasks
+            .iter()
+            .all(|t| t.task_runtime.last_error_origin.as_deref() == Some("review_budget"))
+    {
+        let limit = canonical
+            .automation
+            .coordinator
+            .as_ref()
+            .and_then(|cfg| cfg.max_review_cycles);
+        let mut reasons = vec![];
+        let mut available = vec![];
+        for task in &report.incident.tasks {
+            match macc_core::coordinator::review_budget::ensure_review_available(task, limit) {
+                Ok(()) => available.push(task.id.clone()),
+                Err(reason) => reasons.push(format!("{}: {reason}", task.id)),
+            }
+        }
+        if !available.is_empty() && restart_allowed && config.auto_restart {
+            return restart_only(paths, canonical, report, lock, &progress, &available).await;
+        }
+        if available.is_empty() {
+            return Err(MaccError::Validation(reasons.join("\n")));
+        }
+    }
     let publications = macc_core::coordinator::decisions::recover_target_publications(&paths.root)?;
     let mut candidates = report
         .incident
@@ -264,6 +321,11 @@ pub(super) async fn intervene(
         }
         result?
     };
+    for id in deferred {
+        if !diagnosis.related_task_ids.contains(&id) {
+            diagnosis.related_task_ids.push(id)
+        }
+    }
     super::policy::enrich(
         &mut diagnosis,
         &report.incident,

@@ -13,54 +13,6 @@ fn eligible(task: &Task) -> bool {
 fn changed_or_requested(trigger: &Value) -> bool {
     trigger["runtime_updated"] == true || trigger["reason"] == "explicit_retry"
 }
-/// Legacy MACC classified complete negative compliance as E903. A runtime
-/// update may issue a fresh review, never turn its old objection into a pass.
-fn negative_receipt(paths: &ProjectPaths, task: &Task) -> Result<bool> {
-    if !incident::repair_candidate(task)
-        || task.task_runtime.current_phase.as_deref() != Some("review")
-        || task.task_runtime.last_error_code.as_deref() != Some("E903")
-        || task.task_runtime.last_error_origin.as_deref() != Some("decisions")
-        || task.worktree_path().is_none()
-        || task.task_runtime.pid.is_some()
-    {
-        return Ok(false);
-    }
-    let Some(pin) = task.task_runtime.extra.get("decision_context") else {
-        return Ok(false);
-    };
-    let (store, plan) = decisions::active_plan(&paths.root)?;
-    if pin["plan_id"] != plan.id || pin["phase"] != "review" {
-        return Ok(false);
-    }
-    let Some(attempt) = pin["attempt_id"].as_str() else {
-        return Ok(false);
-    };
-    let context = store.read_context(&plan.id, attempt, "review")?;
-    if context.task_id != task.id || pin["digest"] != context.context_digest {
-        return Ok(false);
-    }
-    let history = store.context_history(&plan.id, &task.id)?;
-    let Some(entry) = history
-        .iter()
-        .find(|e| e["context"]["attempt_id"] == attempt && e["context"]["phase"] == "review")
-    else {
-        return Ok(false);
-    };
-    let receipt = &entry["receipt"];
-    Ok(receipt["acknowledged"] == true
-        && receipt["context_digest"] == context.context_digest
-        && receipt["completion_status"] == "compliance_failed"
-        && context
-            .bindings
-            .iter()
-            .any(|b| receipt["compliance"][&b.id]["status"] == "fail")
-        && context.bindings.iter().all(|b| {
-            b.resolution.as_ref().is_some_and(|r| r.advisory)
-                || receipt["compliance"][&b.id]["status"]
-                    .as_str()
-                    .is_some_and(|s| matches!(s, "pass" | "fail"))
-        }))
-}
 pub(super) fn recover(
     paths: &ProjectPaths,
     incident: &Incident,
@@ -91,8 +43,14 @@ pub(super) fn recover(
     if roots.is_empty() {
         return Ok(None);
     }
+    let limit = macc_core::load_canonical_config(&paths.config_path)?
+        .automation
+        .coordinator
+        .and_then(|c| c.max_review_cycles);
     for task in &roots {
-        if !eligible(task) && !negative_receipt(paths, task)? {
+        if !eligible(task)
+            || macc_core::coordinator::review_budget::ensure_review_available(task, limit).is_err()
+        {
             return Ok(None);
         }
     }
@@ -118,7 +76,7 @@ pub(super) fn recover(
 mod tests {
     use super::*;
     #[test]
-    fn legacy_negative_review_can_only_request_a_fresh_review_from_an_exact_native_receipt() {
+    fn negative_receipt_never_requests_another_review_for_protocol_recovery() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let paths = ProjectPaths::from_root(root);
@@ -162,7 +120,7 @@ mod tests {
             .issued(&plan.id, "legacy-review", "review", &context.render(), &p)
             .unwrap();
         // Older releases persisted this exact receipt even when a verdict was
-        // absent. Recovery only reissues a review; it never assumes its verdict.
+        // absent. Recovery must not reissue the review or approve the task.
         let output = format!(
             "MACC_DECISION_ACK: {}\nMACC_DECISION_COMPLIANCE: {}",
             context.context_digest,
@@ -185,10 +143,7 @@ mod tests {
             json!({"runtime_updated":true}).to_string(),
         )
         .unwrap();
-        assert_eq!(
-            recover(&paths, &incident, &dir).unwrap(),
-            Some(vec!["A".into()])
-        );
+        assert!(recover(&paths, &incident, &dir).unwrap().is_none());
         assert_eq!(
             store.context_history(&plan.id, "A").unwrap()[0]["receipt"]["completion_status"],
             "compliance_failed"

@@ -782,7 +782,29 @@ fn review_records_negative_evidence_and_publication_is_bound_to_the_reviewed_com
         "compliance_failed"
     );
     assert_eq!(history[0]["receipt"]["compliance"][&d.id]["status"], "fail");
-    let negative = format!("{failed}\nREVIEW_VERDICT: CHANGES_REQUESTED");
+    let shortened = &d.id[..d.id.len() - 2];
+    let negative = format!("{failed}\nREVIEW_VERDICT: CHANGES_REQUESTED").replace(&d.id, shortened);
+    for invalid in [
+        negative.replace("\"fail\"", "\"pass\""),
+        negative.replace(shortened, "invalid"),
+        format!("{negative}\n{}", negative.lines().nth(1).unwrap()),
+    ] {
+        assert!(store
+            .complete(&plan.id, "reviewed", "review", &invalid, &p)
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid or duplicate decision"));
+    }
+    let contrary = store
+        .complete(
+            &plan.id,
+            "reviewed",
+            "review",
+            &format!("{failed}\nREVIEW_VERDICT: OK"),
+            &p,
+        )
+        .unwrap();
+    assert_eq!(contrary.completion_status, "changes_requested");
     let receipt = store
         .complete(&plan.id, "reviewed", "review", &negative, &p)
         .unwrap();
@@ -1921,3 +1943,77 @@ fn prd_queue_wait_arms_without_manual_resume_and_handles_each_answer_once() {
 
 #[path = "target_publication/tests.rs"]
 mod target_publication_tests;
+
+#[test]
+fn retained_objection_needs_no_new_slot_and_never_approves_the_fix() {
+    let (tmp, mut store, plan, mut reg, p) = fixture();
+    let root = tmp.path();
+    let worker = root.join(".macc/worktree/worker-01");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "ai/test/worker-01",
+            worker.to_str().unwrap(),
+        ],
+    );
+    std::fs::create_dir_all(worker.join(".macc")).unwrap();
+    std::fs::write(worker.join(".macc/worktree.json"),json!({"id":"worker-01","slug":"worker-01","tool":"test","base":"main","branch":"ai/test/worker-01"}).to_string()).unwrap();
+    git(
+        root,
+        &[
+            "config",
+            "core.excludesFile",
+            root.join(".git/info/exclude").to_str().unwrap(),
+        ],
+    );
+    std::fs::write(root.join(".git/info/exclude"), ".macc/\n").unwrap();
+    let d = store
+        .submit(&plan, question("binding"), "agent:A", "agent", &p)
+        .unwrap();
+    store
+        .answer_structured(
+            &d.id,
+            d.version,
+            "Keep the public contract",
+            None,
+            "Human",
+            false,
+            &p,
+        )
+        .unwrap();
+    let plan = store.plan(&plan.id).unwrap();
+    let (ctx, _) = store
+        .issue(&plan, "A", "old", "review", &worker, &p)
+        .unwrap();
+    store
+        .issued(&plan.id, "old", "review", &ctx.render(), &p)
+        .unwrap();
+    let output = format!(
+        "MACC_DECISION_ACK: {}\nMACC_DECISION_COMPLIANCE: {}",
+        ctx.context_digest,
+        json!({d.id:{"status":"fail","evidence":"Missing validation of public payload"}})
+    );
+    assert!(store
+        .complete(&plan.id, "old", "review", &output, &p)
+        .is_err());
+    let t = reg.find_task_mut("A").unwrap();
+    t.state = "blocked".into();
+    t.worktree = Some(
+        serde_json::from_value(
+            json!({"worktree_path":worker,"branch":"ai/test/worker-01","base_branch":"main"}),
+        )
+        .unwrap(),
+    );
+    t.task_runtime=serde_json::from_value(json!({"last_error_code":"E903","last_error_origin":"decisions","current_phase":"review","review_usage":{"started":1,"reserved":0,"limit":1,"state":"awaiting_verdict","corrections":{"completed":0,"requested":0}},"decision_context":{"phase":"review","plan_id":plan.id,"attempt_id":"old","digest":ctx.context_digest}})).unwrap();
+    assert!(recover_objection(root, t).unwrap());
+    assert_eq!(t.state, "changes_requested");
+    assert_eq!(t.task_runtime.reviews_used(), 1);
+    assert!(t
+        .task_runtime
+        .extra
+        .contains_key("compliance_correction_pending"));
+    assert!(!recover_objection(root, t).unwrap());
+}

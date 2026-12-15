@@ -339,7 +339,7 @@ fn input_groups_validate_names_paths_deadlines_and_total_size() {
     let collect = |fields: Value, until| {
         let source: Source =
             serde_json::from_value(json!({"kind":"inputs","fields":fields})).unwrap();
-        observations::collect(&source, dir.path(), until)
+        observations::Batch::default().collect(&source, dir.path(), &Value::Null, until)
     };
     for fields in [
         json!({"a.b":{"kind":"path_info","path":"a"}}),

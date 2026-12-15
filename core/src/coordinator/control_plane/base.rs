@@ -411,6 +411,9 @@ pub fn sync_registry_from_prd_native(
     prd_file: &Path,
     logger: Option<&dyn CoordinatorLog>,
 ) -> Result<()> {
+    if let Err(error) = crate::coordinator::resume_check::consume_replay(repo_root, prd_file) {
+        tracing::warn!(%error,"Deferred operator response replay");
+    }
     let registry_value =
         crate::coordinator::state::coordinator_state_registry_load(repo_root, &BTreeMap::new())?;
     let mut registry = TaskRegistry::from_value(&registry_value)?;
@@ -989,7 +992,14 @@ async fn advance_owned(
                                 Some(verdict),
                                 None,
                                 &now,
-                            )?
+                            )?;
+                            if verdict_status == "changes_requested" {
+                                super::compliance_diagnostic::handoff(
+                                    repo_root,
+                                    &mut registry,
+                                    &task_id,
+                                )?;
+                            }
                         }
                         Err(reason) => {
                             if is_tool_unavailability_error(&reason) {

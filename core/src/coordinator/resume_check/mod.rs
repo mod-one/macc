@@ -1,9 +1,12 @@
 //! Version-bound, supervisor-authored observations for retained task phases.
 mod adb;
-mod binding;
+pub(super) mod binding;
 mod observations;
 mod packets;
 mod replay;
+mod response;
+pub(crate) use response::consume_replay;
+pub use response::{replay_after_responses, request_replay};
 mod verifier;
 pub use packets::DiagnosisSnapshot;
 pub use replay::{replay_at_startup, waiting_checks};
@@ -39,6 +42,9 @@ impl Category {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Source {
     AdbDevices,
+    AdbSession {
+        serial: String,
+    },
     JsonFile {
         path: String,
     },
@@ -61,6 +67,25 @@ pub enum Source {
 pub struct Verifier {
     pub source: Source,
     pub script: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseCheck {
+    pub target: String,
+    pub verifier: Verifier,
+}
+impl ResponseCheck {
+    pub(crate) fn validate(&self) -> crate::Result<()> {
+        if self.target.trim().is_empty()
+            || self.target.len() > 512
+            || self.verifier.script.len() > 16384
+        {
+            return Err(error("Invalid verification target or size"));
+        }
+        observations::validate(&self.verifier.source)?;
+        verifier::validate(&self.verifier.script)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
