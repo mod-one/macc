@@ -163,7 +163,7 @@ pub fn resume_state(root: &std::path::Path, task: &mut Task) -> WorkflowState {
             );
             WorkflowState::ChangesRequested
         }
-        Some("test") => WorkflowState::InProgress,
+        Some("test" | "testing") => WorkflowState::InProgress,
         Some("review") => {
             task.task_runtime.extra.insert(
                 "review_refresh_required".into(),

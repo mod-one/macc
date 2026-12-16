@@ -21,6 +21,9 @@ pub struct Request {
     pub task_id: String,
     pub expected_revision: String,
     pub evidence: String,
+    /// Automated restart diagnostics are audit information, never operator evidence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restart_only: bool,
 }
 impl Request {
     pub fn new(task: &Task, evidence: &str) -> Result<Self> {
@@ -31,6 +34,7 @@ impl Request {
             task_id: task.id.clone(),
             expected_revision: task_revision(task)?,
             evidence: evidence.into(),
+            restart_only: false,
         };
         request.validate()?;
         Ok(request)

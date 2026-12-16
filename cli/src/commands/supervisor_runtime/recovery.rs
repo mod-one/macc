@@ -552,8 +552,8 @@ async fn restart_only(
         format!("Resuming {} without a source repair", ids.join(", ")),
     )?;
     ensure_not_stopped(paths)?;
-    let proof = format!("supervisor restart: {}", report.incident.reason);
-    requeue(paths, canonical, ids, &proof)?;
+    let proof = format!("supervisor restart: incident {}", report.incident.id);
+    requeue(paths, canonical, ids, &proof, true)?;
     restart(paths, canonical, report, lock, progress).await
 }
 

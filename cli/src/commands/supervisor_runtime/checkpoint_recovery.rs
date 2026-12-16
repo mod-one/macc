@@ -51,7 +51,9 @@ fn run(
                             || (message.contains("Checkpoint")
                                 && message.contains("reconciliation")))
                 })
-            && (apply || macc_core::coordinator::phase_diagnostics::context_refresh_blocked(task))
+            && (apply
+                || macc_core::coordinator::phase_diagnostics::context_refresh_blocked(task)
+                || macc_core::coordinator::phase_diagnostics::checkpoint_drift(task))
             && macc_core::session_store::checkpoints::recovery::has_task_checkpoint(
                 &paths.root,
                 &task.id,
@@ -74,6 +76,15 @@ fn run(
     )?;
     let mut ids = Vec::new();
     for task in roots {
+        if !apply
+            && macc_core::coordinator::phase_diagnostics::checkpoint_drift(task)
+            && !macc_core::coordinator::phase_diagnostics::context_refresh_blocked(task)
+        {
+            // Diagnostics above are read-only. This is a recurring preflight,
+            // not permission to move work or to open another repair cycle.
+            ids.push(task.id.clone());
+            continue;
+        }
         // Transfer missing retained files before moving checkpoint ownership.
         // Conflicts and contract changes remain explicit infrastructure incidents;
         // never ask a source repair agent to bypass them.
@@ -282,6 +293,108 @@ mod tests {
         );
         assert!(dir.join("checkpoint-transfer-0.json").is_file());
     }
+    #[test]
+    fn supervisor_requeues_fix_with_the_final_checkpoint_and_bounds_repeated_drift() {
+        use super::super::{policy, task_requeue};
+        use macc_core::{
+            coordinator::{decisions as dm, session_identity},
+            session_store::checkpoints as cp,
+        };
+        let (_temp, paths, mut incident) = fixture(false);
+        let root = &paths.root;
+        let worker = paths.macc_dir.join("worktree/worker-01");
+        let mut canonical = macc_core::load_canonical_config(&paths.config_path).unwrap();
+        let config = canonical
+            .automation
+            .coordinator
+            .get_or_insert_with(Default::default);
+        config.decisions = Some(dm::Policy {
+            enabled: true,
+            ..Default::default()
+        });
+        config.reference_branch = Some("main".into());
+        config.prd_file = Some("prd.json".into());
+        macc_core::save_canonical_config(&paths, &canonical).unwrap();
+        let storage = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+        let mut snapshot = storage.load_snapshot().unwrap();
+        let task = &mut snapshot.registry.tasks[0];
+        task.ensure_worktree().worktree_path = Some(worker.display().to_string());
+        task.ensure_worktree().branch = Some("worker-01".into());
+        task.task_runtime.current_phase = Some("fix".into());
+        task.task_runtime
+            .set_last_error_details("E903", "precondition", cp::recovery::CODE);
+        incident.tasks[0] = task.clone();
+        storage.save_snapshot(&snapshot).unwrap();
+        dm::Store::open(root)
+            .unwrap()
+            .ensure_plan(root, Path::new("prd.json"), "main", &snapshot.registry)
+            .unwrap();
+        let dir = paths.macc_dir.join("log/recovery-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ids = recover(&paths, &incident, &dir).unwrap().unwrap();
+        let identity=session_identity::identity(root,&worker,"A","performer","fake",
+            &serde_json::json!({"id":"fake","performer":{"command":"fake","session":{"enabled":true,"scope":"task_role_tool"}}}),
+            &session_identity::SessionRouting{tier:"".into(),mode:"auto".into()}).unwrap();
+        let request = cp::ContextRequest {
+            identity,
+            phase: "fix".into(),
+        };
+        cp::prepare(root, &request).unwrap();
+        let key = policy::recovery_fingerprint(&paths, &incident).unwrap();
+        assert!(key.starts_with("context-refresh-v2:"));
+        task_requeue::requeue(
+            &paths,
+            &canonical,
+            &ids,
+            "supervisor restart: checkpoint one",
+            true,
+        )
+        .unwrap();
+        let resumed = storage.load_registry().unwrap();
+        assert_eq!(resumed.tasks[0].state, "changes_requested");
+        assert_eq!(resumed.tasks[0].branch(), Some("worker-01"));
+        let (context, _) = dm::prepare_context(root, "A", "fix", &worker, "resumed-fix")
+            .unwrap()
+            .unwrap();
+        assert!(!context.render().contains("supervisor restart"));
+        let prepared = cp::prepare(root, &request).unwrap();
+        assert!(prepared.enabled);
+        assert_eq!(
+            std::fs::read_to_string(worker.join("retained.txt")).unwrap(),
+            "original evidence"
+        );
+        incident.reason = "later timestamp, different checkpoint UUID".into();
+        assert_eq!(
+            policy::recovery_fingerprint(&paths, &incident).unwrap(),
+            key
+        );
+        assert_eq!(preview(&paths, &incident, &dir).unwrap(), Some(ids.clone()));
+        let mut unrelated = incident.tasks[0].clone();
+        unrelated.id = "B".into();
+        unrelated
+            .task_runtime
+            .set_last_error_details("E901", "tool", "other failure");
+        incident.tasks.push(unrelated);
+        assert_eq!(
+            policy::recovery_fingerprint(&paths, &incident).unwrap(),
+            key
+        );
+
+        // A published repair, unlike restart bookkeeping, changes the context.
+        // The very first invocation must see that proof and a matching checkpoint.
+        let mut snapshot = storage.load_snapshot().unwrap();
+        snapshot.registry.tasks[0] = incident.tasks[0].clone();
+        storage.save_snapshot(&snapshot).unwrap();
+        task_requeue::requeue(&paths, &canonical, &ids, "published repair evidence", false)
+            .unwrap();
+        let (updated, _) = dm::prepare_context(root, "A", "fix", &worker, "published-fix")
+            .unwrap()
+            .unwrap();
+        assert!(updated.render().contains("published repair evidence"));
+        assert_ne!(updated.context_digest, context.context_digest);
+        assert!(cp::prepare(root, &request).unwrap().enabled);
+    }
+
     #[test]
     fn native_prelaunch_incident_requeues_the_verified_original_worker() {
         let (_temp, paths, mut incident) = fixture(false);

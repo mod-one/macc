@@ -84,6 +84,31 @@ fn phase_request(root: &Path, worker: &Path, phase: &str) -> ContextRequest {
 }
 
 #[test]
+fn every_phase_checks_final_sources_without_spending_an_invocation() {
+    let (tmp, _, _) = setup();
+    let root = tmp.path();
+    let worker = root.join(".macc/worktree/worker-02");
+    let file = worker.join("worktree.prd.json");
+    let original = std::fs::read_to_string(&file).unwrap();
+    for phase in ["dev", "fix", "review", "test"] {
+        let request = phase_request(root, &worker, phase);
+        prepare(root, &request).unwrap();
+        super::super::verify_launch(root, "A", phase, &worker).unwrap();
+        let before = revision(root, &["A".into()]).unwrap();
+        std::fs::write(&file, original.replace("Validate", "Different requirement")).unwrap();
+        let err = super::super::verify_launch(root, "A", phase, &worker)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(CODE) && err.contains("source_hashes."),
+            "{err}"
+        );
+        assert_eq!(revision(root, &["A".into()]).unwrap(), before);
+        std::fs::write(&file, &original).unwrap();
+    }
+}
+
+#[test]
 fn decision_refresh_recovers_dirty_fix_without_rebinding_historical_review() {
     assert_dirty_fix_recovers(false);
 }
@@ -365,6 +390,7 @@ fn assert_dirty_fix_recovers(revise_contract: bool) {
         )
         .unwrap();
     }
+    super::super::verify_launch(root, "A", "fix", &worker).unwrap();
     let registry = storage.load_registry().unwrap();
     assert_eq!(registry.tasks[0].state, "changes_requested");
     let mut value = registry.to_value().unwrap();
@@ -428,6 +454,7 @@ fn assert_dirty_fix_recovers(revise_contract: bool) {
         std::fs::write(scoped, published).unwrap();
         ensure_task_ready(root, "A").unwrap();
     }
+    super::super::verify_launch(root, "A", "review", &worker).unwrap();
     let fresh = prepare(root, &review).unwrap();
     let fresh_review = super::super::tests::claim(root, &review, &fresh);
     assert_ne!(
@@ -1231,6 +1258,20 @@ fn resolved_autonomous_decision_refreshes_checkpoint_without_accepting_new_requi
         .submit(&plan, request, "agent:A", "agent", &p)
         .unwrap();
     assert_eq!(d.status, "resolved");
+    let detail = reconcile(
+        root,
+        revision(root, &tasks).unwrap()[0]["id"].as_str().unwrap(),
+        None,
+    )
+    .unwrap();
+    assert!(
+        detail["diagnostic"]["changed_fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("bindings")),
+        "{:?}",
+        detail["diagnostic"]
+    );
     let decision_revision = restart_revision(root, &tasks).unwrap();
     assert_ne!(
         initial_revision, decision_revision,

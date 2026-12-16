@@ -80,6 +80,18 @@ pub(super) fn applies(plan: &Plan, decision: &Decision, task_id: &str) -> crate:
     Ok(seen.contains(task_id))
 }
 
+/// Only the observation and its author belong in the prompt and semantic binding.
+/// Never feed a coordinator error (which may quote the last checkpoint) back into it.
+pub(crate) fn operator_evidence(receipt: &Value) -> Option<Value> {
+    if let Some(previous) = receipt.get("retained_operator_evidence") {
+        return (!previous.is_null()).then(|| previous.clone());
+    }
+    receipt["evidence"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|evidence| json!({"evidence":evidence,"actor":receipt["actor"]}))
+}
+
 impl Store {
     pub(crate) fn decision_applies(
         &self,
@@ -350,8 +362,14 @@ impl Store {
                 if let Some(registry) = &registry {
                     if let Some(evidence) = registry
                         .find_task(task)
-                        .and_then(|task| task.task_runtime.extra.get("unblock_control"))
-                        .filter(|value| value["evidence"].as_str().is_some_and(|s| !s.is_empty()))
+                        .and_then(|task| {
+                            let extra = &task.task_runtime.extra;
+                            extra
+                                .get("pending_unblock_control")
+                                .filter(|_| task.state == "blocked")
+                                .or_else(|| extra.get("unblock_control"))
+                        })
+                        .and_then(operator_evidence)
                     {
                         value.as_object_mut().unwrap().insert("operator_unblock_evidence".into(), serde_json::json!({
                             "record":evidence,

@@ -5,12 +5,12 @@ use crate::coordinator::{model::Task, phase_diagnostics::blocked_decision_id};
 /// A parked snapshot may still refer to a decision answered while another PRD runs.
 /// Only an outstanding decision can explain parking the active PRD.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum DecisionWait {
+pub(in crate::prd_queue) enum DecisionWait {
     Outstanding,
     Answered { projected: bool },
 }
 
-pub(super) fn registered_wait(
+pub(in crate::prd_queue) fn registered_wait(
     root: &Path,
     entry: &Entry,
     registry: &TaskRegistry,
@@ -48,9 +48,17 @@ pub(super) fn registered_wait(
             || task.task_runtime.last_error_code.as_deref() != Some("E903")
             || task.task_runtime.last_error_origin.as_deref() != Some("decisions")
             || !entry.task_ids.iter().any(|id| id == owner)
-            || !registry
-                .find_task(owner)
-                .is_some_and(|root| blocked_decision_id(root) == Some(id))
+            || !registry.find_task(owner).is_some_and(|root| {
+                blocked_decision_id(root) == Some(id)
+                    || (root.state == "todo"
+                        && root
+                            .task_runtime
+                            .extra
+                            .get("decision_wait_status")
+                            .is_some_and(|v| v == "resolved")
+                        && crate::coordinator::phase_diagnostics::decision_wait_id(root)
+                            == Some(id))
+            })
             || !store.decision_applies(&plan, &decision, &task.id)?
         {
             return Ok(None);

@@ -7,7 +7,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-mod evidence;
+pub(super) mod evidence;
 use evidence::ids;
 
 mod obligations;

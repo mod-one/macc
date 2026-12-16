@@ -468,6 +468,16 @@ fn headline_for(run: &CoordinatorRun, blocked: Option<&Task>, dependent_count: u
         if crate::coordinator::phase_diagnostics::compliance_block(task).is_some() {
             return format!("Independent review blocked {} on a governed decision; {} remaining task(s) depend on it.", task.id, dependent_count);
         }
+        if crate::coordinator::phase_diagnostics::checkpoint_drift(task) {
+            return format!(
+                "{} paused before {} launch because its checkpoint context changed.",
+                task.id,
+                task.task_runtime
+                    .current_phase
+                    .as_deref()
+                    .unwrap_or("worker")
+            );
+        }
         if crate::coordinator::phase_diagnostics::context_refresh_blocked(task) {
             return format!(
                 "{} needs a native context refresh; retained work is preserved.",
@@ -513,6 +523,9 @@ fn headline_for(run: &CoordinatorRun, blocked: Option<&Task>, dependent_count: u
 
 fn next_action_for(run: &CoordinatorRun, blocked: Option<&Task>, code: Option<&str>) -> String {
     if let Some(task) = blocked {
+        if crate::coordinator::phase_diagnostics::checkpoint_drift(task) {
+            return format!("Inspect the changed fields in the checkpoint diagnostic for {}. Resume the retained phase with `macc coordinator resume` after reconciliation.",task.id);
+        }
         if crate::session_store::checkpoints::recovery::prelaunch_block(task) {
             return format!(
                 "Run `macc coordinator resume` to reconcile the retained attempt for {}.",

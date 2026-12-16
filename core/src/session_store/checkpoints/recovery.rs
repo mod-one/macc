@@ -181,7 +181,7 @@ fn reconcile_mode(
             "{CODE}: automatic recovery cannot accept changed task requirements"
         )));
     }
-    let diagnostic = json!({"detached_worker":detached_worker,"code":CODE,"task_id":previous.task_id,"checkpoint_id":id,"previous_worktree":previous.worktree,"execution_worktree":current.worktree,"previous_source_hashes":previous.source_hashes,"current_source_hashes":current.source_hashes,"requires_contract_review":requires_review,"needs_context_update":needs_context_update,"materialization_required":materialization_required,"changed_task_fields":changed_fields(&previous.mandatory_task,&current.mandatory_task),
+    let diagnostic = json!({"detached_worker":detached_worker,"code":CODE,"task_id":previous.task_id,"checkpoint_id":id,"previous_worktree":previous.worktree,"execution_worktree":current.worktree,"previous_source_hashes":previous.source_hashes,"current_source_hashes":current.source_hashes,"requires_contract_review":requires_review,"needs_context_update":needs_context_update,"materialization_required":materialization_required,"changed_fields":super::dispatch::changed_fields(&previous,&current),"changed_task_fields":changed_fields(&previous.mandatory_task,&current.mandatory_task),
         "published_contract":published_task.as_ref().map(|published| json!({"worker_assigned":false,"differs_from_worker_prd":published["tasks"][0]!=current.mandatory_task["tasks"][0],"changed_task_fields":changed_fields(&current.mandatory_task,published),"notice":"The task has no worker assignment, so the worker's worktree.prd.json was compared; it is not updated from the published contract"}))});
     if expected.is_none() {
         return Ok(
@@ -225,7 +225,7 @@ fn reconcile_mode(
     Ok(json!({"current_sha256":sha,"checkpoint":current.id,"applied":true,"diagnostic":diagnostic}))
 }
 
-fn changed_fields(previous: &Value, current: &Value) -> Vec<String> {
+pub(super) fn changed_fields(previous: &Value, current: &Value) -> Vec<String> {
     let mut names = std::collections::BTreeSet::new();
     for task in [&previous["tasks"][0], &current["tasks"][0]] {
         if let Some(task) = task.as_object() {

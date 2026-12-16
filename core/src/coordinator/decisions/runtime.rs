@@ -225,6 +225,7 @@ pub fn sync(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Result<()> 
                     0
                 };
             if count >= 3 {
+                task.set_workflow_state(WorkflowState::Blocked);
                 task.task_runtime.extra.remove("native_context_refresh");
                 task.task_runtime.set_last_error_details("E903","decision_context_refresh","DM_STALE: native context refresh retry budget exhausted; inspect checkpoint recovery diagnostics");
                 continue;
@@ -232,6 +233,7 @@ pub fn sync(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Result<()> 
             if let Err(error) =
                 crate::session_store::checkpoints::recovery::resume_task_context(root, task)
             {
+                task.set_workflow_state(WorkflowState::Blocked);
                 task.task_runtime.extra.remove("native_context_refresh");
                 super::waiting::record_refresh_failure(task, &error);
                 continue;
@@ -388,7 +390,7 @@ pub fn prepare_context(
     )?;
     Ok(Some(issued))
 }
-pub(super) fn blocks_task(status: &str) -> bool {
+pub(crate) fn blocks_task(status: &str) -> bool {
     matches!(
         status,
         "pending_human"
@@ -708,9 +710,22 @@ pub fn checkpoint_binding(root: &Path, task: &str) -> Result<Option<serde_json::
     }
     let (store, plan) = active_plan(root)?;
     let c = store.context(&plan, task, "checkpoint", "dev", &p)?;
-    Ok(Some(
-        json!({"plan_id":plan.id,"contract_digest":c.contract_digest,"context_digest":c.context_digest,"graph_version":plan.graph_version,"decision_epoch":plan.decision_epoch}),
-    ))
+    // Component digests explain drift without persisting decision text or evidence.
+    let mut plan_context = c.plan_context.clone().unwrap_or_default();
+    let evidence = plan_context
+        .as_object_mut()
+        .and_then(|v| v.remove("operator_unblock_evidence"));
+    Ok(Some(json!({
+        "plan_id":plan.id,"contract_digest":c.contract_digest,"context_digest":c.context_digest,
+        "graph_version":plan.graph_version,"decision_epoch":plan.decision_epoch,
+        "fields":{
+            "bindings":digest(&c.bindings), "policy":digest(&c.policy),
+            "dependency_contracts":digest(&c.dependency_contracts),
+            "plan_context":digest(&plan_context), "operator_unblock_evidence":digest(&evidence),
+            "artifacts":digest(&c.artifacts), "repair":digest(&c.repair),
+            "planning":digest(&c.planning), "plan_reconciliations":digest(&c.plan_reconciliations)
+        }
+    })))
 }
 pub fn compatible_checkpoint_binding(
     a: &Option<serde_json::Value>,

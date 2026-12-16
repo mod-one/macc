@@ -53,6 +53,24 @@ authoritative PRD projection as dispatch. It never assumes that the worker named
 in an old checkpoint is still the task's worker. Old unintegrated work must be
 preserved and integrated before a checkpoint can move to another worker.
 
+Before each dev, fix, review or test attempt, MACC compares the retained
+checkpoint with the final worker and decision context. Unblock requests stay
+blocked until reconciliation succeeds. The audit receipt keeps the request ID,
+timestamp and request hash. The decision context carries the operator's
+observation and author. A supervisor restart retains that observation and keeps
+its own diagnostic out of the prompt.
+
+The TUI and checkpoint reports identify changed fields such as bindings,
+policy, repair evidence and individual source hashes. Older checkpoints may
+only identify the aggregate context digest. A repeat with the same retained
+work and decision binding stops automatic restarts after one retry. Check
+`checkpoint-recovery.json` in the incident directory before retrying.
+
+For a suspended PRD, replay projects resolved decisions onto the matching
+saved registry after checking the plan, owner and remaining gates. The active
+PRD keeps its workers. The restored plan still has to reconcile the retained
+phase, verify its checkout and satisfy dependencies before dispatch.
+
 An unchanged contract can be aligned automatically. If enabled, supervisor
 repair and automatic restart use this deterministic recovery without requiring
 an AI diagnosis or source commit. A reviewed reconciliation followed by a

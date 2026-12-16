@@ -1,6 +1,8 @@
 //! Durable task context, independent of provider conversations and task delivery.
 #[cfg(test)]
 mod budget_tests;
+mod dispatch;
+pub(crate) use dispatch::verify_launch;
 mod git_state;
 mod inventory;
 mod lifecycle;

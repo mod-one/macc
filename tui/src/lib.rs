@@ -1945,6 +1945,24 @@ fn pause_overlay_content(
     // Recorded preconditions decide the overlay, whichever code the failure
     // was normalized to: the retry menu would only repeat the same refusal.
     let is_precondition_stop = precondition_stop(message, error_code, unmet_preconditions);
+    let drift = macc_core::session_store::checkpoints::recovery::CODE;
+    if let Some(reason) = unmet_preconditions
+        .iter()
+        .map(String::as_str)
+        .chain([message])
+        .find(|s| s.contains(drift) && !s.contains("DM_PENDING:") && !s.contains("DM_COMPLIANCE:"))
+    {
+        let detail = reason
+            .split_once("Changed fields: ")
+            .map(|(_, fields)| fields.split(". ").next().unwrap_or(fields))
+            .unwrap_or("see checkpoint recovery log");
+        let body = format!("{} · Checkpoint context changed before launch. Retained work is preserved.\n\nChanged fields: {}\n\n{}\n\n[o] Open logs    [Esc] Keep stopped\n\n{}",blocked_task_id.unwrap_or("Worker"), detail, next_action.filter(|s|!s.contains("unblock-task")).unwrap_or("Inspect checkpoint recovery before resuming the retained phase."), reason);
+        return (
+            "Coordinator Paused — Checkpoint Recovery",
+            body,
+            crate::ui::theme().warn,
+        );
+    }
     if is_precondition_stop
         && (message.contains("DM_STALE:")
             || unmet_preconditions.iter().any(|p| p.contains("DM_STALE:")))
@@ -2245,6 +2263,16 @@ mod pause_overlay_content_tests {
                 && body.contains("choice v3")
         );
         assert!(!body.contains("external devices"));
+    }
+
+    #[test]
+    fn checkpoint_drift_identifies_changed_fields_without_operator_evidence_advice() {
+        let (title, body, _) = pause_overlay_content("Stopped", "", "run", Some("E903"), Some("A"),
+            &["MACC-CHECKPOINT-CONTEXT-DRIFT: task A. Changed fields: bindings, policy. Reconcile".into()],
+            Some("macc coordinator unblock-task --task A"));
+        assert!(title.contains("Checkpoint Recovery"));
+        assert!(body.contains("Changed fields: bindings, policy"));
+        assert!(!body.contains("unblock-task") && !body.contains("as its specification requires"));
     }
 
     #[test]

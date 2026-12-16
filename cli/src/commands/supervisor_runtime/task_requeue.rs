@@ -8,6 +8,7 @@ pub(super) fn requeue(
     canonical: &CanonicalConfig,
     ids: &[String],
     proof: &str,
+    restart_only: bool,
 ) -> Result<()> {
     // Existing unblock API reconciles dependency descendants and records operator evidence.
     let config = canonical.automation.coordinator.as_ref();
@@ -42,8 +43,10 @@ pub(super) fn requeue(
             )));
         }
         if task.state == "blocked" {
-            macc_core::service::coordinator_workflow::coordinator_unblock_task(
-                paths, config, &env, id, proof,
+            let mut request = macc_core::coordinator::control::Request::new(task, proof)?;
+            request.restart_only = restart_only;
+            macc_core::service::coordinator_workflow::submit_unblock_request(
+                paths, config, &env, &request,
             )?;
         } else if incident::in_flight_phase(task) {
             // Between phases: the restarted run resumes the pending phase from
@@ -161,7 +164,13 @@ pub(super) fn resume_published(
         // Checkpoint recovery during unblock now observes the published files
         // and their bound context, even when it rejects the first preflight.
         if needs_requeue {
-            requeue(paths, canonical, std::slice::from_ref(id), &candidate.proof)?;
+            requeue(
+                paths,
+                canonical,
+                std::slice::from_ref(id),
+                &candidate.proof,
+                false,
+            )?;
         }
     }
     Ok(())

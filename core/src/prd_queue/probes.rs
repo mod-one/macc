@@ -25,10 +25,11 @@ pub fn has_parked_checks(root: &Path, config: Option<&CoordinatorConfig>) -> Res
             index != progress.next
                 && reg.tasks.iter().any(|t| {
                     t.state == "blocked"
-                        && t.task_runtime
-                            .resume_checks
-                            .iter()
-                            .any(|r| r.category == Category::TechnicalCondition)
+                        && (crate::coordinator::phase_diagnostics::blocked_decision_id(t).is_some()
+                            || t.task_runtime
+                                .resume_checks
+                                .iter()
+                                .any(|r| r.category == Category::TechnicalCondition))
                 })
         }))
 }
@@ -77,13 +78,23 @@ pub(crate) fn replay_parked(
             continue;
         }
         let mut snapshot = saved.clone();
-        match observe(&path, &mut snapshot) {
-            Ok(true) => {}
-            Ok(false) => continue,
+        let observed = match observe(&path, &mut snapshot) {
+            Ok(changed) => changed,
             Err(error) => {
                 tracing::warn!(prd=%entry.path, %error, "Deferred retained PRD observations");
                 continue;
             }
+        };
+        // Include decisions answered between sweeps, even without a new observation.
+        let reconciled = match reconcile_answers(root, cfg, entry, &mut snapshot) {
+            Ok(changed) => changed,
+            Err(error) => {
+                tracing::warn!(prd=%entry.path, %error, "Deferred decision reconciliation for retained PRD");
+                false
+            }
+        };
+        if !observed && !reconciled {
+            continue;
         }
         // Never hold the progress fence across probes or decision-store locks.
         let guard = progress_store::lock(root)?;
@@ -100,4 +111,74 @@ pub(crate) fn replay_parked(
         progress_store::save_locked(root, &latest, &guard)?;
     }
     Ok(())
+}
+
+/// Project only the exact, published answers of this inactive plan. Keep the
+/// decision link so activation performs native checkpoint and Git reconciliation.
+fn reconcile_answers(
+    root: &Path,
+    cfg: &CoordinatorConfig,
+    entry: &Entry,
+    saved: &mut TaskRegistry,
+) -> Result<bool> {
+    use crate::coordinator::{
+        decisions, phase_diagnostics::blocked_decision_id, RuntimeStatus, WorkflowState,
+    };
+    use continuity::evidence::{registered_wait, DecisionWait};
+    if !saved.tasks.iter().any(|t| blocked_decision_id(t).is_some()) {
+        return Ok(false);
+    }
+    let Some(store) = decisions::Store::inspect_registered(root)? else {
+        return Ok(false);
+    };
+    let reference = continuity::reference(cfg);
+    let mut resolved = Vec::new();
+    for (index, task) in saved.tasks.iter().enumerate() {
+        let Some(id) = blocked_decision_id(task) else {
+            continue;
+        };
+        if task.is_human_approval_gate()
+            || !task.external_block_is_cleared()
+            || task.task_runtime.pid.is_some()
+            || registered_wait(root, entry, saved, task, Some((&store, &reference)))?
+                != Some(DecisionWait::Answered { projected: true })
+        {
+            continue;
+        }
+        let decision = store.decision(id)?;
+        if decision.status != "resolved" {
+            continue;
+        }
+        let plan = store.plan(&decision.plan_id)?;
+        if saved.extra.get("decision_plan_id").and_then(Value::as_str) != Some(plan.id.as_str()) {
+            continue;
+        }
+        let mut other_wait = false;
+        for other in store.applicable_decisions(&plan)? {
+            if decisions::blocks_task(&other.status)
+                && store.decision_applies(&plan, &other, &task.id)?
+                && !store.project_instruction_reconciled_for_plan(&other, &plan)?
+            {
+                other_wait = true;
+                break;
+            }
+        }
+        if !other_wait {
+            resolved.push(index);
+        }
+    }
+    for &index in &resolved {
+        let task = &mut saved.tasks[index];
+        task.set_workflow_state(WorkflowState::Todo);
+        let rt = &mut task.task_runtime;
+        rt.set_status(RuntimeStatus::Idle);
+        rt.clear_last_error_details();
+        rt.last_error = None;
+        rt.completion_kind = None;
+        rt.extra.remove("decision_wait_action");
+        rt.extra.remove("decision_wait_reason");
+        rt.extra
+            .insert("decision_wait_status".into(), "resolved".into());
+    }
+    Ok(!resolved.is_empty())
 }

@@ -136,7 +136,15 @@ pub(crate) fn arm_blocked_run(
     let parked_waits = crate::prd_queue::has_parked_checks(&paths.root, Some(cfg))?
         || crate::prd_queue::retained_tasks(&paths.root)?
             .iter()
-            .any(|task| crate::coordinator::phase_diagnostics::blocked_decision_id(task).is_some());
+            .any(|task| {
+                crate::coordinator::phase_diagnostics::blocked_decision_id(task).is_some()
+                    || (task.state == "todo"
+                        && task
+                            .task_runtime
+                            .extra
+                            .get("decision_wait_status")
+                            .is_some_and(|s| s == "resolved"))
+            });
     // Publish before reading decision status so an answer racing this stop is observed.
     if ticket.decisions.is_empty() && !parked_waits {
         cancel_wait(&paths.root)?;

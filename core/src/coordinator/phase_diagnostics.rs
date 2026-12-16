@@ -12,7 +12,7 @@ pub fn retained_phase_precondition(task: &Task) -> bool {
         )
         && matches!(
             task.task_runtime.current_phase.as_deref(),
-            Some("fix" | "test" | "review" | "merge")
+            Some("fix" | "test" | "testing" | "review" | "merge")
         )
 }
 pub fn compliance_block(task: &Task) -> Option<super::decisions::ReviewComplianceBlock> {
@@ -99,6 +99,21 @@ pub fn current_resume_checks(task: &Task) -> &[super::resume_check::CheckRef] {
     } else {
         &task.task_runtime.resume_checks
     }
+}
+/// This includes legacy runner preconditions quoting native checkpoint errors.
+/// Keep it distinct from strict decision-only refresh (different ownership checks).
+pub fn checkpoint_drift(task: &Task) -> bool {
+    let rt = &task.task_runtime;
+    let mut messages = rt.last_error_message.iter().chain(&rt.unmet_preconditions);
+    rt.last_error_code.as_deref() == Some("E903")
+        && decision_wait_id(task).is_none()
+        && !task.is_human_approval_gate()
+        && messages.clone().all(|s| {
+            !s.contains("DM_PENDING:")
+                && !s.contains("DM_COMPLIANCE:")
+                && !s.contains("DM_EXTERNAL_VERIFICATION:")
+        })
+        && messages.any(|s| s.contains(crate::session_store::checkpoints::recovery::CODE))
 }
 pub fn context_refresh_blocked(task: &Task) -> bool {
     decision_wait_id(task).is_none()

@@ -46,12 +46,14 @@ pub fn recovery_fingerprint(paths: &ProjectPaths, incident: &Incident) -> Result
         .tasks
         .iter()
         .filter(|t| macc_core::supervisor::incident::repair_candidate(t))
+        // An unrelated blocked task must not turn a checkpoint restart back
+        // into a timestamped crash key.
+        .filter(|t| {
+            macc_core::coordinator::phase_diagnostics::context_refresh_blocked(t)
+                || macc_core::coordinator::phase_diagnostics::checkpoint_drift(t)
+        })
         .collect();
-    if !roots.is_empty()
-        && roots
-            .iter()
-            .all(|t| macc_core::coordinator::phase_diagnostics::context_refresh_blocked(t))
-    {
+    if !roots.is_empty() {
         let ids = roots.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
         match macc_core::session_store::checkpoints::recovery::restart_revision(&paths.root, &ids) {
             Ok(revision) if revision.as_array().is_some_and(|r| !r.is_empty()) => {
@@ -64,10 +66,19 @@ pub fn recovery_fingerprint(paths: &ProjectPaths, incident: &Incident) -> Result
             // Let native recovery produce the specific durable refusal instead
             // of aborting the entire supervisor while computing a ledger key.
             Err(error) => {
-                tracing::warn!(%error, "Cannot fingerprint native recovery evidence; retaining legacy restart budget")
+                tracing::warn!(%error, "Cannot fingerprint native recovery evidence; using task and phase budget")
             }
             _ => {}
         }
+        let mut keys = roots
+            .iter()
+            .map(|t| (&t.id, &t.task_runtime.current_phase))
+            .collect::<Vec<_>>();
+        keys.sort();
+        return Ok(format!(
+            "context-refresh-unavailable:{}",
+            macc_core::coordinator::decisions::digest(&keys)
+        ));
     }
     Ok(crash_fingerprint(incident))
 }

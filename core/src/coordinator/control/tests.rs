@@ -93,6 +93,58 @@ fn unblock_receipt_preserves_exact_evidence_without_declaring_a_pass() {
     assert!(receipt.get("performed").is_none());
 }
 #[test]
+fn restart_receipts_do_not_replace_the_operators_observation() {
+    use crate::coordinator::decisions::operator_evidence;
+    let (root, before) = fixture("blocked");
+    apply(
+        root.path(),
+        &Request::new(&before, "real observation").unwrap(),
+    )
+    .unwrap();
+    let mut retained = task(root.path());
+    let original = operator_evidence(&retained.task_runtime.extra["unblock_control"]).unwrap();
+    assert_eq!(original["evidence"], "real observation");
+    assert!(original.get("request_id").is_none() && original.get("applied_at").is_none());
+    for id in ["first checkpoint", "second checkpoint"] {
+        retained.state = "blocked".into();
+        save(root.path(), retained.clone());
+        let mut request = Request::new(&retained, id).unwrap();
+        request.restart_only = true;
+        apply(root.path(), &request).unwrap();
+        retained = task(root.path());
+        let audit = &retained.task_runtime.extra["unblock_control"];
+        assert_eq!(audit["evidence"], id);
+        assert_eq!(operator_evidence(audit).unwrap(), original);
+    }
+}
+
+#[test]
+fn retry_with_new_uuid_acknowledges_only_same_proof_and_revision() {
+    let (root, before) = fixture("blocked");
+    let request = Request::new(&before, "recorded observation").unwrap();
+    apply(root.path(), &request).unwrap();
+    let result = task(root.path());
+    apply(
+        root.path(),
+        &Request::new(&result, "recorded observation").unwrap(),
+    )
+    .unwrap();
+    apply(
+        root.path(),
+        &Request::new(&before, "recorded observation").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        task_revision(&result).unwrap(),
+        task_revision(&task(root.path())).unwrap()
+    );
+    assert!(apply(
+        root.path(),
+        &Request::new(&before, "different proof").unwrap()
+    )
+    .is_err());
+}
+#[test]
 fn historical_unblocks_are_informational_and_do_not_erase_later_failures() {
     for state in ["in_progress", "merged", "blocked"] {
         let (root, before) = fixture(state);

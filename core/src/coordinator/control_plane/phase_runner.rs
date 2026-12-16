@@ -548,6 +548,14 @@ impl coordinator_runtime::PhaseExecutor for NativePhaseExecutor<'_> {
                 task_id,
                 &format!("### Attempt {}/{}\n", attempt, attempts),
             );
+            if let Err(error) = crate::session_store::checkpoints::verify_launch(
+                self.repo_root,
+                task_id,
+                mode,
+                &worktree,
+            ) {
+                return Ok(Err(format!("E903: {error}")));
+            }
             let mut command = std::process::Command::new(&runner_path);
             command.env_remove("MACC_WEB_ACCESS_TOKEN");
             if let Some((context, file)) = &decision_context {

@@ -287,13 +287,58 @@ pub fn stopped(paths: &ProjectPaths, selected: Option<&str>) -> Result<Option<St
     Ok(outcome)
 }
 
+fn retained_checkpoint(task: &crate::coordinator::model::Task) -> bool {
+    use crate::coordinator::phase_diagnostics;
+    phase_diagnostics::retained_phase_precondition(task)
+        && phase_diagnostics::checkpoint_drift(task)
+        && !phase_diagnostics::context_refresh_blocked(task)
+        && task.blocked_on_external.is_none()
+        && task.task_runtime.pid.is_none()
+        && matches!(
+            task.task_runtime.current_phase.as_deref(),
+            Some("fix" | "test" | "testing" | "review")
+        )
+}
+
 fn recover_workers(
     paths: &ProjectPaths,
+    cfg: &CoordinatorConfig,
     registry: &TaskRegistry,
     position: &str,
+    manual: bool,
 ) -> Result<Vec<String>> {
     let reader = crate::coordinator_storage::CoordinatorReader::for_project(paths)?;
     let mut recoverable = Vec::new();
+    // A resumed phase does not go through the dev dispatcher. Use the same
+    // ownership, decision and final checkpoint checks as the supervisor.
+    for task in registry
+        .tasks
+        .iter()
+        .filter(|t| manual && retained_checkpoint(t))
+    {
+        if !checkpoints::has_task_checkpoint(&paths.root, &task.id)? {
+            continue;
+        }
+        let mut request = crate::coordinator::control::Request::new(
+            task,
+            "Resume retained phase after checkpoint reconciliation",
+        )?;
+        request.restart_only = true;
+        crate::service::coordinator_workflow::submit_unblock_request(
+            paths,
+            Some(cfg),
+            &Default::default(),
+            &request,
+        )?;
+        recoverable.push(format!(
+            "{} · retained {} checkpoint reconciled",
+            task.id,
+            task.task_runtime
+                .current_phase
+                .as_deref()
+                .unwrap_or_default()
+        ));
+    }
     for task in registry
         .tasks
         .iter()
@@ -363,10 +408,11 @@ fn resume_single_worker(paths: &ProjectPaths, selected: Option<&str>) -> Result<
         &Default::default(),
     )?;
     let pending = |registry: &TaskRegistry| {
-        registry
-            .tasks
-            .iter()
-            .any(|t| checkpoints::prelaunch_block(t) || checkpoints::queued_prelaunch(t))
+        registry.tasks.iter().any(|t| {
+            checkpoints::prelaunch_block(t)
+                || checkpoints::queued_prelaunch(t)
+                || retained_checkpoint(t)
+        })
     };
     if !pending(&reader.registry()?) {
         return Ok(None);
@@ -389,11 +435,11 @@ fn resume_single_worker(paths: &ProjectPaths, selected: Option<&str>) -> Result<
             prd.display()
         )));
     }
-    for task in registry
-        .tasks
-        .iter()
-        .filter(|t| checkpoints::prelaunch_block(t) || checkpoints::queued_prelaunch(t))
-    {
+    for task in registry.tasks.iter().filter(|t| {
+        checkpoints::prelaunch_block(t)
+            || checkpoints::queued_prelaunch(t)
+            || retained_checkpoint(t)
+    }) {
         if let Some(recorded) = task
             .task_runtime
             .extra
@@ -408,7 +454,8 @@ fn resume_single_worker(paths: &ProjectPaths, selected: Option<&str>) -> Result<
             }
         }
     }
-    let messages = recover_workers(paths, &registry, &prd.display().to_string())?.join("\n");
+    let messages =
+        recover_workers(paths, &cfg, &registry, &prd.display().to_string(), true)?.join("\n");
     crate::coordinator::state_runtime::clear_coordinator_pause_file(&paths.root)?;
     let (startup, supervision) = start_recovered(paths, &cfg, launch)?;
     Ok(Some(
@@ -547,7 +594,13 @@ fn resume_queue(
         &Default::default(),
         Some(cfg),
     );
-    let mut recoverable = recover_workers(paths, &registry, &position)?;
+    let mut recoverable = recover_workers(
+        paths,
+        cfg,
+        &registry,
+        &position,
+        wake.is_none_or(|w| w.operator_requested),
+    )?;
     if !recoverable.is_empty() {
         registry = transition::registry(&paths.root, cfg)?;
     }

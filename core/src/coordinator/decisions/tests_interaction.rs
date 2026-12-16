@@ -96,6 +96,28 @@ fn never_ask_does_not_fabricate_a_physical_action_and_can_return_to_consultation
     s.verify().unwrap();
 }
 #[test]
+fn reactivated_parked_task_cannot_dispatch_after_refresh_budget_exhaustion() {
+    let (tmp, _store, plan, mut registry, _) = fixture();
+    let task = registry.find_task_mut("A").unwrap();
+    task.state = "todo".into();
+    let extra = &mut task.task_runtime.extra;
+    extra.insert("decision_wait".into(), json!("restored"));
+    extra.insert("decision_wait_status".into(), json!("resolved"));
+    extra.insert("context_refresh_attempts".into(), json!(3));
+    extra.insert(
+        "context_refresh_revision".into(),
+        json!([plan.id, plan.graph_version, plan.decision_epoch]),
+    );
+    sync(tmp.path(), &tmp.path().join("prd.json"), &mut registry).unwrap();
+    let task = registry.find_task("A").unwrap();
+    assert_eq!(task.state, "blocked");
+    assert_eq!(
+        task.task_runtime.last_error_origin.as_deref(),
+        Some("decision_context_refresh")
+    );
+}
+
+#[test]
 fn propagated_intervention_preserves_worker_evidence_and_independent_failure() {
     let (tmp, mut store, plan, mut registry, mut policy) = fixture();
     policy.human_question_min_risk = Consultation::NeverAsk;
@@ -1092,6 +1114,13 @@ fn check_parked_diagnosis(
         store.decision(&wait.id).unwrap().resolution.unwrap().origin,
         "resume_verifier"
     );
+    let saved = serde_json::to_value(prd_queue::load(root).unwrap()).unwrap();
+    let retained = &saved["continuity"]["parked"]["0"]["tasks"][0];
+    assert_eq!(retained["state"], "todo");
+    assert_eq!(retained["task_runtime"]["decision_wait_status"], "resolved");
+    assert_eq!(retained["task_runtime"]["decision_wait"], wait.id);
+    assert!(retained["task_runtime"]["decision_wait_action"].is_null());
+    replay();
     assert_eq!(prd_queue::load(root).unwrap().next, 1);
     let active_registry =
         state::coordinator_state_registry_load(root, &Default::default()).unwrap();

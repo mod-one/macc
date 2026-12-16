@@ -7,6 +7,7 @@ mod compliance;
 mod correction;
 pub(crate) use correction::recover_objection;
 mod context;
+pub(crate) use context::operator_evidence;
 mod repair_context;
 pub use compliance::{
     review_compliance_for_task, ComplianceFinding, ReviewComplianceBlock, COMPLIANCE_BLOCK_KEY,

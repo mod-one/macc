@@ -102,6 +102,12 @@ pub(super) async fn prepare(
         &claim.task_id,
         &claim.worktree_path,
     )?;
+    crate::session_store::checkpoints::verify_launch(
+        repo_root,
+        &claim.task_id,
+        "dev",
+        &claim.worktree_path,
+    )?;
     Ok(Prepared {
         current_exe,
         epoch,

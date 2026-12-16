@@ -11,8 +11,17 @@ pub(super) fn record(
     let budget_failure = cause
         .to_string()
         .contains(crate::coordinator::decisions::CONTEXT_BUDGET_CODE);
-    let code = if budget_failure { "E903" } else { "E901" };
-    let origin = if budget_failure {
+    let drift = cause
+        .to_string()
+        .contains(crate::session_store::checkpoints::recovery::CODE);
+    let code = if budget_failure || drift {
+        "E903"
+    } else {
+        "E901"
+    };
+    let origin = if drift {
+        "checkpoint_preflight"
+    } else if budget_failure {
         "decision_context_budget"
     } else {
         "dispatch_preparation"
@@ -57,12 +66,12 @@ pub(super) fn record(
     runtime.set_last_error_details(code, origin, detail.clone());
     // Retain the branch, full worktree and provider-session identity for recovery.
     runtime.pid = None;
-    runtime.completion_kind = if budget_failure {
+    runtime.completion_kind = if budget_failure || drift {
         Some("precondition_unmet".into())
     } else {
         None
     };
-    if budget_failure {
+    if budget_failure || drift {
         runtime.unmet_preconditions = vec![detail.clone()];
     }
     if let MaccError::ScopedPrd(incident) = &cause {

@@ -70,17 +70,31 @@ pub(crate) fn apply(
     let task = registry.find_task(task_id).ok_or_else(|| {
         MaccError::Validation(format!("Cannot unblock unknown task '{task_id}'."))
     })?;
-    if let Some(receipt) = task.task_runtime.extra.get("unblock_control") {
-        if receipt["request_id"] == request.request_id {
-            if receipt["request_hash"] == request.digest()? {
-                return Ok(());
-            }
+    let prior = task.task_runtime.extra.get("unblock_control");
+    if let Some(receipt) = prior.filter(|r| r["request_id"] == request.request_id) {
+        if receipt["request_hash"] != request.digest()? {
             return Err(MaccError::Validation(
                 "Unblock request ID was reused with different content".into(),
             ));
         }
+        return Ok(());
     }
-    if crate::coordinator::control::task_revision(task)? != request.expected_revision {
+    let revision = crate::coordinator::control::task_revision(task)?;
+    // A client may retry with a new UUID, with or without refreshing the registry.
+    // Only the same proof on the still-queued result is a no-op.
+    if prior.is_some_and(|r| {
+        (r["expected_revision"] == request.expected_revision
+            || revision == request.expected_revision)
+            && r["evidence"] == evidence
+            && r["restart_only"] == request.restart_only
+            && r["next_state"] == task.state
+            && task.workflow_state() != Some(WorkflowState::Blocked)
+            && task.task_runtime.pid.is_none()
+            && task.task_runtime.last_error_code.is_none()
+    }) {
+        return Ok(());
+    }
+    if revision != request.expected_revision {
         return Err(MaccError::Validation(
             "Unblock task revision changed; reload and review the blocked task".into(),
         ));
@@ -182,8 +196,8 @@ pub(crate) fn apply(
     } else {
         None
     };
-    // The repaired base may also have changed a referenced specification.
-    crate::session_store::checkpoints::recovery::ensure_task_ready(&paths.root, task_id)?;
+    let mut receipt = reconcile_receipt(paths, &state_args, &registry, request)?;
+    let task = registry.find_task_mut(task_id).unwrap();
     if let Some(block) = task.blocked_on_external.as_ref() {
         task.task_runtime.external_block_resolution =
             Some(crate::coordinator::model::ExternalBlockResolution {
@@ -213,6 +227,7 @@ pub(crate) fn apply(
         WorkflowState::Todo
     };
     task.set_workflow_state(next_state);
+    receipt["next_state"] = task.state.clone().into();
     let repaired_worker_attached = task.has_worktree_attached();
     let runtime = task.ensure_runtime();
     runtime.set_status(RuntimeStatus::Idle);
@@ -233,16 +248,8 @@ pub(crate) fn apply(
     runtime
         .extra
         .remove(crate::coordinator::precondition_scope::OUT_OF_SCOPE_FIX_KEY);
-    runtime.extra.insert(
-        "unblock_control".into(),
-        serde_json::json!({
-            "request_id":request.request_id,
-            "request_hash":request.digest()?,
-            "evidence":evidence,
-            "applied_at":crate::coordinator::helpers::now_iso_coordinator(),
-            "actor":operator_identity(&paths.root),
-        }),
-    );
+    runtime.extra.remove("pending_unblock_control");
+    runtime.extra.insert("unblock_control".into(), receipt);
     let changed = crate::coordinator::task_selector::reconcile_task_blocks(
         &mut registry,
         &crate::coordinator::helpers::now_iso_coordinator(),
@@ -271,4 +278,59 @@ pub(crate) fn apply(
     )?;
     tracing::info!(task_id,request_id=%request.request_id,"Unblock command applied by registry owner");
     Ok(())
+}
+
+fn reconcile_receipt(
+    paths: &ProjectPaths,
+    state_args: &BTreeMap<String, String>,
+    registry: &crate::coordinator::model::TaskRegistry,
+    request: &Request,
+) -> Result<serde_json::Value> {
+    let task_id = request.task_id.as_str();
+    let task = registry.find_task(task_id).expect("validated task");
+    // Keep ownership and the block until the final decision context has
+    // actually been reconciled. The staged receipt never acknowledges success.
+    let mut receipt = serde_json::json!({
+        "request_id":request.request_id, "request_hash":request.digest()?,
+        "expected_revision":request.expected_revision, "evidence":request.evidence,
+        "restart_only":request.restart_only,
+        "applied_at":crate::coordinator::helpers::now_iso_coordinator(),
+    });
+    if request.restart_only {
+        receipt["actor"] = "macc".into();
+        receipt["retained_operator_evidence"] = task
+            .task_runtime
+            .extra
+            .get("unblock_control")
+            .and_then(crate::coordinator::decisions::operator_evidence)
+            .unwrap_or_default();
+    } else {
+        receipt["actor"] = operator_identity(&paths.root).into();
+    }
+    if crate::session_store::checkpoints::recovery::has_task_checkpoint(&paths.root, task_id)? {
+        let prior = registry.to_value()?;
+        let mut staged = registry.clone();
+        staged
+            .find_task_mut(task_id)
+            .unwrap()
+            .task_runtime
+            .extra
+            .insert("pending_unblock_control".into(), receipt.clone());
+        crate::coordinator::state::coordinator_state_registry_save(
+            &paths.root,
+            state_args,
+            &staged.to_value()?,
+        )?;
+        if let Err(error) =
+            crate::session_store::checkpoints::recovery::ensure_task_ready(&paths.root, task_id)
+        {
+            crate::coordinator::state::coordinator_state_registry_save(
+                &paths.root,
+                state_args,
+                &prior,
+            )?;
+            return Err(error);
+        }
+    }
+    Ok(receipt)
 }
