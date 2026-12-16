@@ -300,5 +300,100 @@ fn check_shared_wait(policy: decisions::Consultation, status: &str) {
     assert_eq!(mixed.find_task("D").unwrap().state, "todo");
     assert_eq!(restored.continuity.parked[&0], registry);
     assert_eq!(store.decision(&decision.id).unwrap().status, status);
-    assert_eq!(decision_ready(root, &restored, "main").unwrap(), None);
+    assert_eq!(
+        decision_ready(root, &restored, &mixed, "main").unwrap(),
+        None
+    );
+}
+
+#[test]
+fn suspended_decision_lends_execution_locks_and_reacquires_them_on_return() {
+    use crate::coordinator::task_selector::{select_next_ready_task_typed, TaskSelectorConfig};
+
+    let (temp, config, mut progress, mut original, _store, decision) =
+        staging_fixture(decisions::Consultation::NeverAsk);
+    let root = temp.path();
+    let paths = ProjectPaths::from_root(root);
+    let task = &mut original.tasks[0];
+    task.task_runtime
+        .extra
+        .insert("decision_wait".into(), json!(decision.id));
+    task.task_runtime
+        .set_last_error_details("E903", "decisions", "External action required");
+    task.exclusive_resources = vec![
+        "integration".into(),
+        "documentation".into(),
+        "test-device-01".into(),
+    ];
+    assert!(parkable(root, &progress, &original).unwrap());
+    switch(&paths, &config, &mut progress, original.clone(), 3, true).unwrap();
+
+    // Reproduce a registry saved before the reservation policy changed.
+    let mut mixed: TaskRegistry = serde_json::from_value(json!({
+        "tasks":[
+            {"id":"C","state":"todo","exclusive_resources":["test-device-01"]},
+            {"id":"D","state":"todo","exclusive_resources":["integration","documentation"]}
+        ],
+        "queue_resource_reservations":{"integration":"A","documentation":"A","test-device-01":"A"}
+    }))
+    .unwrap();
+    mixed.recompute_resource_locks("old");
+    let selector = TaskSelectorConfig {
+        default_tool: "worker".into(),
+        enabled_tools: vec!["worker".into()],
+        max_parallel: 1,
+        ..Default::default()
+    };
+    assert!(select_next_ready_task_typed(&mixed, &selector).is_none());
+    progress.status = "failed".into();
+    progress.reason = Some("Coordinator made no progress for 5 cycles. D (exclusive resources held: integration, documentation)".into());
+    save(root, &progress).unwrap();
+    crate::coordinator::state::coordinator_state_registry_save(
+        root,
+        &Default::default(),
+        &mixed.to_value().unwrap(),
+    )
+    .unwrap();
+    let preview = reporting::retained_resource_wait(root, &config)
+        .unwrap()
+        .unwrap();
+    assert_eq!(preview.released_tasks, ["D"]);
+    assert!(preview.owners.iter().any(|owner| owner.contains("task A")));
+    assert_eq!(
+        transition::registry(root, &config)
+            .unwrap()
+            .resource_locks
+            .len(),
+        3
+    );
+    sync_dependencies(root, &root.join("mixed.json"), &mut mixed).unwrap();
+    mixed.recompute_resource_locks("new");
+    assert_eq!(mixed.resource_locks.len(), 1);
+    assert_eq!(
+        mixed.resource_locks["test-device-01"].task_id,
+        "retained-prd:A"
+    );
+    assert_eq!(
+        select_next_ready_task_typed(&mixed, &selector).unwrap().id,
+        "D"
+    );
+    assert_eq!(
+        retained_tasks(root)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == "A")
+            .unwrap(),
+        original.tasks[0]
+    );
+    mixed.tasks[1].state = "merged".into();
+    assert!(parkable(root, &progress, &mixed).unwrap());
+    switch(&paths, &config, &mut progress, mixed, 0, true).unwrap();
+    let mut restored = transition::registry(root, &config).unwrap();
+    assert!(restored.resource_locks.is_empty());
+    assert_eq!(restored.tasks[0], original.tasks[0]);
+    restored.tasks[0].state = "changes_requested".into();
+    restored.recompute_resource_locks("resumed");
+    for name in &original.tasks[0].exclusive_resources {
+        assert_eq!(restored.resource_locks[name].task_id, "A");
+    }
 }

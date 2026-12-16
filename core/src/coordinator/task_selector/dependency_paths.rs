@@ -19,7 +19,7 @@ pub(super) fn dependency_paths<'a>(
     task: &'a Task,
     tasks_by_id: &'a HashMap<&'a str, &'a Task>,
     satisfied_ids: &'a HashSet<String>,
-    matches_root: fn(&Task) -> bool,
+    matches_root: impl Fn(&Task) -> bool + 'a,
 ) -> impl Iterator<Item = Vec<&'a str>> + 'a {
     let mut pending = vec![(task, None)];
     let mut parents = HashMap::new();

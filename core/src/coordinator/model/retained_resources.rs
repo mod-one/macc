@@ -1,6 +1,43 @@
 //! Preserve parked workers' exclusive resources when recomputing active locks.
 use super::*;
 
+impl ResourceLock {
+    pub(crate) fn retained_owner(&self) -> Option<&str> {
+        if self.claim_id != "retained-prd" {
+            return None;
+        }
+        self.task_id
+            .strip_prefix("retained-prd:")
+            .filter(|id| !id.is_empty())
+    }
+
+    pub fn describe(&self, name: &str) -> String {
+        match self.retained_owner() {
+            Some(owner) => format!("{name} (retained PRD, task {owner})"),
+            None => format!("{name} (task {})", self.task_id),
+        }
+    }
+
+    fn excludes(&self, task: &Task) -> bool {
+        !self.task_id.is_empty() && (self.task_id != task.id || self.retained_owner().is_some())
+    }
+}
+
+impl TaskRegistry {
+    pub fn conflicting_locks<'a>(
+        &'a self,
+        task: &'a Task,
+    ) -> impl Iterator<Item = (&'a str, &'a ResourceLock)> {
+        task.exclusive_resources
+            .iter()
+            .filter(|name| !name.is_empty())
+            .filter_map(|name| {
+                let lock = self.resource_locks.get(name)?;
+                lock.excludes(task).then_some((name.as_str(), lock))
+            })
+    }
+}
+
 pub(super) fn restore(
     registry: &mut TaskRegistry,
     previous: &BTreeMap<String, ResourceLock>,

@@ -2872,6 +2872,18 @@ impl AppState {
         });
     }
 
+    pub(crate) fn queue_resource_pause(&self) -> Option<&str> {
+        self.coordinator_pause_error
+            .as_deref()
+            .into_iter()
+            .chain(
+                self.coordinator_pause_summary
+                    .as_ref()
+                    .map(|s| s.cause.as_str()),
+            )
+            .find(|message| macc_core::prd_queue::reporting::is_resource_wait(message))
+    }
+
     pub(crate) fn queue_transition_pause(&self) -> Option<&str> {
         self.coordinator_pause_summary
             .as_ref()

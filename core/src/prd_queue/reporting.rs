@@ -2,6 +2,87 @@
 use super::*;
 use crate::config::CoordinatorConfig;
 
+pub const RESOURCE_WAIT: &str = "MACC-PRD-RESOURCE-WAIT";
+
+pub fn is_resource_wait(message: &str) -> bool {
+    message.contains(RESOURCE_WAIT)
+        || (message.contains("Coordinator made no progress for ")
+            && message.contains("exclusive resources held:"))
+}
+
+/// Read-only preview for a failed run written by an older coordinator.
+/// A restart must run normal dispatch again, never requeue or edit a worker.
+#[derive(Serialize)]
+pub struct ResourceWait {
+    pub owners: Vec<String>,
+    pub released_tasks: Vec<String>,
+}
+
+pub fn retained_resource_wait(
+    root: &Path,
+    config: &CoordinatorConfig,
+) -> Result<Option<ResourceWait>> {
+    let queue = load(root)?;
+    let Some(entry) = queue.entries.get(queue.next) else {
+        return Ok(None);
+    };
+    if !queue.matches_config(config)
+        || queue.continuity.is_switching()
+        || queue.continuity.parked.is_empty()
+        || !queue.reason.as_deref().is_some_and(is_resource_wait)
+        || !matches!(queue.status.as_str(), "failed" | "blocked")
+    {
+        return Ok(None);
+    }
+    if format!("{:x}", Sha256::digest(read(&root.join(&entry.path))?)) != entry.fingerprint {
+        return Ok(None);
+    }
+    let mut registry = crate::coordinator_storage::CoordinatorReader::configured(
+        &crate::ProjectPaths::from_root(root),
+        Some(config),
+        &Default::default(),
+    )?
+    .registry()?;
+    let mut waiting = Vec::new();
+    let mut owners = std::collections::BTreeSet::new();
+    for task in registry
+        .tasks
+        .iter()
+        .filter(|t| t.state == "todo" && entry.task_ids.contains(&t.id))
+    {
+        let mut held = false;
+        for (resource, lock) in registry.conflicting_locks(task) {
+            if let Some(owner) = lock.retained_owner() {
+                if !queue.continuity.parked.values().any(|r| {
+                    r.find_task(owner)
+                        .is_some_and(|t| t.exclusive_resources.iter().any(|name| name == resource))
+                }) {
+                    return Ok(None);
+                }
+                owners.insert(lock.describe(resource));
+                held = true;
+            }
+        }
+        if held {
+            waiting.push(task.id.clone());
+        }
+    }
+    if waiting.is_empty() {
+        return Ok(None);
+    }
+    sync_dependencies(root, &root.join(&entry.path), &mut registry)?;
+    registry.recompute_resource_locks(&crate::coordinator::helpers::now_iso_coordinator());
+    waiting.retain(|id| {
+        registry
+            .find_task(id)
+            .is_some_and(|task| registry.conflicting_locks(task).next().is_none())
+    });
+    Ok(Some(ResourceWait {
+        owners: owners.into_iter().collect(),
+        released_tasks: waiting,
+    }))
+}
+
 pub fn is_transition_error(message: &str) -> bool {
     message.contains(transition::CODE)
         || (message.contains("Cannot replace registry with ")

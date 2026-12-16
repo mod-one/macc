@@ -372,6 +372,7 @@ fn update_parked(progress: &mut Progress, index: usize, plan: &Plan) -> Result<(
         task.coordinator_tool = definition.coordinator_tool;
         task.dependencies = definition.dependencies;
         task.exclusive_resources = definition.exclusive_resources;
+        task.retained_resources = definition.retained_resources;
         if let Some(mut block) = definition.blocked_on_external {
             block.source = crate::coordinator::model::ExternalBlockSource::Prd;
             task.blocked_on_external = Some(block);

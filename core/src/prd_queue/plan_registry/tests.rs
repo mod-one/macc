@@ -372,7 +372,8 @@ fn supervisor_wait_keeps_independent_prds_available_without_early_restore() {
         .insert("decision_wait".into(), json!(decision.id));
     progress.continuity.parked.insert(0, retained.clone());
     assert_eq!(
-        super::super::continuity::decision_ready(root, &progress, "main").unwrap(),
+        super::super::continuity::decision_ready(root, &progress, &TaskRegistry::default(), "main")
+            .unwrap(),
         None
     );
     progress.next = 0;

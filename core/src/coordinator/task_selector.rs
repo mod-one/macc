@@ -136,7 +136,6 @@ fn next_dispatch(registry: &TaskRegistry, config: &TaskSelectorConfig) -> NextDi
         }
     }
 
-    let resource_locks = &registry.resource_locks;
     let mut candidates: Vec<(i32, String, String, SelectedTask)> = Vec::new();
 
     for task in &registry.tasks {
@@ -174,7 +173,7 @@ fn next_dispatch(registry: &TaskRegistry, config: &TaskSelectorConfig) -> NextDi
         {
             continue;
         }
-        if !resources_available(task, resource_locks) {
+        if registry.conflicting_locks(task).next().is_some() {
             continue;
         }
         if write_scope_holder(task, registry).is_some() {
@@ -537,6 +536,22 @@ pub fn diagnose_unschedulable_tasks(
                 });
                 continue;
             }
+            if let Some(path) = dependency_paths(task, &tasks_by_id, &satisfied_ids, |root| {
+                root.state == "todo"
+                    && registry
+                        .conflicting_locks(root)
+                        .any(|(_, lock)| lock.retained_owner().is_some())
+            })
+            .next()
+            {
+                out.push(UnschedulableTask {
+                    id: task.id.clone(),
+                    reason: format!("waiting on a retained resource via {}", path.join(" -> ")),
+                    branch,
+                    cause: DispatchWait::BlockedDependency,
+                });
+                continue;
+            }
             let approvals: Vec<_> = dependency_paths(
                 task,
                 &tasks_by_id,
@@ -563,23 +578,29 @@ pub fn diagnose_unschedulable_tasks(
             );
             continue;
         }
-        let held: Vec<String> = task
-            .exclusive_resources
-            .iter()
-            .filter(|resource| !resource.is_empty())
-            .filter(|resource| {
-                registry
-                    .resource_locks
-                    .get(*resource)
-                    .is_some_and(|lock| !lock.task_id.is_empty() && lock.task_id != task.id)
-            })
-            .cloned()
-            .collect();
+        let held: Vec<_> = registry.conflicting_locks(task).collect();
         if !held.is_empty() {
-            push(
-                &mut out,
-                format!("exclusive resources held: {}", held.join(", ")),
-            );
+            let retained = held.iter().any(|(_, lock)| lock.retained_owner().is_some());
+            let details = held
+                .iter()
+                .map(|(name, lock)| lock.describe(name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let reason = format!("exclusive resources held: {details}");
+            out.push(UnschedulableTask {
+                id: task.id.clone(),
+                reason: if retained {
+                    format!("{} {reason}", crate::prd_queue::reporting::RESOURCE_WAIT)
+                } else {
+                    reason
+                },
+                branch,
+                cause: if retained {
+                    DispatchWait::BlockedRoot
+                } else {
+                    DispatchWait::Other
+                },
+            });
             continue;
         }
         if let Some((other, pattern)) = write_scope_holder(task, registry) {
@@ -851,21 +872,6 @@ fn write_scope_holder(task: &Task, registry: &TaskRegistry) -> Option<(String, S
                 )
             })
         })
-    })
-}
-
-fn resources_available(
-    task: &Task,
-    locks: &BTreeMap<String, crate::coordinator::model::ResourceLock>,
-) -> bool {
-    task.exclusive_resources.iter().all(|resource| {
-        if resource.is_empty() {
-            return true;
-        }
-        match locks.get(resource) {
-            Some(lock) => lock.task_id.is_empty() || lock.task_id == task.id,
-            None => true,
-        }
     })
 }
 

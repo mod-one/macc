@@ -101,6 +101,23 @@ pub struct Pending {
     pub trigger: Value,
 }
 
+pub(super) fn resource_wait(
+    paths: &ProjectPaths,
+    incident: &Incident,
+    canonical: &CanonicalConfig,
+) -> Result<Option<macc_core::prd_queue::reporting::ResourceWait>> {
+    let Some(config) = canonical.automation.coordinator.as_ref() else {
+        return Ok(None);
+    };
+    if !incident.tasks.is_empty()
+        || !incident.parked_tasks.is_empty()
+        || !macc_core::prd_queue::reporting::is_resource_wait(&incident.reason)
+    {
+        return Ok(None);
+    }
+    macc_core::prd_queue::reporting::retained_resource_wait(&paths.root, config)
+}
+
 pub fn context(
     paths: &ProjectPaths,
     incident: &Incident,
@@ -152,6 +169,10 @@ pub fn context(
         "tools":canonical.tools,"supervisor":canonical.automation.supervisor,
         "prd_queue":canonical.automation.coordinator.as_ref().map(|c|json!({"files":c.prd_files,"entries":macc_core::prd_queue::validate(&paths.root,&c.prd_files).ok(),"progress":macc_core::prd_queue::load(&paths.root).ok()})),
         "decision_gates":macc_core::coordinator::decisions::gate_revision(&paths.root,&incident.tasks.iter().map(|t|t.id.clone()).collect::<Vec<_>>())?,"availability":availability,"decision_policy":canonical.automation.coordinator.as_ref().and_then(|c|c.decisions.as_ref()),"checkpoint_revision":macc_core::session_store::checkpoints::recovery::revision(&paths.root,&incident.tasks.iter().map(|t|t.id.clone()).collect::<Vec<_>>())?});
+    // Lease expiry can change eligibility without any change to Git or the queue.
+    if let Some(wait) = resource_wait(paths, incident, canonical)? {
+        context["retained_resource_wait"] = json!(wait);
+    }
     if let Some(candidate) = super::candidate::Candidate::load(&paths.root, &incident.id)? {
         context["verified_candidate"] = json!(candidate.commit);
     }
@@ -333,6 +354,16 @@ pub fn next_action(pending: &Pending, report: &Intervention, max_attempts: u32) 
             return Some(format!("Automatic retries stopped: {} attempts produced the same result with unchanged evidence. {action} MACC retries automatically once the evidence changes (task state, checkpoint, decisions or reference branch); to retry now run `{RETRY}`. {}", pending.attempts, report.detail));
         }
         return Some(format!("{action} {}", report.detail));
+    }
+    if report.diagnosis.as_ref().is_some_and(|d| {
+        d.summary
+            .starts_with(macc_core::prd_queue::reporting::RESOURCE_WAIT)
+    }) {
+        match report.status.as_str() {
+            "waiting_condition" => return Some("Review the owning task in the Inbox. MACC rechecks the reservations automatically.".into()),
+            "ready_to_resume" => return Some("Run `macc coordinator resume` to refresh resource reservations.".into()),
+            _ => {}
+        }
     }
     if report.status == "ready_to_resume" {
         return Some("Worker recovery completed. Start `macc coordinator run` when ready.".into());
@@ -694,6 +725,11 @@ pub fn restore_previous(
         .tasks
         .iter()
         .any(macc_core::coordinator::scoped_prd::is_dispatch_failure)
+    {
+        return None;
+    }
+    if macc_core::prd_queue::reporting::is_resource_wait(&incident.reason)
+        && context.get("retained_resource_wait").is_some()
     {
         return None;
     }

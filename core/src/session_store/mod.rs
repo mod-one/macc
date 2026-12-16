@@ -6,7 +6,7 @@ mod db;
 pub(crate) use db::{
     active as active_database, readonly as readonly_database, snapshot as snapshot_database,
 };
-pub(crate) use leases::verify as verify_lease;
+pub(crate) use leases::{verify as verify_lease, worktree_leased};
 pub(crate) use migration::stopped as require_stopped;
 pub mod decision_wait;
 pub(crate) mod fingerprint;

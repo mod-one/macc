@@ -168,6 +168,19 @@ fn check_scheduler_contract(task: &Value, result: &mut ValidationResult) {
         .get("id")
         .and_then(Value::as_str)
         .unwrap_or("<unknown>");
+    if let Some(retained) = task.get("retained_resources") {
+        let exclusive = task.get("exclusive_resources").and_then(Value::as_array);
+        if !retained.as_array().is_some_and(|items| {
+            items.iter().all(|item| {
+                item.as_str().is_some_and(|s| !s.trim().is_empty())
+                    && exclusive.is_some_and(|resources| resources.contains(item))
+            })
+        }) {
+            result.add_error(format!(
+                "Task '{task_id}' requires retained_resources to be a list of names from exclusive_resources"
+            ));
+        }
+    }
     if let Some(block) = task.get("blocked_on_external") {
         let valid = block.as_object().is_some_and(|object| {
             ["reason", "clears_when"].iter().all(|field| {
@@ -322,6 +335,17 @@ mod tests {
         let result = validate_prd_file(&path, Some(&root));
         let _ = fs::remove_dir_all(root);
         result
+    }
+
+    #[test]
+    fn retention_requires_an_exclusive_resource() {
+        let result = validate(serde_json::json!({"tasks":[{
+            "id":"TASK-1", "exclusive_resources":["lab"], "retained_resources":["unknown"]
+        }]}));
+        assert!(result
+            .errors
+            .iter()
+            .any(|message| message.contains("retained_resources")));
     }
 
     #[test]

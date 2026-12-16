@@ -48,6 +48,24 @@ impl LaunchedGroup {
         }
     }
 
+    /// The launcher may have exited while its provider is still draining.
+    pub(crate) fn has_live_members(&self) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: signal zero only checks whether the group exists. Avoid
+            // walking /proc for historical registrations that are already gone.
+            if self.leader > 1
+                && unsafe { libc::killpg(self.leader, 0) } < 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return Ok(false);
+            }
+            Ok(!linux::members(self)?.is_empty())
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.is_running()
+    }
+
     pub fn stop(&self, graceful: bool, grace: std::time::Duration) -> Result<usize> {
         #[cfg(target_os = "linux")]
         {

@@ -151,16 +151,12 @@ pub(super) fn ids(
                 {
                     return Err(invalid(format!("Retained task '{}' has no valid external resumption condition; propose a reviewed repair before continuing", task.id)));
                 }
-                if task.is_active()
-                    || task
-                        .task_runtime
-                        .pid
-                        .is_some_and(crate::coordinator::helpers::is_pid_running)
-                {
+                if !super::resources::idle(task) {
                     return Err(invalid(format!("Retained task '{}' is still active; inspect its worker before continuing the queue", task.id)));
                 }
                 if task.state == "blocked"
-                    && task.task_runtime.last_error_code.is_some()
+                    && (task.task_runtime.last_error_code.is_some()
+                        || blocked_decision_id(task).is_some())
                     && !matches!(
                         task.task_runtime.last_error_code.as_deref(),
                         Some("E904" | "E905")

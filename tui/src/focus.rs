@@ -165,12 +165,17 @@ pub(super) fn widget_input(state: &mut AppState, key: KeyCode) {
                 _ => {}
             }
         }
-        Layer::Paused if state.queue_transition_pause().is_some() => match key {
-            KeyCode::Char('u') => state.resume_signal_after_coordinator_pause(),
-            KeyCode::Char('o') => state.open_logs_after_coordinator_pause(),
-            KeyCode::Esc => state.stop_after_coordinator_pause(),
-            _ => {}
-        },
+        Layer::Paused
+            if state.queue_transition_pause().is_some()
+                || state.queue_resource_pause().is_some() =>
+        {
+            match key {
+                KeyCode::Char('u') => state.resume_signal_after_coordinator_pause(),
+                KeyCode::Char('o') => state.open_logs_after_coordinator_pause(),
+                KeyCode::Esc => state.stop_after_coordinator_pause(),
+                _ => {}
+            }
+        }
         Layer::Paused => match key {
             KeyCode::Char('r') | KeyCode::Enter => state.retry_after_coordinator_pause(),
             KeyCode::Char('s') => state.skip_after_coordinator_pause(),

@@ -114,6 +114,18 @@ fn external_wait_continues_independent_prds_without_credit_or_worker_resource_re
     mixed.tasks[1].state = "merged".into();
     assert!(select_next_ready_task_typed(&mixed, &selector).is_none());
     assert!(parkable(root, &progress, &mixed).unwrap());
+    std::fs::write(
+        root.join("last.json"),
+        json!({"tasks":[
+            {"id":"NEXT","exclusive_resources":["documentation"]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    progress
+        .entries
+        .push(validate(root, &["last.json".into()]).unwrap().remove(0));
+    assert_eq!(next_ready(root, &progress, &mixed).unwrap(), Some(4));
     assert!(!registry.tasks[0].satisfies_dependants());
     assert_eq!(progress.completed_count(), 0);
 }
@@ -197,4 +209,33 @@ fn pure_resource_conflicts_and_unresolved_conditions_are_not_independent_work() 
     assert!(next_ready(root, &progress, &registry).is_err());
     progress.entries[3] = validate(root, &["mixed.json".into()]).unwrap().remove(0);
     assert_eq!(next_ready(root, &progress, &registry).unwrap(), None);
+}
+
+#[test]
+fn explicit_reservations_only_apply_to_idle_verified_waits() {
+    let (tmp, _, progress, mut registry) = fixture();
+    let root = tmp.path();
+    let task = &mut registry.tasks[0];
+    task.exclusive_resources.push("dedicated-slot".into());
+    task.retained_resources = Some(BTreeSet::from(["dedicated-slot".into()]));
+    let locks = resources::reserved(root, &progress, &registry, None).unwrap();
+    assert_eq!(
+        locks,
+        BTreeMap::from([("dedicated-slot".into(), "ROOT".into())])
+    );
+    registry.tasks[0].task_runtime.pid = Some(i64::from(std::process::id()));
+    assert_eq!(
+        resources::reserved(root, &progress, &registry, None)
+            .unwrap()
+            .len(),
+        2
+    );
+    registry.tasks[0].task_runtime.pid = None;
+    registry.tasks[0].task_runtime.last_error_code = Some("E901".into());
+    assert_eq!(
+        resources::reserved(root, &progress, &registry, None)
+            .unwrap()
+            .len(),
+        2
+    );
 }

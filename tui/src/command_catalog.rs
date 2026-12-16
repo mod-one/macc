@@ -207,7 +207,7 @@ fn pause_commands(state: &AppState) -> Vec<Command> {
     if summary.is_some_and(|s| s.scoped_prd.is_some()) {
         return rows(vec![(k::ch('o'), "Open logs"), (k::ESC, "Keep stopped")]);
     }
-    if state.queue_transition_pause().is_some() {
+    if state.queue_transition_pause().is_some() || state.queue_resource_pause().is_some() {
         return rows(vec![
             (k::ch('u'), "Resume queue"),
             (k::ch('o'), "Open logs"),

@@ -305,7 +305,15 @@ fn phase_output(
                 if first {
                     libc::kill(runner_pid as libc::pid_t, libc::SIGTERM);
                 }
-                if parent_exited || since.elapsed() >= std::time::Duration::from_secs(3) {
+                // Session finalization alone can wait eight seconds for the
+                // authority lock. Allow checkpoint capture and fenced release
+                // to finish after the provider has drained.
+                if parent_exited
+                    || since.elapsed()
+                        >= std::time::Duration::from_secs(
+                            coordinator_runtime::FORCE_KILL_GRACE_SECONDS,
+                        )
+                {
                     libc::killpg(runner_pid as libc::pid_t, libc::SIGKILL);
                 }
             }

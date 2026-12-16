@@ -350,7 +350,7 @@ fn verify_retained_wake(active_has_decision: bool) {
 
     approve(root, &mut store, &decision);
     assert_eq!(
-        continuity::decision_ready(root, &load(root).unwrap(), "main").unwrap(),
+        continuity::decision_ready(root, &load(root).unwrap(), &active, "main").unwrap(),
         None
     );
     assert!(super::super::wake::eligible_wake(root).unwrap().is_none());
@@ -377,7 +377,7 @@ fn verify_retained_wake(active_has_decision: bool) {
         &mut BTreeSet::new()
     )
     .unwrap());
-    let target = continuity::decision_ready(root, &progress, "main")
+    let target = continuity::decision_ready(root, &progress, &active, "main")
         .unwrap()
         .unwrap();
     assert_eq!(target, 0);

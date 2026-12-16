@@ -38,6 +38,35 @@ pub(super) async fn intervene(
     }
     let progress = super::report::Progress { paths, config, dir };
     config.validate()?;
+    // Recheck under the intervention lock before acting on the watchdog preview.
+    if let Some(wait) = super::policy::resource_wait(paths, &current, canonical)? {
+        let released = !wait.released_tasks.is_empty();
+        report.detail = format!(
+            "{} · prior reservations: {} · {}",
+            macc_core::prd_queue::reporting::RESOURCE_WAIT,
+            wait.owners.join(", "),
+            if released {
+                format!("resources available for {}", wait.released_tasks.join(", "))
+            } else {
+                "waiting for release".into()
+            }
+        );
+        report.diagnosis = Some(repair::Diagnosis {
+            summary: report.detail.clone(),
+            task_ids: wait.released_tasks,
+            restart_only: released,
+            ..Default::default()
+        });
+        if !released {
+            report.status = "waiting_condition".into();
+        } else if config.auto_restart && restart_allowed {
+            report.restart_only = true;
+            restart(paths, canonical, report, lock, &progress).await?;
+        } else {
+            report.status = "ready_to_resume".into();
+        }
+        return Ok(());
+    }
     if super::scoped_prd_recovery::handle(paths, canonical, config, report, &progress)? {
         if config.auto_restart && restart_allowed {
             report.restart_only = true;

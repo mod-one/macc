@@ -77,7 +77,7 @@ pub(super) fn first_open(progress: &Progress) -> usize {
 
 pub(super) fn parkable(root: &Path, progress: &Progress, registry: &TaskRegistry) -> Result<bool> {
     let (delivered, mut waiting) = ids(root, progress, registry)?;
-    let reservations = resources::reserved(progress, registry, None)?;
+    let reservations = resources::reserved(root, progress, registry, None)?;
     let entry = &progress.entries[progress.next];
     let remaining = incomplete_tasks(entry, registry);
     if remaining.is_empty() {
@@ -112,13 +112,7 @@ pub(super) fn parkable(root: &Path, progress: &Progress, registry: &TaskRegistry
             .tasks
             .iter()
             .chain(progress.continuity.parked.values().flat_map(|r| &r.tasks))
-            .all(|t| {
-                !t.is_active()
-                    && !t
-                        .task_runtime
-                        .pid
-                        .is_some_and(crate::coordinator::helpers::is_pid_running)
-            }))
+            .all(resources::idle))
 }
 
 pub(super) fn next_ready(
@@ -158,7 +152,7 @@ pub(super) fn next_ready(
             continue;
         }
         let saved = progress.continuity.parked.get(&index);
-        let reservations = resources::reserved(progress, registry, Some(index))?;
+        let reservations = resources::reserved(root, progress, registry, Some(index))?;
         if prd.tasks.iter().any(|task| {
             let previous = saved.and_then(|r| r.find_task(&task.id));
             let mut effective = previous.cloned().unwrap_or_default();
@@ -231,11 +225,15 @@ pub(super) fn finish_switch(
     if !progress.continuity.switching {
         return Ok(());
     }
-    let registry = progress
+    let mut registry = progress
         .continuity
         .parked
         .get(&progress.next)
+        .cloned()
         .ok_or_else(|| invalid("Missing registry for incomplete PRD switch"))?;
+    // Never reinstall a stale reservation snapshot from an earlier switch.
+    resources::install(&paths.root, progress, &mut registry)?;
+    registry.recompute_resource_locks(&crate::coordinator::helpers::now_iso_coordinator());
     let mut args = Default::default();
     crate::service::coordinator_workflow::apply_storage_mode_args(
         &mut args,
@@ -304,7 +302,7 @@ pub(super) fn continuation_target(
     registry: &TaskRegistry,
     config: &CoordinatorConfig,
 ) -> Result<Option<usize>> {
-    if let Some(target) = decision_ready(root, progress, &reference(config))? {
+    if let Some(target) = decision_ready(root, progress, registry, &reference(config))? {
         return Ok(Some(target));
     }
     next_ready(root, progress, registry)
@@ -396,6 +394,7 @@ pub fn answer_plan(root: &Path, id: &str) -> Result<(decisions::Store, decisions
 pub(super) fn decision_ready(
     root: &Path,
     progress: &Progress,
+    active: &TaskRegistry,
     reference: &str,
 ) -> Result<Option<usize>> {
     if progress.continuity.parked.is_empty() {
@@ -413,7 +412,14 @@ pub(super) fn decision_ready(
             if evidence::registered_wait(root, entry, registry, task, Some((&store, reference)))?
                 == Some(evidence::DecisionWait::Answered { projected: true })
             {
-                return Ok(Some(i));
+                let reservations = resources::reserved(root, progress, active, Some(i))?;
+                if task
+                    .exclusive_resources
+                    .iter()
+                    .all(|name| !reservations.contains_key(name))
+                {
+                    return Ok(Some(i));
+                }
             }
         }
     }
@@ -504,11 +510,7 @@ pub(crate) fn sync_dependencies(
     }
     let (delivered, waiting) = ids(root, &progress, registry)?;
     registry.external_merged_task_ids = delivered;
-    let reservations = resources::reserved(&progress, registry, Some(progress.next))?;
-    registry.extra.insert(
-        "queue_resource_reservations".into(),
-        serde_json::json!(reservations),
-    );
+    resources::install(root, &progress, registry)?;
     let waiting: BTreeSet<_> = waiting
         .into_iter()
         .filter(|id| !entry.task_ids.contains(id))

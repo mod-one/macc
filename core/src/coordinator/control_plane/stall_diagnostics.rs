@@ -16,12 +16,15 @@ pub fn diagnose_stall_native(
     state: &CoordinatorRunState,
 ) -> crate::coordinator::engine::StallDiagnosis {
     let cfg = CoordinatorConfigResolved::resolve(coordinator);
-    let Ok(registry_value) =
-        crate::coordinator::state::coordinator_state_registry_load(repo_root, &BTreeMap::new())
-    else {
+    let Ok(registry) = crate::coordinator_storage::CoordinatorReader::configured(
+        &crate::ProjectPaths::from_root(repo_root),
+        coordinator,
+        env_cfg,
+    )
+    .and_then(|reader| reader.registry()) else {
         return crate::coordinator::engine::StallDiagnosis::default();
     };
-    let Ok(registry) = crate::coordinator::model::TaskRegistry::from_value(&registry_value) else {
+    let Ok(registry_value) = registry.to_value() else {
         return crate::coordinator::engine::StallDiagnosis::default();
     };
     let selector_cfg = build_task_selector_config(
@@ -311,5 +314,40 @@ mod tests {
                 && l.contains("TODO-CHILD")));
         value["tasks"].as_array_mut().unwrap().pop();
         assert_eq!(inspect(&value).disposition, StallDisposition::Blocked);
+    }
+
+    #[test]
+    fn retained_resource_and_its_dependants_are_a_recorded_wait() {
+        let tmp = tempfile::tempdir().unwrap();
+        let value = serde_json::json!({
+            "tasks":[
+                {"id":"WEB","state":"todo","exclusive_resources":["device"]},
+                {"id":"DOC","state":"todo","dependencies":["WEB"]},
+                {"id":"END","state":"todo","dependencies":["DOC"]}
+            ],
+            "queue_resource_reservations":{"device":"NATIVE"},
+            "resource_locks":{"device":{"task_id":"retained-prd:NATIVE","claim_id":"retained-prd"}}
+        });
+        crate::coordinator::state::coordinator_state_registry_save(
+            tmp.path(),
+            &BTreeMap::new(),
+            &value,
+        )
+        .unwrap();
+        let summary = diagnose_stall_native(
+            tmp.path(),
+            &Default::default(),
+            None,
+            &Default::default(),
+            &CoordinatorRunState::new(),
+        );
+        assert_eq!(summary.disposition, StallDisposition::Blocked);
+        assert!(summary.lines.iter().any(|line| line.contains("WEB")
+            && line.contains("device")
+            && line.contains("NATIVE")));
+        assert!(summary
+            .lines
+            .iter()
+            .any(|line| line.contains("DOC") && line.contains("END")));
     }
 }

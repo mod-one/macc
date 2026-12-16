@@ -480,6 +480,9 @@ pub struct Task {
     pub dependencies: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclusive_resources: Vec<String>,
+    /// Subset that stays reserved across a verified external wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_resources: Option<BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_on_external: Option<ExternalTaskBlock>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -758,6 +761,9 @@ pub struct PrdTaskInput {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub exclusive_resources: Vec<String>,
+    /// Subset that stays reserved across a verified external wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_resources: Option<BTreeSet<String>>,
     #[serde(
         default,
         deserialize_with = "external_block::deserialize",
@@ -853,19 +859,7 @@ impl TaskRegistry {
         // an unchanged registry stays equal to its stored copy.
         let previous = std::mem::take(&mut self.resource_locks);
         for task in &self.tasks {
-            if task.id.is_empty() {
-                continue;
-            }
-            if !matches!(
-                task.state.as_str(),
-                "claimed"
-                    | "in_progress"
-                    | "testing"
-                    | "reviewing"
-                    | "pr_open"
-                    | "changes_requested"
-                    | "queued"
-            ) {
+            if task.id.is_empty() || !task.is_active() {
                 continue;
             }
             let worktree_path = task

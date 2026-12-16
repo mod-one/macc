@@ -42,12 +42,15 @@ fn claim_resume_and_fencing_are_durable_and_idempotent() {
     activate(r.path());
     let first_request = request(r.path(), "A", "performer", "future-tool");
     let first = acquire(r.path(), &first_request).unwrap();
+    let worktree = first_request.identity["execution_root"].as_str().unwrap();
+    assert!(worktree_leased(r.path(), worktree).unwrap());
     let replay = acquire(r.path(), &first_request).unwrap();
     assert_eq!(first.key.lease_token, replay.key.lease_token);
     assert_eq!(first.key.generation, 1);
     heartbeat(r.path(), &first.key).unwrap();
     release(r.path(), &first.key, true).unwrap();
     release(r.path(), &first.key, true).unwrap();
+    assert!(!worktree_leased(r.path(), worktree).unwrap());
     assert!(acquire(r.path(), &first_request).is_err());
     let mut next = first_request.clone();
     next.request_id = uuid::Uuid::new_v4().to_string();

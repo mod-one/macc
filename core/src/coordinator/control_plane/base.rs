@@ -455,6 +455,7 @@ pub fn sync_registry_from_prd_native(
         task.coordinator_tool = prd_task.coordinator_tool.clone();
         task.dependencies = prd_task.dependencies.clone();
         task.exclusive_resources = prd_task.exclusive_resources.clone();
+        task.retained_resources = prd_task.retained_resources.clone();
         if let Some(mut block) = prd_task.blocked_on_external.clone() {
             block.source = crate::coordinator::model::ExternalBlockSource::Prd;
             task.blocked_on_external = Some(block);
@@ -905,6 +906,16 @@ async fn advance_owned(
                     // Launch only after the registry snapshot is committed:
                     // context preparation before worker execution is itself a writer.
                     if pending_phase.is_none() {
+                        // Restored review/fix phases bypass the normal todo selector.
+                        if let Some((name, lock)) =
+                            registry_snapshot.conflicting_locks(&task_snapshot).next()
+                        {
+                            return Err(MaccError::Validation(format!(
+                                "Coordinator cannot continue: {} {task_id} awaits {}",
+                                crate::prd_queue::reporting::RESOURCE_WAIT,
+                                lock.describe(name)
+                            )));
+                        }
                         pending_phase = Some((task_snapshot, mode, transition));
                         progressed = true;
                     }

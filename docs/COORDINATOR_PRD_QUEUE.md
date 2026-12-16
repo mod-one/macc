@@ -23,6 +23,22 @@ A verification explicitly disabled or superseded by a plan decision may finish i
 
 Resume checks manually integrated task commits against the reference branch. An open external check appears alongside the Git result. Supply its result or request a governed deferral in the Inbox. With supervisor automatic restart enabled, MACC records the wait and rechecks it when the answer is recorded. Otherwise, run `macc coordinator resume` again. Dependent tasks become eligible when their prerequisites satisfy delivery.
 
+### Resource reservations during an external wait
+
+When the queue parks a PRD for a recorded decision or external prerequisite, MACC keeps the worker assignment and its local changes. Once the worker is idle and the session lease is clear, independent tasks can use its execution resources. Dependencies and required PRD completion still apply. Resume recalculates reservations, including those saved by earlier releases.
+
+Use `retained_resources` on a task to specify which of its `exclusive_resources` must stay reserved while parked. An empty list releases all execution resources during that wait.
+
+```json
+{
+  "id": "VERIFY",
+  "exclusive_resources": ["test-device-01", "documentation"],
+  "retained_resources": ["test-device-01"]
+}
+```
+
+If the field is omitted, MACC keeps names containing a whole component such as `device`, `lab`, `hardware`, `fixture`, `bench`, `tablet` or `phone` (case-insensitive, separated by non-alphanumeric characters). List any other dedicated equipment explicitly. A retained reservation identifies the owning task in the dispatch diagnostic. The task must reacquire all its exclusive resources to resume execution.
+
 ### Session contention and interrupted fixes
 
 Checkpoint preparation and session acquisition wait for the project lock in three windows of 8, 16 and 32 seconds. Only lock acquisition repeats. If all three windows expire, `MACC_SESSION_AUTHORITY_BUSY` identifies the operation and last observed holder. No model acknowledgement is due before a provider starts. For a retained development attempt, use `macc coordinator resume` once the store is available.

@@ -1961,97 +1961,17 @@ impl SqliteStorage {
     }
 
     fn recompute_resource_locks(&self, tx: &rusqlite::Transaction<'_>, now: &str) -> Result<()> {
-        tx.execute("DELETE FROM resource_locks", [])
-            .map_err(sql_err)?;
-        let mut stmt = tx
-            .prepare("SELECT payload_json FROM tasks ORDER BY task_id")
-            .map_err(sql_err)?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(sql_err)?;
-        let mut existing = std::collections::BTreeSet::new();
-        for row in rows {
-            let raw = row.map_err(sql_err)?;
-            let task: Task = match serde_json::from_str(&raw) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            if !is_active_state(&task.state) {
-                continue;
-            }
-            if task.worktree.is_none() {
-                continue;
-            }
-            if task.id.is_empty() {
-                continue;
-            }
-            let worktree_path = task
-                .worktree
-                .as_ref()
-                .and_then(|v| v.worktree_path.clone())
-                .unwrap_or_default();
-            let locked_at = task
-                .claimed_at
-                .as_deref()
-                .filter(|v| !v.is_empty())
-                .unwrap_or(now)
-                .to_string();
-            let claim_id = task
-                .task_runtime
-                .claim_id
-                .clone()
-                .filter(|s| !s.is_empty())
-                .or(task.task_runtime.active_session_id.clone())
-                .unwrap_or_else(|| format!("unclaimed-{}", task.id));
-
-            let expires_at = task.task_runtime.lease_expires_at.clone();
-
-            for resource_name in &task.exclusive_resources {
-                if resource_name.is_empty() || existing.contains(resource_name) {
-                    continue;
-                }
-                let lock = ResourceLock {
-                    task_id: task.id.clone(),
-                    claim_id: claim_id.clone(),
-                    worktree_path: worktree_path.clone(),
-                    locked_at: locked_at.clone(),
-                    expires_at: expires_at.clone(),
-                    extra: Default::default(),
-                };
-                let lock_json = serde_json::to_value(&lock).map_err(|e| MaccError::Storage {
-                    backend: "sqlite",
-                    message: format!(
-                        "Failed to serialize typed resource lock '{}': {}",
-                        resource_name, e
-                    ),
-                })?;
-                let payload = if worktree_path.is_empty() {
-                    // Keep historical shape where missing worktree_path becomes null in payload.
-                    let mut with_null = lock_json;
-                    with_null["worktree_path"] = Value::Null;
-                    with_null
-                } else {
-                    lock_json
-                };
-                tx.execute(
-                    "INSERT INTO resource_locks (resource, task_id, claim_id, acquired_at, expires_at, worktree_path, locked_at, payload_json, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        resource_name,
-                        task.id,
-                        claim_id,
-                        locked_at, // acquired_at
-                        expires_at,
-                        worktree_path,
-                        locked_at,
-                        serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string()),
-                        now
-                    ],
-                )
-                .map_err(sql_err)?;
-                existing.insert(resource_name.to_string());
-            }
-        }
+        // Use the same owners as dispatch, including test/review phases and
+        // parked PRDs. Keep the metadata fallback in sync even on last release.
+        let mut registry = self.load_registry_with_conn(tx)?;
+        registry.recompute_resource_locks(now);
+        Self::write_lock_rows(tx, &registry, now)?;
+        let locks = serde_json::to_string(&registry.resource_locks)
+            .map_err(|e| MaccError::Validation(e.to_string()))?;
+        tx.execute(
+            "UPDATE metadata SET value=json_set(value,'$.resource_locks',json(?1)), updated_at=?2 WHERE key='registry_json'",
+            params![locks, now],
+        ).map_err(sql_err)?;
         Ok(())
     }
 
@@ -2418,8 +2338,6 @@ impl SqliteStorage {
             [],
         )
         .map_err(sql_err)?;
-        tx.execute("DELETE FROM resource_locks", [])
-            .map_err(sql_err)?;
         tx.execute("DELETE FROM jobs", []).map_err(sql_err)?;
 
         // The tasks live in their own table; `registry_json` keeps the rest of
@@ -2474,6 +2392,16 @@ impl SqliteStorage {
             self.insert_task_jobs(tx, task, runtime_updated)?;
         }
 
+        Self::write_lock_rows(tx, registry, now)
+    }
+
+    fn write_lock_rows(
+        tx: &rusqlite::Transaction<'_>,
+        registry: &TaskRegistry,
+        now: &str,
+    ) -> Result<()> {
+        tx.execute("DELETE FROM resource_locks", [])
+            .map_err(sql_err)?;
         for (resource, lock_value) in &registry.resource_locks {
             let task_id = lock_value.task_id.as_str();
             let claim_id = if lock_value.claim_id.is_empty() {
@@ -2918,13 +2846,6 @@ fn now_iso_string() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-fn is_active_state(state: &str) -> bool {
-    matches!(
-        state,
-        "claimed" | "in_progress" | "pr_open" | "changes_requested" | "queued"
-    )
-}
-
 fn default_registry() -> TaskRegistry {
     let mut registry = TaskRegistry {
         updated_at: Some(now_iso_string()),
@@ -3109,6 +3030,46 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn sqlite_phase_transitions_preserve_parked_locks_and_remove_finished_claims() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ProjectPaths::from_root(root.path());
+        let storage = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+        let registry = TaskRegistry::from_value(&json!({
+            "tasks":[{"id":"WEB","state":"todo","exclusive_resources":["docs"]}],
+            "queue_resource_reservations":{"lab":"NATIVE"}
+        }))
+        .unwrap();
+        storage
+            .save_snapshot(&CoordinatorSnapshot {
+                registry,
+                events: vec![],
+                cursor: None,
+            })
+            .unwrap();
+        for state in ["testing", "reviewing", "merged"] {
+            storage
+                .apply_transition(&TransitionMutation {
+                    task_id: "WEB".into(),
+                    new_state: state.into(),
+                    pr_url: String::new(),
+                    reviewer: String::new(),
+                    reason: String::new(),
+                    now: now_iso_string(),
+                })
+                .unwrap();
+            let registry = storage.load_registry().unwrap();
+            assert_eq!(
+                registry.resource_locks["lab"].task_id,
+                "retained-prd:NATIVE"
+            );
+            assert_eq!(
+                registry.resource_locks.contains_key("docs"),
+                state != "merged"
+            );
+        }
     }
 
     #[test]

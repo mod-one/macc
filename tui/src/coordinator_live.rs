@@ -82,17 +82,33 @@ pub(super) fn draw(f: &mut Frame, state: &AppState, body_area: Rect) {
         combined.spans.extend(counts.spans);
         vec![combined]
     };
-    if state
-        .coordinator_snapshot
-        .as_ref()
-        .is_some_and(|s| s.blocked > 0)
-    {
+    if let Some(snapshot) = &state.coordinator_snapshot {
         if let Some(registry) = state.coordinator_registry_for_render() {
-            let blocks = macc_core::runtime::blocked::BlockedBreakdown::from_registry(&registry);
-            lines.push(Line::styled(
-                blocks.label(),
-                Style::default().fg(theme.warn),
-            ));
+            if snapshot.blocked > 0 {
+                let blocks =
+                    macc_core::runtime::blocked::BlockedBreakdown::from_registry(&registry);
+                lines.push(Line::styled(
+                    blocks.label(),
+                    Style::default().fg(theme.warn),
+                ));
+            }
+            if let Some((task, locks)) = registry
+                .tasks
+                .iter()
+                .filter(|task| task.state == "todo")
+                .find_map(|task| {
+                    let locks = registry
+                        .conflicting_locks(task)
+                        .map(|(name, lock)| lock.describe(name))
+                        .collect::<Vec<_>>();
+                    (!locks.is_empty()).then_some((task, locks))
+                })
+            {
+                lines.push(Line::styled(
+                    format!("{} waits for {}", task.id, locks.join(", ")),
+                    Style::default().fg(theme.warn),
+                ));
+            }
         }
     }
     if !state.coordinator_throttled_tools.is_empty() {

@@ -90,9 +90,25 @@ pub(super) fn recover_in(db: &rusqlite::Connection) -> Result<usize> {
     Ok(orphaned.len())
 }
 
+/// Check the same ownership fence when lending execution resources across PRDs.
+pub(crate) fn worktree_leased(root: &Path, worktree: &str) -> Result<bool> {
+    if !super::is_sqlite(root)? {
+        return Ok(false);
+    }
+    let (db, _) = db::readonly(root)?;
+    Ok(blocking_lease(&db, worktree)?.is_some())
+}
+
 /// Read-only checkpoint checks ignore only leases eligible for native recovery.
 /// A live process, PID reuse or a dead owner before expiry still excludes takeover.
 pub(super) fn checkpoint_idle(db: &rusqlite::Connection, worktree: &str) -> Result<()> {
+    if let Some((pid, expires)) = blocking_lease(db, worktree)? {
+        return Err(error(format!("Checkpoint requires an idle retained worktree; active lease exists (owner pid={pid}, expires_at={expires}); stop the verified owner or wait for dead-owner expiry before recovery")));
+    }
+    Ok(())
+}
+
+fn blocking_lease(db: &rusqlite::Connection, worktree: &str) -> Result<Option<(i64, i64)>> {
     let mut query = sql(db.prepare(
         "SELECT owner_process_id,expires_at FROM session_leases WHERE owner_worktree_id=?1",
     ))?;
@@ -102,10 +118,10 @@ pub(super) fn checkpoint_idle(db: &rusqlite::Connection, worktree: &str) -> Resu
     for row in rows {
         let (pid, expires) = sql(row)?;
         if crate::coordinator::helpers::is_pid_running(pid) || expires > now() {
-            return Err(error(format!("Checkpoint requires an idle retained worktree; active lease exists (owner pid={pid}, expires_at={expires}); stop the verified owner or wait for dead-owner expiry before recovery")));
+            return Ok(Some((pid, expires)));
         }
     }
-    Ok(())
+    Ok(None)
 }
 pub fn acquire(root: &Path, request: &AcquireRequest) -> Result<LeaseGrant> {
     let _guard = super::authority_lock::checkpoint_lock(root, "session-acquire")?;

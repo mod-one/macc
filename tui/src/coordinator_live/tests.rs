@@ -265,3 +265,28 @@ fn live_detail_shows_every_prerequisite_including_pending_human_approval() {
     assert!(screen.contains("resolve external · verify automatic"));
     assert_eq!(state.coordinator_snapshot.as_ref().unwrap().blocked, 1);
 }
+
+#[test]
+fn retained_lock_names_owner_without_offering_a_phase_retry() {
+    let (project, mut state) = fixture();
+    navigation::Destination::Live.open(&mut state);
+    let registry = serde_json::json!({
+        "tasks":[{"id":"WEB","state":"todo","exclusive_resources":["lab"]}],
+        "queue_resource_reservations":{"lab":"NATIVE"},
+        "resource_locks":{"lab":{"task_id":"retained-prd:NATIVE","claim_id":"retained-prd"}}
+    });
+    macc_core::coordinator::state::coordinator_state_registry_save(
+        project.path(),
+        &Default::default(),
+        &registry,
+    )
+    .unwrap();
+    state.refresh_coordinator_snapshot();
+    let screen = text(&render(&state, 140, 40));
+    assert!(screen.contains("WEB waits for lab (retained PRD, task NATIVE)"));
+    state.coordinator_pause_error = Some("MACC-PRD-RESOURCE-WAIT WEB awaits lab".into());
+    assert!(text(&render(&state, 140, 40)).contains("PRD queue waiting for resources"));
+    for key in [KeyCode::Char('r'), KeyCode::Char('s'), KeyCode::Enter] {
+        assert!(command_catalog::resolve(&state, key, false).is_none());
+    }
+}
