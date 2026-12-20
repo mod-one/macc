@@ -2,6 +2,37 @@
 use super::*;
 use crate::coordinator::{model::TaskRegistry, RuntimeStatus, WorkflowState};
 
+/// A lease may appear between selection and checkpoint validation. Restore
+/// exactly the pre-claim retry state, including its budget and resume receipt.
+pub(super) fn defer_unstarted(
+    root: &Path,
+    claim: &DispatchClaim,
+    previous: &crate::coordinator::model::Task,
+) -> Result<()> {
+    let value = crate::coordinator::state::coordinator_state_registry_load(root, &BTreeMap::new())?;
+    let registry = TaskRegistry::from_value(&value)?;
+    let task = registry
+        .find_task(&claim.task_id)
+        .filter(|task| {
+            task.id == previous.id
+                && task.task_runtime.claim_id.as_ref() == Some(&claim.claim_id)
+                && task.workflow_state() == Some(WorkflowState::Claimed)
+                && task.task_runtime.pid.is_none()
+        })
+        .ok_or_else(|| {
+            MaccError::Validation(format!(
+                "Cannot defer {} after ownership changed",
+                claim.task_id
+            ))
+        })?;
+    crate::coordinator::state::replace_phase_task(
+        &crate::ProjectPaths::from_root(root),
+        &BTreeMap::new(),
+        task,
+        previous,
+    )
+}
+
 pub(super) fn record(
     root: &Path,
     claim: &DispatchClaim,

@@ -77,7 +77,11 @@ pub(super) fn check_worker(
     } else if !crate::coordinator::engine::is_worktree_healthy(path) {
         Some("Git has a lock or unfinished operation")
     } else if crate::coordinator::scoped_prd::worker_busy(registry, path) {
-        Some("worker process still active")
+        return Err(error(format!(
+            "{} task {task} awaits worker {} ({branch}): worker process still active",
+            crate::prd_queue::reporting::RESOURCE_WAIT,
+            path.display()
+        )));
     } else {
         None
     };

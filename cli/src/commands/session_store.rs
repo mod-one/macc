@@ -89,11 +89,10 @@ fn input<T: DeserializeOwned>() -> Result<T> {
         .map_err(|e| MaccError::Validation(format!("Invalid session request: {e}")))
 }
 fn emit(value: impl serde::Serialize) -> Result<()> {
-    println!(
-        "{}",
+    super::protocol_output::emit(format_args!(
+        "{}\n",
         serde_json::to_string(&value).map_err(|e| MaccError::Validation(e.to_string()))?
-    );
-    Ok(())
+    ))
 }
 #[derive(serde::Deserialize)]
 struct Binding {

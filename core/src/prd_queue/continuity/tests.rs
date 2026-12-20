@@ -397,3 +397,92 @@ fn suspended_decision_lends_execution_locks_and_reacquires_them_on_return() {
         assert_eq!(restored.resource_locks[name].task_id, "A");
     }
 }
+
+fn retained_retries() -> TaskRegistry {
+    TaskRegistry::from_value(&json!({"tasks":[
+        {"id":"A","state":"todo","exclusive_resources":["shared","device"],
+         "worktree":{"worktree_path":"/retained/one","branch":"worker-01"},
+         "task_runtime":{"status":"failed","completion_kind":"error_with_changes","retries":1}},
+        {"id":"CHILD","state":"blocked","exclusive_resources":["shared","device"],
+         "worktree":{"worktree_path":"/retained/two","branch":"worker-02"},
+         "task_runtime":{"status":"failed","last_error_code":"E902","completion_kind":"error_with_changes","retries":1}},
+        {"id":"DONE","state":"merged"}
+    ]})).unwrap()
+}
+
+#[test]
+fn retained_retries_do_not_conflict_at_startup_or_reset_exhausted_work() {
+    let (temp, config, mut progress, _, _store, _) =
+        staging_fixture(decisions::Consultation::NeverAsk);
+    let root = temp.path();
+    let mut registry = retained_retries();
+    progress.status = "blocked".into();
+    progress.reason =
+        Some("Coordinator cannot continue: the run finished with blocked tasks (3)".into());
+    save(root, &progress).unwrap();
+    let preview = |registry: &TaskRegistry| {
+        crate::coordinator::state::coordinator_state_registry_save(
+            root,
+            &Default::default(),
+            &registry.to_value().unwrap(),
+        )
+        .unwrap();
+        reporting::retained_resource_wait(root, &config)
+            .unwrap()
+            .unwrap()
+    };
+    assert!(!parkable(root, &progress, &registry).unwrap());
+    assert!(resources::reserved(root, &progress, &registry, None)
+        .unwrap()
+        .is_empty());
+    assert_eq!(preview(&registry).released_tasks, ["A"]);
+    let saved = transition::registry(root, &config).unwrap();
+    assert_eq!(saved.tasks[1], registry.tasks[1]);
+    registry.tasks[1].task_runtime.pid = Some(std::process::id().into());
+    let wait = preview(&registry);
+    assert!(wait.released_tasks.is_empty());
+    assert!(wait
+        .owners
+        .iter()
+        .any(|o| o.contains("shared") && o.contains("CHILD") && reporting::is_resource_wait(o)));
+    registry.tasks[1].task_runtime.pid = None;
+    assert_eq!(preview(&registry).released_tasks, ["A"]);
+    registry.tasks[0].dependencies.push("CHILD".into());
+    registry.external_merged_task_ids.insert("CHILD".into());
+    crate::coordinator::state::coordinator_state_registry_save(
+        root,
+        &Default::default(),
+        &registry.to_value().unwrap(),
+    )
+    .unwrap();
+    // A prior PRD cannot grant delivery credit to an unfinished local task.
+    assert!(reporting::retained_resource_wait(root, &config)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn retained_retries_reacquire_shared_resources_one_at_a_time() {
+    use crate::coordinator::task_selector::{select_next_ready_task_typed, TaskSelectorConfig};
+    let mut registry = retained_retries();
+    registry.tasks[1].state = "todo".into();
+    let selector = TaskSelectorConfig {
+        default_tool: "worker".into(),
+        enabled_tools: vec!["worker".into()],
+        max_parallel: 2,
+        max_same_worktree_retries: 1,
+        ..Default::default()
+    };
+    let next = |r: &TaskRegistry| select_next_ready_task_typed(r, &selector);
+    let first = next(&registry).unwrap();
+    assert_eq!(first.id, "A");
+    assert_eq!(first.resume_worktree.unwrap().path, "/retained/one");
+    registry.tasks[0].state = "claimed".into();
+    registry.recompute_resource_locks("claim");
+    assert!(next(&registry).is_none());
+    registry.tasks[0].state = "merged".into();
+    registry.recompute_resource_locks("release");
+    let second = next(&registry).unwrap();
+    assert_eq!(second.id, "CHILD");
+    assert_eq!(second.resume_worktree.unwrap().path, "/retained/two");
+}

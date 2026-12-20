@@ -30,18 +30,17 @@ pub fn run(
         for line in reader.lines() {
             let line = line.map_err(read_error)?;
             if macc_core::coordinator::result_protocol::is_provider_error_record(&line) {
-                println!("{line}");
+                super::protocol_output::emit(format_args!("{line}\n"))?;
             }
         }
         return Ok(());
     }
     let raw = std::fs::read_to_string(file).map_err(read_error)?;
     if matches!(view, View::FinalProtocol) {
-        print!(
+        return super::protocol_output::emit(format_args!(
             "{}",
             macc_core::coordinator::result_protocol::isolated_protocol(&raw)
-        );
-        return Ok(());
+        ));
     }
     let mut result = macc_core::coordinator::runner_output::inspect(tool, exit_code, &raw);
     let native_wait = match (root, task, source) {
@@ -63,9 +62,8 @@ pub fn run(
         serde_json::to_value(result).map_err(|e| MaccError::Validation(e.to_string()))?;
     result["native_wait"] =
         serde_json::to_value(native_wait).map_err(|e| MaccError::Validation(e.to_string()))?;
-    println!(
-        "{}",
+    super::protocol_output::emit(format_args!(
+        "{}\n",
         serde_json::to_string(&result).map_err(|e| MaccError::Validation(e.to_string()))?
-    );
-    Ok(())
+    ))
 }

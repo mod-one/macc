@@ -1065,7 +1065,10 @@ impl AppState {
                             .coordinator_pause_error
                             .as_deref()
                             .is_some_and(macc_core::prd_queue::reporting::is_transition_error);
-                    if matches_target
+                    // A queue-level startup refusal has no phase to retry.
+                    // Never attach the previous run's failure to this attempt.
+                    if self.queue_resource_pause().is_none()
+                        && matches_target
                         && matches_command
                         && matches_attempt
                         && matches!(

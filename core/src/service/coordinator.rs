@@ -35,6 +35,7 @@ pub enum CoordinatorManagedCommandPoll {
         elapsed_secs: u64,
     },
     Exited {
+        pid: i32,
         command: String,
         success: bool,
         code: Option<i32>,
@@ -256,6 +257,7 @@ pub fn coordinator_poll_managed_command_process(
                     })?
                     .remove(&key);
                 return Ok(CoordinatorManagedCommandPoll::Exited {
+                    pid: record.pid,
                     command,
                     success,
                     code,
@@ -297,6 +299,7 @@ pub fn coordinator_poll_managed_command_process(
         remove_completed_instance(paths, &record)?;
         let _ = std::fs::remove_file(result_path);
         Ok(CoordinatorManagedCommandPoll::Exited {
+            pid: record.pid,
             command,
             success: code == Some(0),
             code,
@@ -325,6 +328,7 @@ pub fn coordinator_poll_managed_command_state(
             elapsed_secs,
         }),
         CoordinatorManagedCommandPoll::Exited {
+            pid,
             command,
             success,
             code,
@@ -356,11 +360,29 @@ pub fn coordinator_poll_managed_command_state(
                     });
                 }
             }
+            let diagnostic = if command == "run" {
+                super::coordinator_readiness::startup_diagnostic(paths, pid)
+            } else {
+                None
+            };
+            if let Some(reason) = diagnostic
+                .as_ref()
+                .filter(|s| crate::prd_queue::reporting::is_resource_wait(s))
+            {
+                return Ok(CoordinatorManagedCommandState::Failed {
+                    command,
+                    elapsed_secs,
+                    reason: reason.clone(),
+                    task_id: None,
+                    phase: None,
+                });
+            }
             let failure =
                 crate::service::diagnostic::analyze_last_failure_since(paths, &started_at)?;
             let reason = failure
                 .as_ref()
                 .map(|f| f.message.clone())
+                .or(diagnostic)
                 .unwrap_or_else(|| {
                     format!(
                         "Coordinator '{}' failed ({})",
@@ -862,6 +884,28 @@ mod managed_command_result_tests {
         let paths = ProjectPaths::from_root(root.path());
         assert!(!super::supervisor_is_running(&paths));
         assert!(!super::coordinator_or_supervisor_running(&paths));
+    }
+
+    #[test]
+    fn startup_resource_conflict_reports_the_run_log_without_a_phase_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ProjectPaths::from_root(root.path());
+        let pid = 999_999;
+        upsert_managed_command_with_result(&paths, "run", pid).unwrap();
+        std::fs::create_dir_all(managed_command_result_dir(root.path())).unwrap();
+        std::fs::write(managed_command_result_path(root.path(), "run", pid), "1\n").unwrap();
+        let logs = paths.macc_dir.join("log/coordinator");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("run-999999.stderr.log"),
+            "Error: MACC-PRD-RESOURCE-WAIT task A awaits device held by B",
+        )
+        .unwrap();
+        assert!(
+            matches!(super::coordinator_poll_managed_command_state(&paths).unwrap(),
+            super::CoordinatorManagedCommandState::Failed {reason,task_id:None,phase:None,..}
+            if reason.contains("run-999999.stderr.log") && reason.contains("device held by B"))
+        );
     }
 
     #[test]

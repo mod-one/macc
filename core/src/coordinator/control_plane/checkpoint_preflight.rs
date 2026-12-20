@@ -26,6 +26,9 @@ pub(super) fn ready(
     *registry_value = registry.to_value()?;
     match recovery::ensure_task_ready(root, task_id) {
         Ok(()) => Ok(true),
+        Err(error) if crate::prd_queue::reporting::is_resource_wait(&error.to_string()) => {
+            Err(error)
+        }
         Err(error) => {
             block(root, registry_value, task_id, &error.to_string())?;
             Ok(false)

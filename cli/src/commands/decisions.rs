@@ -413,11 +413,10 @@ pub fn run(app: &AppContext, action: &Action) -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or(app.project_paths()?.root);
     let output = execute(&root, action)?;
-    println!(
-        "{}",
+    super::protocol_output::emit(format_args!(
+        "{}\n",
         serde_json::to_string_pretty(&output).map_err(|e| dm::error(e.to_string()))?
-    );
-    Ok(())
+    ))
 }
 fn execute(root: &Path, action: &Action) -> Result<Value> {
     if let Action::Config {
@@ -1002,7 +1001,7 @@ fn execute(root: &Path, action: &Action) -> Result<Value> {
             let mut request: dm::Request = read(file, p.max_request_bytes).inspect_err(|error| {
                 let failure = json!({"code":"DM_REQUEST_INPUT","submitted":false,"error":error.to_string(),
                     "hint":"Attach registered evidence as artifacts: [{id,digest}], then resubmit the corrected request file."});
-                println!("{failure}");
+                let _ = super::protocol_output::emit(format_args!("{failure}\n"));
             })?;
             let (actor, origin) = if std::env::var_os("MACC_DECISION_ATTEMPT").is_some() {
                 let pinned = store.read_context(

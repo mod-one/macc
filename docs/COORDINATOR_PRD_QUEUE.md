@@ -27,6 +27,10 @@ Resume checks manually integrated task commits against the reference branch. An 
 
 When the queue parks a PRD for a recorded decision or external prerequisite, MACC keeps the worker assignment and its local changes. Once the worker is idle and the session lease is clear, independent tasks can use its execution resources. Dependencies and required PRD completion still apply. Resume recalculates reservations, including those saved by earlier releases.
 
+Within the active PRD, two failed tasks can keep separate worktrees that require the same execution resources. MACC waits for the performer group to exit and checks session leases before reuse. An eligible retry reacquires its exclusive resources when claimed. A task that exhausted its attempts keeps its changes and remains blocked.
+
+`MACC-PRD-RESOURCE-WAIT` identifies an ownership conflict. Inspect the resource, owning task and run log before resuming. The supervisor can recheck old reservations and restart eligible work under the configured restart policy. This does not reset retry counts, clear decisions or mark dependencies as delivered.
+
 Use `retained_resources` on a task to specify which of its `exclusive_resources` must stay reserved while parked. An empty list releases all execution resources during that wait.
 
 ```json

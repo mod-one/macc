@@ -144,6 +144,50 @@ fn claim_identifiers_are_bounded_even_for_long_task_names() {
 }
 
 #[test]
+fn late_lease_defers_only_the_unstarted_claim_and_preserves_retry_state() {
+    let (tmp, candidate, worktree) = fixture("A");
+    let root = tmp.path();
+    let snapshot = || {
+        TaskRegistry::from_value(
+            &crate::coordinator::state::coordinator_state_registry_load(root, &BTreeMap::new())
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let mut before = snapshot();
+    let task = before.find_task_mut("A").unwrap();
+    task.task_runtime
+        .set_status(crate::coordinator::RuntimeStatus::Failed);
+    task.task_runtime.completion_kind = Some("error_with_changes".into());
+    task.task_runtime.extra.insert(
+        "retained_dispatch_recovery".into(),
+        json!({"state":"ready"}),
+    );
+    crate::coordinator::state::coordinator_state_registry_save(
+        root,
+        &BTreeMap::new(),
+        &before.to_value().unwrap(),
+    )
+    .unwrap();
+    let previous = before.find_task("A").unwrap();
+    let first = claim(root, &candidate, &worktree);
+    failure::defer_unstarted(root, &first, previous).unwrap();
+    assert_eq!(snapshot().find_task("A").unwrap(), previous);
+    assert!(snapshot().resource_locks.is_empty());
+    let next = claim(root, &candidate, &worktree);
+    assert!(failure::defer_unstarted(root, &first, previous).is_err());
+    assert_eq!(
+        snapshot()
+            .find_task("A")
+            .unwrap()
+            .task_runtime
+            .claim_id
+            .as_ref(),
+        Some(&next.claim_id)
+    );
+}
+
+#[test]
 fn failed_preparation_blocks_only_its_claim_and_retains_work() {
     let (tmp, candidate, worktree) = fixture("A");
     let root = tmp.path();

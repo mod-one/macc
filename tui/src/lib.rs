@@ -1879,7 +1879,7 @@ fn render_coordinator_pause_overlay(f: &mut Frame, state: &AppState) {
             crate::ui::theme().warn,
         )
     } else if let Some(reason) = state.queue_resource_pause() {
-        ("PRD queue waiting for resources", format!("{reason}\n\nCheck the owning task in the Inbox or run `macc coordinator prds status`. Resume after its prerequisite clears.\n\n[u] Resume queue   [o] Logs   [Esc] Keep stopped"), crate::ui::theme().warn)
+        ("PRD queue waiting for resources", format!("{reason}\n\nRun `macc coordinator prds status` to inspect reservations. Resume when the owner releases the resource. Retained worktrees are preserved.\n\n[u] Resume queue   [o] Logs   [Esc] Keep stopped"), crate::ui::theme().warn)
     } else if let Some(reason) = state.queue_transition_pause() {
         ("PRD queue transition blocked", format!("{reason}\n\nNo task phase failed. Inspect `macc coordinator prds status` before resuming the queue.\n\n[u] Resume queue   [o] Logs   [Esc] Keep stopped"), crate::ui::theme().warn)
     } else {

@@ -174,27 +174,7 @@ pub(crate) fn worker_busy(registry: &TaskRegistry, path: &Path) -> bool {
             t.worktree_path()
                 .is_some_and(|p| super::worktree_roles::same_path(Path::new(p), path))
         })
-        .any(|t| {
-            let rt = &t.task_runtime;
-            let live = [rt.pid, rt.merge_worker_pid]
-                .into_iter()
-                .flatten()
-                .any(super::helpers::is_pid_running);
-            #[cfg(unix)]
-            if let Some(group) = rt
-                .process_group_id
-                .and_then(|n| i32::try_from(n).ok())
-                .filter(|n| *n > 1)
-            {
-                // Signal zero probes whether the process group still exists.
-                if unsafe { libc::killpg(group, 0) } == 0
-                    || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-                {
-                    return true;
-                }
-            }
-            live
-        });
+        .any(|t| super::worker_activity::process_active(t).unwrap_or(true));
     if registered {
         return true;
     }
@@ -356,7 +336,8 @@ pub(super) fn prepare_dispatch(
 ) -> Result<()> {
     if worker_busy(registry, path) {
         return Err(MaccError::Validation(format!(
-            "Worker {} is still active",
+            "{} task {id}: Worker {} is still active",
+            crate::prd_queue::reporting::RESOURCE_WAIT,
             path.display()
         )));
     }

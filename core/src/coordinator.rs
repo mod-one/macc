@@ -47,6 +47,7 @@ pub mod tick_progress;
 pub mod types;
 pub mod view_model;
 pub(crate) mod wait_attribution;
+pub(crate) mod worker_activity;
 pub mod worktree_recovery;
 pub mod worktree_roles;
 

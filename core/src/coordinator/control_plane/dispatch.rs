@@ -633,6 +633,12 @@ pub(super) async fn run_dispatch_pipeline(
         let selected = typed
             .find_task(&candidate.task.id)
             .ok_or_else(|| MaccError::Validation("Selected task disappeared".into()))?;
+        if let Err(error) =
+            crate::coordinator::worker_activity::ensure_available(repo_root, &typed, selected)
+        {
+            deferred.insert(selected.id.clone(), error);
+            continue;
+        }
         match crate::session_store::checkpoints::recovery::retry_worker(
             repo_root,
             &typed,
@@ -654,6 +660,10 @@ pub(super) async fn run_dispatch_pipeline(
                 candidate.task.resume_worktree = Some(binding);
             }
             Ok(None) => {}
+            Err(error) if crate::prd_queue::reporting::is_resource_wait(&error.to_string()) => {
+                deferred.insert(selected.id.clone(), error);
+                continue;
+            }
             Err(error) => {
                 super::checkpoint_preflight::block(
                     repo_root,
@@ -812,7 +822,7 @@ pub(super) async fn run_dispatch_pipeline(
                 continue;
             }
         };
-        let claim = {
+        let (claim, previous) = {
             let _roles = crate::coordinator::worktree_roles::lock(repo_root)?;
             let typed = crate::coordinator::model::TaskRegistry::from_value(&registry)?;
             if let Err(error) = crate::coordinator::scoped_prd::prepare_dispatch(
@@ -825,12 +835,25 @@ pub(super) async fn run_dispatch_pipeline(
                 deferred.insert(candidate.task.id.clone(), error);
                 continue;
             }
-            claim_task_in_registry(repo_root, &candidate, &worktree, &mut registry, logger)?
+            let previous = typed
+                .find_task(&candidate.task.id)
+                .cloned()
+                .ok_or_else(|| {
+                    MaccError::Validation("Selected task disappeared before claim".into())
+                })?;
+            let claim =
+                claim_task_in_registry(repo_root, &candidate, &worktree, &mut registry, logger)?;
+            (claim, previous)
         };
         match super::checkpoint_preflight::ready(repo_root, &mut registry, &claim.task_id, prd_file)
         {
             Ok(true) => {}
             Ok(false) => continue,
+            Err(error) if crate::prd_queue::reporting::is_resource_wait(&error.to_string()) => {
+                failure::defer_unstarted(repo_root, &claim, &previous)?;
+                deferred.insert(previous.id, error);
+                continue;
+            }
             Err(error) => return Err(failure::record(repo_root, &claim, error, logger)?),
         }
         let group = launch_performer(

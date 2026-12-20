@@ -87,8 +87,8 @@ pub fn coordinator_retry_phase<E: crate::engine::Engine + ?Sized>(
     };
     let mut state_args = BTreeMap::new();
     apply_storage_mode_args(&mut state_args, env_cfg, coordinator_cfg);
-    let mut snapshot = engine.coordinator_state_snapshot(&paths.root, &state_args)?;
-    let Some(task) = snapshot.registry.find_task_mut(&task_id) else {
+    let snapshot = engine.coordinator_state_snapshot(&paths.root, &state_args)?;
+    let Some(task) = snapshot.registry.find_task(&task_id) else {
         return Err(MaccError::Validation(format!(
             "Task not found in registry: {}",
             task_id
@@ -99,6 +99,7 @@ pub fn coordinator_retry_phase<E: crate::engine::Engine + ?Sized>(
         return crate::coordinator::state::skip_retained_phase(paths, &state_args, task, &phase);
     }
 
+    crate::coordinator::worker_activity::ensure_available(&paths.root, &snapshot.registry, task)?;
     if phase == "dev" {
         return retry_dev_phase(
             engine,
@@ -142,27 +143,28 @@ pub fn coordinator_retry_phase<E: crate::engine::Engine + ?Sized>(
         .unwrap_or(1)
         .max(1);
     let before_retry = task.clone();
+    let mut assignment = task.clone();
     let review_path = if phase == "review" {
         let path =
             review_worktree(paths, task).map_err(|err| review_not_started(paths, &task_id, err))?;
         let limit = env_cfg
             .max_review_cycles
             .or_else(|| coordinator_cfg.and_then(|c| c.max_review_cycles));
-        crate::coordinator::review_budget::reserve(task, limit, attempts)?;
+        crate::coordinator::review_budget::reserve(&mut assignment, limit, attempts)?;
         Some(path)
     } else {
         None
     };
-    task.task_runtime.retries = Some(
+    assignment.task_runtime.retries = Some(
         task.task_runtime
             .retries
             .unwrap_or_default()
             .saturating_add(1),
     );
-    task.task_runtime
+    assignment
+        .task_runtime
         .start_phase(&phase, &crate::coordinator::helpers::now_iso_coordinator());
-    task.set_workflow_state(retry_state);
-    let assignment = task.clone();
+    assignment.set_workflow_state(retry_state);
     crate::coordinator::state::replace_phase_task(paths, &state_args, &before_retry, &assignment)?;
     let tool = env_cfg
         .coordinator_tool

@@ -109,9 +109,12 @@ pub(super) fn resource_wait(
     let Some(config) = canonical.automation.coordinator.as_ref() else {
         return Ok(None);
     };
-    if !incident.tasks.is_empty()
-        || !incident.parked_tasks.is_empty()
-        || !macc_core::prd_queue::reporting::is_resource_wait(&incident.reason)
+    if config.prd_files.is_empty()
+        || (!macc_core::prd_queue::reporting::is_resource_wait(&incident.reason)
+            && !incident
+                .tasks
+                .iter()
+                .any(|task| task.has_worktree_attached()))
     {
         return Ok(None);
     }
@@ -360,7 +363,7 @@ pub fn next_action(pending: &Pending, report: &Intervention, max_attempts: u32) 
             .starts_with(macc_core::prd_queue::reporting::RESOURCE_WAIT)
     }) {
         match report.status.as_str() {
-            "waiting_condition" => return Some("Review the owning task in the Inbox. MACC rechecks the reservations automatically.".into()),
+            "waiting_condition" => return Some("MACC rechecks process groups, session leases and retained reservations automatically.".into()),
             "ready_to_resume" => return Some("Run `macc coordinator resume` to refresh resource reservations.".into()),
             _ => {}
         }
@@ -728,9 +731,7 @@ pub fn restore_previous(
     {
         return None;
     }
-    if macc_core::prd_queue::reporting::is_resource_wait(&incident.reason)
-        && context.get("retained_resource_wait").is_some()
-    {
+    if context.get("retained_resource_wait").is_some() {
         return None;
     }
     let mut diagnosis = report.diagnosis?;

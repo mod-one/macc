@@ -1,23 +1,7 @@
 //! Reservations outlive the active PRD when a worker's work is retained.
 use super::*;
-use crate::coordinator::{model::Task, RuntimeStatus};
-
-pub(super) fn idle(task: &Task) -> bool {
-    !task.is_active()
-        && !matches!(
-            task.runtime_status(),
-            RuntimeStatus::Running | RuntimeStatus::Dispatched
-        )
-        && !task
-            .task_runtime
-            .pid
-            .is_some_and(crate::coordinator::helpers::is_pid_running)
-        && !task
-            .task_runtime
-            .performer_group
-            .as_ref()
-            .is_some_and(|group| group.has_live_members().unwrap_or(true))
-}
+use crate::coordinator::model::Task;
+pub(super) use crate::coordinator::worker_activity::idle;
 
 // Older PRDs do not declare a retention policy. Preserve conventional
 // equipment reservations without coupling scheduling to an adapter or project.
@@ -36,7 +20,6 @@ fn equipment(name: &str) -> bool {
 // stays assigned independently of the resource map.
 fn suspended(task: &Task) -> bool {
     task.state == "blocked"
-        && idle(task)
         && (crate::coordinator::phase_diagnostics::blocked_decision_id(task).is_some()
             || task.task_runtime.last_error_code.as_deref() == Some("E904")
                 && task
@@ -86,11 +69,24 @@ pub(super) fn reserved(
                     task.id
                 )));
             }
-            let waiting = suspended(task)
-                && match task.worktree_path() {
+            // The active PRD may retain several failed candidates for the
+            // same resource. Their execution claims ended with their workers.
+            // A parked plan and a verified external wait retain their policy.
+            let local_candidate = index == progress.next
+                && matches!(task.state.as_str(), "todo" | "blocked")
+                && task.blocked_on_external.is_none()
+                && crate::coordinator::phase_diagnostics::blocked_decision_id(task).is_none();
+            let waiting = if (local_candidate || suspended(task)) && idle(task) {
+                match task.worktree_path() {
                     Some(path) => !crate::session_store::worktree_leased(root, path)?,
-                    _ => false,
-                };
+                    None => false,
+                }
+            } else {
+                false
+            };
+            if local_candidate && waiting {
+                continue;
+            }
             for resource in task.exclusive_resources.iter().filter(|r| !r.is_empty()) {
                 if waiting
                     && !retained
@@ -98,11 +94,10 @@ pub(super) fn reserved(
                 {
                     continue;
                 }
-                if result
-                    .insert(resource.clone(), task.id.clone())
-                    .is_some_and(|owner| owner != task.id)
-                {
-                    return Err(invalid(format!("Retained PRD {index} conflicts over exclusive resource '{resource}'; inspect retained workers before continuing")));
+                if let Some(owner) = result.insert(resource.clone(), task.id.clone()) {
+                    if owner != task.id {
+                        return Err(invalid(format!("{} PRD {} conflicts over exclusive resource '{resource}' held by {owner} and {}. Waiting for release.", super::super::reporting::RESOURCE_WAIT, index + 1, task.id)));
+                    }
                 }
             }
         }

@@ -103,7 +103,7 @@ pub(crate) fn worktree_leased(root: &Path, worktree: &str) -> Result<bool> {
 /// A live process, PID reuse or a dead owner before expiry still excludes takeover.
 pub(super) fn checkpoint_idle(db: &rusqlite::Connection, worktree: &str) -> Result<()> {
     if let Some((pid, expires)) = blocking_lease(db, worktree)? {
-        return Err(error(format!("Checkpoint requires an idle retained worktree; active lease exists (owner pid={pid}, expires_at={expires}); stop the verified owner or wait for dead-owner expiry before recovery")));
+        return Err(error(format!("{} Checkpoint requires an idle retained worktree; active lease exists (owner pid={pid}, expires_at={expires}); stop the verified owner or wait for dead-owner expiry before recovery", crate::prd_queue::reporting::RESOURCE_WAIT)));
     }
     Ok(())
 }

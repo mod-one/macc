@@ -1,11 +1,14 @@
 //! Report queue-level failures without changing the outcome of an individual PRD.
 use super::*;
 use crate::config::CoordinatorConfig;
+use crate::coordinator::model::TaskRegistry;
 
 pub const RESOURCE_WAIT: &str = "MACC-PRD-RESOURCE-WAIT";
 
 pub fn is_resource_wait(message: &str) -> bool {
     message.contains(RESOURCE_WAIT)
+        || (message.contains("Retained PRD ")
+            && message.contains("conflicts over exclusive resource"))
         || (message.contains("Coordinator made no progress for ")
             && message.contains("exclusive resources held:"))
 }
@@ -28,13 +31,23 @@ pub fn retained_resource_wait(
     };
     if !queue.matches_config(config)
         || queue.continuity.is_switching()
-        || queue.continuity.parked.is_empty()
-        || !queue.reason.as_deref().is_some_and(is_resource_wait)
+        || queue.reason.is_none()
         || !matches!(queue.status.as_str(), "failed" | "blocked")
     {
         return Ok(None);
     }
     if format!("{:x}", Sha256::digest(read(&root.join(&entry.path))?)) != entry.fingerprint {
+        return Ok(None);
+    }
+    let resource_stop = queue.reason.as_deref().is_some_and(is_resource_wait);
+    // An older binary may have refused startup before writing its own reason.
+    // Accept only the prior blocked-task outcome, never an unrelated stop.
+    if !resource_stop
+        && !queue
+            .reason
+            .as_deref()
+            .is_some_and(|s| s.contains("finished with blocked tasks"))
+    {
         return Ok(None);
     }
     let mut registry = crate::coordinator_storage::CoordinatorReader::configured(
@@ -45,11 +58,12 @@ pub fn retained_resource_wait(
     .registry()?;
     let mut waiting = Vec::new();
     let mut owners = std::collections::BTreeSet::new();
-    for task in registry
-        .tasks
-        .iter()
-        .filter(|t| t.state == "todo" && entry.task_ids.contains(&t.id))
-    {
+    for task in registry.tasks.iter().filter(|t| {
+        resource_stop
+            && !queue.continuity.parked.is_empty()
+            && t.state == "todo"
+            && entry.task_ids.contains(&t.id)
+    }) {
         let mut held = false;
         for (resource, lock) in registry.conflicting_locks(task) {
             if let Some(owner) = lock.retained_owner() {
@@ -67,11 +81,19 @@ pub fn retained_resource_wait(
             waiting.push(task.id.clone());
         }
     }
-    if waiting.is_empty() {
+    if waiting.is_empty()
+        && !registry
+            .tasks
+            .iter()
+            .any(|t| t.is_awaiting_same_worktree_retry())
+    {
         return Ok(None);
     }
     sync_dependencies(root, &root.join(&entry.path), &mut registry)?;
     registry.recompute_resource_locks(&crate::coordinator::helpers::now_iso_coordinator());
+    if waiting.is_empty() {
+        return retained_retry_wait(root, config, entry, &registry, resource_stop);
+    }
     waiting.retain(|id| {
         registry
             .find_task(id)
@@ -80,6 +102,83 @@ pub fn retained_resource_wait(
     Ok(Some(ResourceWait {
         owners: owners.into_iter().collect(),
         released_tasks: waiting,
+    }))
+}
+
+/// Older runs persisted the task failures before checking reservations. A
+/// supervisor may already have requeued one of those tasks in its original slot.
+/// Recompute from live ownership, never turn a failed task into a fresh retry.
+fn retained_retry_wait(
+    root: &Path,
+    config: &CoordinatorConfig,
+    entry: &Entry,
+    registry: &TaskRegistry,
+    resource_stop: bool,
+) -> Result<Option<ResourceWait>> {
+    use crate::coordinator::{rate_limit, task_selector, worker_activity};
+    let now = crate::coordinator::helpers::now_iso_coordinator();
+    let satisfied =
+        task_selector::effective_dependency_ids(registry, registry.external_merged_task_ids.iter());
+    let limit = crate::config::CoordinatorConfigResolved::resolve(Some(config))
+        .phase_runner_max_attempts
+        .max(1);
+    let mut owners = std::collections::BTreeSet::new();
+    let mut released_tasks = Vec::new();
+    for task in registry.tasks.iter().filter(|task| {
+        entry.task_ids.contains(&task.id)
+            && task_selector::resume_worktree_for(task, limit).is_some()
+            && task.external_block_is_cleared()
+            && !task.is_human_approval_gate()
+            && !rate_limit::is_task_delayed(task, &now)
+            && task.dependencies.iter().all(|id| satisfied.contains(id))
+    }) {
+        let mut overlaps = false;
+        for other in registry.tasks.iter().filter(|other| {
+            other.id != task.id
+                && entry.task_ids.contains(&other.id)
+                && other.has_worktree_attached()
+                && !other.satisfies_dependants()
+        }) {
+            for name in task
+                .exclusive_resources
+                .iter()
+                .filter(|name| !name.is_empty() && other.exclusive_resources.contains(name))
+            {
+                owners.insert(format!("{name} (retained tasks {}, {})", task.id, other.id));
+                overlaps = true;
+            }
+        }
+        if !overlaps && !resource_stop {
+            continue;
+        }
+        if !overlaps {
+            owners.insert(format!("worker for {}", task.id));
+        }
+        match worker_activity::ensure_available(root, registry, task) {
+            Ok(()) => {
+                // Older workers may have left unregistered children in the
+                // checkout. Use the same final ownership check as dispatch.
+                if let Some(path) = task.worktree_path().map(Path::new).filter(|path| {
+                    path.is_dir() && crate::coordinator::scoped_prd::worker_busy(registry, path)
+                }) {
+                    owners.insert(format!(
+                        "worker {} for {} still active",
+                        path.display(),
+                        task.id
+                    ));
+                } else {
+                    released_tasks.push(task.id.clone());
+                }
+            }
+            Err(error) if is_resource_wait(&error.to_string()) => {
+                owners.insert(error.to_string());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok((!owners.is_empty()).then(|| ResourceWait {
+        owners: owners.into_iter().collect(),
+        released_tasks,
     }))
 }
 

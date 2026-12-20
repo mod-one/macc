@@ -907,15 +907,11 @@ async fn advance_owned(
                     // context preparation before worker execution is itself a writer.
                     if pending_phase.is_none() {
                         // Restored review/fix phases bypass the normal todo selector.
-                        if let Some((name, lock)) =
-                            registry_snapshot.conflicting_locks(&task_snapshot).next()
-                        {
-                            return Err(MaccError::Validation(format!(
-                                "Coordinator cannot continue: {} {task_id} awaits {}",
-                                crate::prd_queue::reporting::RESOURCE_WAIT,
-                                lock.describe(name)
-                            )));
-                        }
+                        crate::coordinator::worker_activity::ensure_available(
+                            repo_root,
+                            &registry_snapshot,
+                            &task_snapshot,
+                        )?;
                         pending_phase = Some((task_snapshot, mode, transition));
                         progressed = true;
                     }
@@ -1715,6 +1711,13 @@ pub async fn monitor_active_jobs_native(
                         ));
                     }
                 } else if completion.should_retry {
+                    let typed = TaskRegistry::from_value(&registry)?;
+                    let task = typed.find_task(&evt.task_id).ok_or_else(|| {
+                        MaccError::Validation(format!("Retry task {} disappeared", evt.task_id))
+                    })?;
+                    crate::coordinator::worker_activity::ensure_available(repo_root, &typed, task)?;
+                    let claim_id = task.task_runtime.claim_id.clone().unwrap_or_default();
+                    let epoch = task.task_runtime.coordinator_epoch.unwrap_or(0);
                     let salvage_attempt_msg = format!(
                         "pre-retry salvage check started task={} attempt={} status={}",
                         evt.task_id, job.attempt, completion.status_label
@@ -1814,19 +1817,6 @@ pub async fn monitor_active_jobs_native(
                             e
                         ))
                     })?;
-                    let typed_registry = TaskRegistry::from_value(&registry).ok();
-                    let (claim_id, epoch) = if let Some(ref typed) = typed_registry {
-                        if let Some(task) = typed.find_task(&task_id) {
-                            (
-                                task.task_runtime.claim_id.clone().unwrap_or_default(),
-                                task.task_runtime.coordinator_epoch.unwrap_or(0),
-                            )
-                        } else {
-                            (String::new(), 0)
-                        }
-                    } else {
-                        (String::new(), 0)
-                    };
                     let group = coordinator_runtime::spawn_performer_job(
                         &current_exe,
                         repo_root,

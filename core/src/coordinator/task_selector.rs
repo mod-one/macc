@@ -232,7 +232,7 @@ fn detached_retry_exhausted(task: &Task, limit: usize) -> bool {
 /// The attempt counter is advanced when the task is parked (see
 /// `engine::transitions`), so a task that keeps failing stops being selected
 /// instead of cycling forever against the same broken state.
-fn resume_worktree_for(task: &Task, max_retries: usize) -> Option<ResumeWorktree> {
+pub(crate) fn resume_worktree_for(task: &Task, max_retries: usize) -> Option<ResumeWorktree> {
     if !task.is_awaiting_same_worktree_retry() {
         return None;
     }

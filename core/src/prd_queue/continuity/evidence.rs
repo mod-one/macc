@@ -7,6 +7,9 @@ use crate::coordinator::{model::Task, phase_diagnostics::blocked_decision_id};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::prd_queue) enum DecisionWait {
     Outstanding,
+    // Recognize a valid binding in an already parked PRD without making an
+    // ordinary product decision a reason to park the active PRD.
+    PendingHuman,
     Answered { projected: bool },
 }
 
@@ -72,6 +75,9 @@ pub(in crate::prd_queue) fn registered_wait(
     }
     if unavailable(&decision) {
         return Ok(Some(DecisionWait::Outstanding));
+    }
+    if decision.status == "pending_human" {
+        return Ok(Some(DecisionWait::PendingHuman));
     }
     Ok(matches!(
         decision.status.as_str(),

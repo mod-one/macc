@@ -19,8 +19,8 @@ use crate::coordinator_storage::{
     CoordinatorStorage, CoordinatorStorageMode, CoordinatorStoragePaths, JsonStorage, SqliteStorage,
 };
 use crate::service::coordinator::{
-    coordinator_poll_managed_command_process, coordinator_start_managed_command_process,
-    coordinator_stop_managed_command_process, CoordinatorManagedCommandPoll,
+    coordinator_poll_managed_command_state, coordinator_start_managed_command_process,
+    coordinator_stop_managed_command_process, CoordinatorManagedCommandState,
 };
 use crate::{MaccError, ProjectPaths, Result};
 use std::collections::BTreeMap;
@@ -1579,26 +1579,14 @@ pub fn coordinator_run(
     )?;
 
     loop {
-        match coordinator_poll_managed_command_process(paths)? {
-            CoordinatorManagedCommandPoll::Idle => return Ok(()),
-            CoordinatorManagedCommandPoll::Running { .. } => {
+        match coordinator_poll_managed_command_state(paths)? {
+            CoordinatorManagedCommandState::Idle
+            | CoordinatorManagedCommandState::Succeeded { .. } => return Ok(()),
+            CoordinatorManagedCommandState::Running { .. } => {
                 std::thread::sleep(Duration::from_millis(250))
             }
-            CoordinatorManagedCommandPoll::Exited {
-                success,
-                command,
-                code,
-                ..
-            } => {
-                if success {
-                    return Ok(());
-                }
-                return Err(MaccError::Validation(format!(
-                    "coordinator '{}' failed (status {})",
-                    command,
-                    code.map(|c| c.to_string())
-                        .unwrap_or_else(|| "unknown".to_string())
-                )));
+            CoordinatorManagedCommandState::Failed { reason, .. } => {
+                return Err(MaccError::Validation(reason))
             }
         }
     }

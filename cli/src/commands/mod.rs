@@ -31,6 +31,7 @@ mod o2_tuning;
 pub mod plan;
 pub mod prd;
 pub mod process;
+mod protocol_output;
 pub mod quickstart;
 pub mod restore;
 pub mod run;

@@ -1357,6 +1357,7 @@ pub fn spawn_performer_job(
     let pid = child.id().map(|v| v as i64);
     let group =
         pid.map(|pid| LaunchedGroup::from_child(pid as i32, generation, Scope::PerformerGroup));
+    let observed_group = group.clone();
     let repo_root_owned = repo_root.to_path_buf();
     let task_id_owned = task_id.to_string();
     let base_branch_owned = base_branch.to_string();
@@ -1387,7 +1388,14 @@ pub fn spawn_performer_job(
                 Err(err) => (false, err.to_string(), false),
             }
         };
-        // Wake on the OS exit itself, before bounded IPC reconciliation.
+        // Preserve the claim until descendants of the launcher have drained.
+        if let Some(group) = observed_group {
+            match super::worker_activity::drain(&group, std::time::Duration::from_secs(FORCE_KILL_GRACE_SECONDS)).await {
+                Ok(true) => {}
+                Ok(false) => tracing::warn!(task=%task_id_owned, group=group.leader, "Performer group still draining after grace period"),
+                Err(error) => tracing::warn!(task=%task_id_owned, %error, "Cannot verify performer group exit"),
+            }
+        }
         exit_wake.notify_one();
         let reported_success = success;
         let completion_details=read_last_completion_details(&repo_root_owned,&task_id_owned,&event_source_owned).await;

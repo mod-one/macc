@@ -16,8 +16,10 @@ pub fn should_output_json(explicit_json: bool) -> bool {
 
 pub fn emit_o2(action: &Action, value: &Value, explicit_json: bool) -> Result<()> {
     if should_output_json(explicit_json) {
-        print!("{}", macc_core::context::payload::json_line(value)?);
-        return Ok(());
+        return super::protocol_output::emit(format_args!(
+            "{}",
+            macc_core::context::payload::json_line(value)?
+        ));
     }
     println!("{}", format_o2(action, value));
     Ok(())
@@ -27,11 +29,10 @@ pub fn emit_session_store(kind: &str, value: impl Serialize, explicit_json: bool
     let json_val =
         serde_json::to_value(&value).map_err(|e| MaccError::Validation(e.to_string()))?;
     if should_output_json(explicit_json) {
-        println!(
-            "{}",
+        return super::protocol_output::emit(format_args!(
+            "{}\n",
             serde_json::to_string(&json_val).map_err(|e| MaccError::Validation(e.to_string()))?
-        );
-        return Ok(());
+        ));
     }
     println!("{}", format_session_store(kind, &json_val));
     Ok(())

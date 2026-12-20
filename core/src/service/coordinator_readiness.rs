@@ -118,10 +118,20 @@ pub(crate) fn observe_resume(paths: &ProjectPaths, pid: i32, timeout: Duration) 
 }
 
 fn startup_error(paths: &ProjectPaths, pid: i32, reason: &str) -> MaccError {
-    use std::io::{Read, Seek, SeekFrom};
-    let log = paths
+    let detail = startup_diagnostic(paths, pid)
+        .unwrap_or_else(|| format!("evidence: {}", startup_log(paths, pid).display()));
+    MaccError::Validation(format!("{reason}; {detail}"))
+}
+
+fn startup_log(paths: &ProjectPaths, pid: i32) -> std::path::PathBuf {
+    paths
         .macc_dir
-        .join(format!("log/coordinator/run-{pid}.stderr.log"));
+        .join(format!("log/coordinator/run-{pid}.stderr.log"))
+}
+
+pub(super) fn startup_diagnostic(paths: &ProjectPaths, pid: i32) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let log = startup_log(paths, pid);
     let mut tail = Vec::new();
     if let Ok(mut file) = std::fs::File::open(&log) {
         if let Ok(meta) = file.metadata() {
@@ -134,15 +144,8 @@ fn startup_error(paths: &ProjectPaths, pid: i32, reason: &str) -> MaccError {
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .collect();
-    MaccError::Validation(format!(
-        "{reason}; evidence: {}{}",
-        log.display(),
-        if cause.trim().is_empty() {
-            String::new()
-        } else {
-            format!("\nCause: {}", cause.trim())
-        }
-    ))
+    let cause = cause.trim();
+    (!cause.is_empty()).then(|| format!("evidence: {}\nCause: {cause}", log.display()))
 }
 
 #[cfg(test)]
