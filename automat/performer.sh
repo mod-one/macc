@@ -721,6 +721,13 @@ ${task_json}
 ${continuation}
 
 PROMPT
+  if [[ "$(jq -r '.device_phase.mode // empty' <<< "$task_json")" == session ]]; then
+    echo 'Read the covered PRD contracts below as evidence only. Use each explicitly permitted fallback when its condition holds, prove its result separately, and keep every other required check. Do not block on the primary path alone.'
+    jq -c '.validation_contracts // {}' "$prd"
+    if [[ "${android_validation:-false}" == true ]]; then
+      echo 'Android validation is bound to this worker attempt. From the worker root use macc device-validation build --serial SERIAL --package PACKAGE --apk PATH -- BUILD_AND_DEPLOY_COMMAND then macc device-validation replay -- TEST_COMMAND. Supply the actual reserved serial, installed package, single APK output and project commands. Keep generated evidence in the declared evidence directory. Rebuild and replay after source changes. A different installed APK cannot establish acceptance.'
+    fi
+  fi
   cat <<'PROMPT'
 Instructions:
 1) Implement ONLY the task above.
@@ -990,6 +997,15 @@ run_tool() {
       rm -f "$output_capture"
       return 1
     fi
+    if [[ "${android_validation:-false}" == true && ( "$result_kind" == success_* || "$result_kind" == already_satisfied ) ]]; then
+      local verification device_cli="${MACC_PROTOCOL_CLI:-${MACC_SESSION_SERVICE_BIN:-macc}}"
+      if ! verification="$("$device_cli" device-validation verify 2>&1)"; then
+        verification="${verification//$'\n'/ }"
+        result_kind=error_with_changes
+        set_last_error E902 device_validation "$verification"
+      fi
+      log_task_line "- Android verification: $verification"
+    fi
     if [[ "$result_kind" == error_* || "$result_kind" == "precondition_unmet" ]]; then
       # The tool emitted an explicit error or precondition result marker
       # This is a failure or an intentional terminal block, not a successful
@@ -1002,7 +1018,11 @@ run_tool() {
         set_last_error "E101" "runner" "tool reported ${result_kind}"
       fi
       local result_exp=""
-      result_exp="$(resolve_task_result_exp "$output_capture" "$result_kind")"
+      if [[ "${LAST_ERROR_ORIGIN:-}" == device_validation ]]; then
+        result_exp="$LAST_ERROR_MESSAGE"
+      else
+        result_exp="$(resolve_task_result_exp "$output_capture" "$result_kind")"
+      fi
       # The list of unsatisfied preconditions travels as a structured array so
       # every client can show "cannot be implemented because: …" verbatim.
       local unmet_json="[]"
@@ -1453,6 +1473,7 @@ for ((i=0; i<PERFORMER_MAX_ITERATIONS; i++)); do
     exit 1
   fi
 
+  android_validation="$(jq -r '.android_validation // false' "$prd")"
   prompt_file="$(mktemp)"
   build_prompt "$next_task_json" "$next_id" "$next_title" >"$prompt_file"
   if [[ "${MACC_DEBUG:-0}" == "1" ]]; then
@@ -1467,6 +1488,9 @@ for ((i=0; i<PERFORMER_MAX_ITERATIONS; i++)); do
   tool_success=false
   PHASE_FAILURE_REPORTED=false
   for ((attempt=1; attempt<=PERFORMER_TOOL_MAX_ATTEMPTS; attempt++)); do
+    if [[ "${android_validation:-false}" == true ]]; then
+      export MACC_DEVICE_TASK="$next_id" MACC_DEVICE_ATTEMPT="$$-${RANDOM}-$attempt-$SECONDS"
+    fi
     if run_tool "$prompt_file" "$attempt" "$PERFORMER_TOOL_MAX_ATTEMPTS"; then
       tool_success=true
       break

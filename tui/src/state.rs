@@ -100,6 +100,7 @@ fn format_hms(total_secs: u64) -> String {
 }
 
 pub struct CoordinatorTaskSnapshot {
+    pub pending_files: std::collections::BTreeMap<String, (std::path::PathBuf, Instant, String)>,
     pub total: usize,
     pub todo: usize,
     pub active: usize,
@@ -928,6 +929,7 @@ impl AppState {
         activity: Option<&macc_core::coordinator::tick_progress::Activity>,
     ) -> Result<CoordinatorTaskSnapshot, String> {
         let mut snapshot = CoordinatorTaskSnapshot {
+            pending_files: Default::default(),
             total: root.tasks.len(),
             todo: 0,
             active: 0,
@@ -990,6 +992,29 @@ impl AppState {
                     }
                     row.phase = activity.phase.clone().into();
                     row.runtime_status = macc_core::coordinator::RuntimeStatus::Running;
+                }
+                if state == "blocked" {
+                    if let Some(worker) = row.worktree.as_deref() {
+                        // The registry can refresh every heartbeat. Bound expensive Git scans
+                        // of blocked workers independently of that refresh frequency.
+                        let entry = self
+                            .coordinator_snapshot
+                            .as_ref()
+                            .and_then(|previous| previous.pending_files.get(&row.task_id))
+                            .filter(|(path, at, _)| {
+                                path == worker && at.elapsed() < std::time::Duration::from_secs(5)
+                            })
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                (
+                                    worker.to_owned(),
+                                    Instant::now(),
+                                    macc_core::git::pending_files(worker)
+                                        .unwrap_or_else(|_| "status unavailable".into()),
+                                )
+                            });
+                        snapshot.pending_files.insert(row.task_id.clone(), entry);
+                    }
                 }
                 row.effort = effort;
                 snapshot.task_rows.push(row);

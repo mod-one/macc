@@ -439,6 +439,16 @@ impl coordinator_runtime::PhaseExecutor for NativePhaseExecutor<'_> {
             )));
         }
         let mut prompt = coordinator_runtime::build_phase_prompt(mode, task_id, &phase_tool, task)?;
+        let android_validation = matches!(mode, "fix" | "test")
+            && std::fs::read(worktree.join("worktree.prd.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .is_some_and(|prd| {
+                    prd["android_validation"] == true && prd["tasks"][0]["id"] == task_id
+                });
+        if android_validation {
+            prompt.push_str("\nUse the explicitly allowed alternatives in worktree.prd.json validation_contracts. Before reporting success, from the worker root run macc device-validation build --serial SERIAL --package PACKAGE --apk PATH -- BUILD_AND_DEPLOY_COMMAND and macc device-validation replay -- TEST_COMMAND for the exact candidate and reserved device. Rebuild after source changes.");
+        }
         let decision_attempt = self
             .prepared_context
             .map(|prepared| prepared.attempt.clone())
@@ -565,6 +575,12 @@ impl coordinator_runtime::PhaseExecutor for NativePhaseExecutor<'_> {
                 return Ok(Err(format!("E903: {error}")));
             }
             let mut command = std::process::Command::new(&runner_path);
+            let device_attempt = uuid::Uuid::new_v4().to_string();
+            if android_validation {
+                command
+                    .env("MACC_DEVICE_TASK", task_id)
+                    .env("MACC_DEVICE_ATTEMPT", &device_attempt);
+            }
             command.env_remove("MACC_WEB_ACCESS_TOKEN");
             if let Some((context, file)) = &decision_context {
                 let mut store = crate::coordinator::decisions::Store::open(self.repo_root)?;
@@ -733,6 +749,27 @@ impl coordinator_runtime::PhaseExecutor for NativePhaseExecutor<'_> {
                 return Ok(Err(reason));
             }
             if out.status.success() {
+                if android_validation {
+                    let checked = std::env::current_exe().and_then(|bin| {
+                        std::process::Command::new(bin)
+                            .current_dir(&worktree)
+                            .env("MACC_DEVICE_TASK", task_id)
+                            .env("MACC_DEVICE_ATTEMPT", &device_attempt)
+                            .args(["device-validation", "verify"])
+                            .output()
+                    });
+                    let failure = match checked {
+                        Ok(o) if o.status.success() => None,
+                        Ok(o) => Some(String::from_utf8_lossy(&o.stderr).into_owned()),
+                        Err(e) => Some(e.to_string()),
+                    };
+                    if let Some(reason) = failure {
+                        evidence.settle("validation_failed", Some(&reason))?;
+                        return Ok(Err(format!(
+                            "Android candidate verification failed: {reason}"
+                        )));
+                    }
+                }
                 if let Some((context, _)) = &decision_context {
                     let mut store = crate::coordinator::decisions::Store::open(self.repo_root)?;
                     let policy = crate::coordinator::decisions::policy(self.repo_root)?;

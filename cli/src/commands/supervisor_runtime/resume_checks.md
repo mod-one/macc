@@ -72,3 +72,13 @@ unlocked current user and the exact package when relevant. Connectivity alone
 does not establish an unlocked session. Propose technical_condition even when
 a person performs the action if the resulting state can be observed. MACC
 replays observations after supervised replies as well as at startup.
+
+Use nested classification, for example
+{"task_id":"ID","phase":"dev","category":"external_action","classification":{"resolution":"external","verification":"manual"},"target":"service","criterion":"exact unmet criterion","decision":null,"verifier":null}.
+Omit action for a passive wait. Never send resolution or verification at the top level.
+Check the active PRD and the acceptance criteria of covered tasks before requesting
+external access. If an explicit fallback applies, use it and record its evidence
+and limitations separately. Do not require the unavailable primary path as well.
+Unverified acceptance work stays with the worker. In particular an E902 execution
+failure alone does not establish an external prerequisite. Never infer acceptance
+from a fallback or relax a mandatory decision, quorum or physical test.

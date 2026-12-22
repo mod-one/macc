@@ -2280,7 +2280,7 @@ pub fn coordinator_block_task(
 
 #[path = "coordinator_unblock.rs"]
 pub(crate) mod unblocking;
-pub use unblocking::submit as submit_unblock_request;
+pub use unblocking::{resume_worker_patch, submit as submit_unblock_request};
 pub use unblocking::{submit_intent as coordinator_submit_unblock, UnblockOutcome};
 
 pub fn coordinator_unblock_task(

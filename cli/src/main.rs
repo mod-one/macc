@@ -79,6 +79,11 @@ enum SaveSubcommands {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
+    /// Bind an Android worker build and replay to the installed APK.
+    DeviceValidation {
+        #[command(subcommand)]
+        command: commands::device_validation::Action,
+    },
     /// Internal provider lifetime boundary; preserves provider stdio and exit status.
     #[command(hide = true)]
     RunnerProcess {
@@ -1275,6 +1280,9 @@ fn run_with_engine_provider(
         std::env::current_exe().map_err(|e| MaccError::Validation(e.to_string()))?,
     );
     match &cli.command {
+        Some(Commands::DeviceValidation { command }) => {
+            commands::device_validation::run(&absolute_cwd, command)
+        }
         Some(Commands::RunnerProcess {
             completion_file,
             owner_pid,

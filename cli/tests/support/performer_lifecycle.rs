@@ -13,6 +13,10 @@ fn run_case(fail_mode: &str) -> (tempfile::TempDir, std::process::Output, Vec<Va
             json!({"id":"B","title":"Second task", "acceptance_criteria":["Store work"]}),
         );
     }
+    if fail_mode == "missing_android_receipt" {
+        prd["android_validation"] = json!(true);
+        prd["tasks"][0]["device_phase"] = json!({"mode":"session","platform":"android"});
+    }
     let original_prd = prd.to_string();
     std::fs::write(root.join("worktree.prd.json"), &original_prd).unwrap();
     std::fs::write(
@@ -372,4 +376,31 @@ fn real_performer_can_request_user_hardware_intervention_without_losing_work() {
         .render()
         .contains("Device USB-42 ready"));
     store.verify().unwrap();
+}
+
+#[test]
+fn android_session_cannot_commit_success_without_a_candidate_replay() {
+    let (temp, out, events) = run_case("missing_android_receipt");
+    assert!(!out.status.success());
+    let failure = events
+        .iter()
+        .find(|e| e["type"] == "phase_result" && e["status"] == "failed")
+        .unwrap();
+    let payload = &failure["payload"];
+    assert_eq!(payload["origin"], "device_validation");
+    assert_eq!(payload["result_kind"], "error_with_changes");
+    assert!(
+        payload["result_exp"]
+            .as_str()
+            .unwrap()
+            .contains("Missing build receipt"),
+        "{payload}"
+    );
+    assert!(temp.path().join("implementation.txt").exists());
+    let commit = Command::new("git")
+        .current_dir(temp.path())
+        .args(["log", "-1", "--format=%s"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&commit.stdout).trim(), "initial");
 }

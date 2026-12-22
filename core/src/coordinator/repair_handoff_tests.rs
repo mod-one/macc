@@ -488,3 +488,64 @@ fn unchanged_reference_still_pins_pending_content_and_index() {
         2
     );
 }
+
+#[test]
+fn overlay_merges_disjoint_hunks_and_preserves_index_and_untracked_work() {
+    let (tmp, task) = fixture();
+    let root = tmp.path();
+    let worker = Path::new(task.worktree_path().unwrap());
+    std::fs::write(
+        worker.join("source.txt"),
+        "worker\ntwo\nthree\nfour\nfive\nsix\nseven\n",
+    )
+    .unwrap();
+    git(worker, &["add", "source.txt"]).unwrap();
+    let index = git(worker, &["write-tree"]).unwrap();
+    std::fs::write(worker.join("proof.txt"), "retained").unwrap();
+    std::fs::write(
+        root.join("source.txt"),
+        "one\ntwo\nthree\nfour\nfive\nsix\nrepair\n",
+    )
+    .unwrap();
+    git(root, &["add", "source.txt"]).unwrap();
+    let patch = Overlay::preview(&task, root).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    patch.checkout(root, temp.path()).unwrap();
+    assert_eq!(
+        crate::git::worktree_content_tree(temp.path()).unwrap(),
+        patch.tree()
+    );
+    assert_eq!(
+        git(temp.path(), &["diff", "--cached", "--name-only"]).unwrap(),
+        "source.txt"
+    );
+    std::fs::write(worker.join("proof.txt"), "changed").unwrap();
+    assert!(patch.apply(root, &task, "main").is_err());
+    std::fs::write(worker.join("proof.txt"), "retained").unwrap();
+    patch.apply(root, &task, "main").unwrap();
+    assert_eq!(git(worker, &["write-tree"]).unwrap(), index);
+    assert_eq!(
+        std::fs::read_to_string(worker.join("source.txt")).unwrap(),
+        "worker\ntwo\nthree\nfour\nfive\nsix\nrepair\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worker.join("proof.txt")).unwrap(),
+        "retained"
+    );
+    assert!(patch.apply(root, &task, "main").is_err());
+}
+
+#[test]
+fn overlay_conflict_does_not_change_worker() {
+    let (tmp, task) = fixture();
+    let root = tmp.path();
+    let worker = Path::new(task.worktree_path().unwrap());
+    std::fs::write(worker.join("source.txt"), "local").unwrap();
+    std::fs::write(root.join("source.txt"), "other").unwrap();
+    git(root, &["add", "source.txt"]).unwrap();
+    assert!(Overlay::preview(&task, root).is_err());
+    assert_eq!(
+        std::fs::read_to_string(worker.join("source.txt")).unwrap(),
+        "local"
+    );
+}

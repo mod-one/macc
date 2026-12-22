@@ -3,6 +3,9 @@ use crate::coordinator::model::Task;
 use crate::{MaccError, Result};
 use std::path::Path;
 
+mod overlay;
+pub use overlay::Overlay;
+
 pub const CANDIDATE_KEY: &str = "verified_repair_candidate";
 
 pub const RESUME_KEY: &str = "repair_resume";
@@ -32,7 +35,7 @@ pub(super) fn git(path: &Path, args: &[&str]) -> Result<String> {
 /// Successful reconciliation keeps the branch and leaves unfinished work uncommitted.
 pub fn reconcile(root: &Path, task: &Task, reference: &str) -> Result<String> {
     let _roles = super::worktree_roles::lock(root)?;
-    reconcile_inner(root, task, reference, None, None, |_| Ok(()))
+    reconcile_inner(root, task, reference, None, None, None, |_| Ok(()))
 }
 
 /// Supported recovery used by coordinator sync, unblock and supervisor repair.
@@ -56,6 +59,7 @@ pub(super) fn reconcile_task_from(
         reference,
         expected_head,
         published_prd,
+        None,
         before_checkout,
     )
 }
@@ -66,6 +70,7 @@ fn reconcile_inner(
     reference: &str,
     expected_head: Option<&str>,
     published_prd: Option<&super::decisions::PublishedPrd>,
+    overlay: Option<&Overlay>,
     before_checkout: impl FnOnce(&str) -> Result<()>,
 ) -> Result<String> {
     let path = task.worktree_path().map(Path::new).ok_or_else(|| {
@@ -174,6 +179,16 @@ fn reconcile_inner(
         source,
     })?;
     super::recovery_refs::retain_for_task(root, &task.id, &backup);
+    if let Some(overlay) = overlay {
+        overlay.check(&target, &tree, &index_tree)?;
+        checkout_content(path, &tree, overlay.tree(), &head, &backup, || Ok(()))?;
+        if crate::git::worktree_content_tree(path)? != overlay.tree() {
+            return Err(MaccError::Validation(format!(
+                "Worker handoff content changed; original work at {backup}"
+            )));
+        }
+        return Ok(head);
+    }
     if head == target {
         return Ok(target);
     }
@@ -236,6 +251,26 @@ fn reconcile_inner(
             ],
         )?
     };
+    checkout_content(path, &tree, &merged, &head, &backup, || {
+        before_checkout(&base)
+    })?;
+    // Once the new HEAD is visible to replay, its checkout and index must be ready.
+    git(path, &["read-tree", &base])?;
+    git(
+        path,
+        &["update-ref", &format!("refs/heads/{branch}"), &base, &head],
+    )?;
+    Ok(base)
+}
+
+fn checkout_content(
+    path: &Path,
+    tree: &str,
+    merged: &str,
+    head: &str,
+    backup: &str,
+    before_checkout: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     // Ignored local files are not in the snapshot; never overwrite one with a repair.
     let ignored = git(
         path,
@@ -247,7 +282,7 @@ fn reconcile_inner(
             "-z",
         ],
     )?;
-    let changed = git(path, &["diff", "--name-only", "-z", &tree, &merged])?;
+    let changed = git(path, &["diff", "--name-only", "-z", tree, merged])?;
     if ignored.split('\0').filter(|p| !p.is_empty()).any(|p| {
         changed
             .split('\0')
@@ -282,19 +317,12 @@ fn reconcile_inner(
         Ok(())
     };
     // Publish any restart data while the original candidate is still intact.
-    before_checkout(&base)?;
-    let applied = apply(&["read-tree", &tree])
+    before_checkout()?;
+    let applied = apply(&["read-tree", tree])
         .and_then(|_| apply(&["update-index", "--refresh"]))
-        .and_then(|_| apply(&["read-tree", "-m", "-u", &tree, &merged]));
+        .and_then(|_| apply(&["read-tree", "-m", "-u", tree, merged]));
     let _ = std::fs::remove_file(&scratch);
-    applied?;
-    // Once the new HEAD is visible to replay, its checkout and index must be ready.
-    git(path, &["read-tree", &base])?;
-    git(
-        path,
-        &["update-ref", &format!("refs/heads/{branch}"), &base, &head],
-    )?;
-    Ok(base)
+    applied
 }
 
 fn backup_commit(

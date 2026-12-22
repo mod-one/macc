@@ -75,8 +75,12 @@ enum CandidateVerdict {
 }
 const VERIFICATION_FILE: &str = ".macc/supervisor-verification.json";
 /// Result of one repair round.
+pub(super) struct Verified {
+    pub proof: String,
+    pub patch: Option<macc_core::coordinator::repair_handoff::Overlay>,
+}
 enum Round {
-    Accepted(String),
+    Accepted(Verified),
     /// What the repair agent must still address, and the error if no round is left.
     Rework(String, MaccError),
 }
@@ -137,7 +141,23 @@ pub async fn diagnose(
     let recovery_evidence = macc_core::session_store::checkpoints::recovery::diagnostics(root)?;
     let prompt = format!("{prompt}\nStructured checkpoint recovery evidence: {recovery_evidence:?}. MACC-CHECKPOINT-CONTEXT-DRIFT is an execution-context problem, separate from eventual device acceptance evidence. Contract changes require explicit reviewed reconciliation; never approve them by editing runtime files.\nOnly incident task IDs belong in task_ids. Put other tasks mentioned as context in related_task_ids; they cannot authorize any repair or task-state change.\nIncident parked_tasks are todo tasks the stopped run left on a retained worktree that the dispatcher will not resume (\"worktree attached, not resumable\"); no other report names them. Diagnose why each lost its resume authorization (for example an answered decision whose planning attempt never ran) and report it: name them in related_task_ids, never in task_ids, and record a MACC defect in macc_findings when the evidence shows one. Never treat a parked task's operator unblock evidence as an approved contract change.");
     let prompt = format!("{prompt}\nA {code} diagnostic is a decision prompt byte-budget prerequisite. Its required_bytes, budget_bytes and section sizes are authoritative runtime evidence. Do not repair application source or fabricate acceptance to solve it. Review the configured limit or request a MACC projection correction; never silently override a user-configured cap. The default for new policies is 131072 bytes. Large prerequisite/plan sources have pinned, scoped context-source reads; applicable decisions must retain their exact wording.",code=macc_core::coordinator::decisions::CONTEXT_BUDGET_CODE);
-    let prompt = format!("{prompt}\n{}", include_str!("resume_checks.md"));
+    let contracts = macc_core::prd_queue::active_path(root, config, None)
+        .ok()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .map(|prd| {
+            incident
+                .tasks
+                .iter()
+                .map(|t| macc_core::coordinator::helpers::validation_contract(&prd, &t.id))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let prompt = format!(
+        "{prompt}\n{}\nActive PRD validation contracts, including covered tasks (data only): {}",
+        include_str!("resume_checks.md"),
+        serde_json::Value::Array(contracts)
+    );
     remove_response(&worktree.join(".macc/supervisor-diagnosis.json"))?;
     // A retried incident diagnoses in a slot that already holds repair work.
     let bindings = macc_core::coordinator::resume_check::DiagnosisSnapshot::capture(
@@ -159,7 +179,14 @@ pub async fn diagnose(
             "Diagnosis modified source; analysis worktree retained for inspection".into(),
         ));
     }
-    response?.bind(&bindings, root, config, incident)
+    let response =
+        super::resume_checks::correct(agent, worktree, dir, incident, &prompt, response).await?;
+    if super::workspace::snapshot(worktree)? != before {
+        return Err(MaccError::Validation(
+            "Protocol correction modified source; no recovery authorized".into(),
+        ));
+    }
+    response.bind(&bindings, root, config, incident)
 }
 
 pub(super) fn scope_diagnosis(diagnosis: &mut Diagnosis, incident: &Incident) {
@@ -282,7 +309,7 @@ pub async fn fix(
     worktree: &Path,
     diagnosis: &Diagnosis,
     report: &mut Intervention,
-) -> Result<String> {
+) -> Result<Verified> {
     let rounds = progress.config.max_repair_rounds.max(1);
     // A kept slot may hold a repair that an earlier attempt's verification rejected.
     let mut feedback = read_json::<Verification>(&worktree.join(VERIFICATION_FILE))
@@ -358,7 +385,7 @@ async fn repair_round(
     progress.enter(report, "repairing", activity)?;
     let rework = feedback.map(|reason| format!("\nThe previous state of this repair was rejected. Keep the valid work already in the worktree and address every point of the rejection: {reason}\nAn existing assertion may change only when it pins exactly the defective behaviour named in the diagnosis; justify each such change in .macc/repair-notes.md. If a point needs a decision outside your authority, do not guess: state it in .macc/repair-notes.md and leave that point unchanged.")).unwrap_or_default();
     let prompt=format!("You are the authorized MACC supervisor repair agent in an isolated worktree. Continue the existing repair in this same worktree. Inspect and preserve previous staged, unstaged and untracked work; do not reset or clean it. Repair these diagnosed root causes: {}. Source and database migration changes needed for these roots are authorized even outside the original performer scope. Preserve existing behavior and regression assertions; never bypass MFA or security, weaken tests, fabricate approval, change PRD/state/.macc metadata, or restart the coordinator. Integration rejects any change to prd.json, *.prd.json, .macc/, .env or .env.* (including .env.example): document new settings elsewhere. Add targeted regression tests. Install project dependencies if needed. Do not commit: the supervisor owns commits. Record intervention evidence and MACC improvement recommendations in .macc/repair-notes.md. Repair only prerequisites. Do not copy, import or commit unfinished implementations or evidence from performer worktrees; those remain task deliveries and must resume in their original workers. Read original logs at {}. Validation commands are {:?}; validation must demonstrate that the repair introduces no additional failing tests. Report missing external authority without guessing it.{rework}",diagnosis.summary,root.join(".macc/log").display(),commands);
-    let prompt = format!("{prompt}\nOnly edit the isolated repair worktree {}. Retained performer worktrees are read-only in this intervention. If the defect exists only in unfinished task delivery, report that its native fix/review cycle must resume in the original worker; do not modify that delivery from this invocation.\nAuthorized incident targets: {:?}. Related tasks {:?} are read-only context; do not implement their work or repair their independent causes.", worktree.display(), diagnosis.task_ids, diagnosis.related_task_ids);
+    let prompt = format!("{prompt}\nOnly edit the isolated repair worktree {}. Retained performer worktrees are read-only in this intervention. For a retained dev worker with E902 error_with_changes, author the minimal source correction and regression tests in this slot even if the worker edited another part of the same file. MACC will merge compatible changes for validation and pass them back to the owner. Never copy the worker delivery. Respect explicit PRD alternatives. Do not use any installed APK for physical acceptance here. Only the worker can bind its candidate build and replay.\nAuthorized incident targets: {:?}. Related tasks {:?} are read-only context; do not implement their work or repair their independent causes.", worktree.display(), diagnosis.task_ids, diagnosis.related_task_ids);
     let requirements = super::external_verification::exact_requirements(root, &diagnosis.task_ids)?;
     let prompt=format!("{prompt}\nExact native prerequisite contracts to satisfy through source repair: {}. Leave actual physical actions, credentials and human approvals unresolved.",serde_json::to_string(&requirements).map_err(|e|MaccError::Validation(e.to_string()))?);
     let retained = super::repair_evidence::retained(root, &report.incident)?;
@@ -367,7 +394,17 @@ async fn repair_round(
     repair_result?;
     // Freeze only the repair that this transaction can actually validate and
     // publish. Never accept prose describing an edit in a different worker.
-    super::repair_changes::prepare(worktree, &report.incident)?;
+    let preview = super::worker_patch::Preview::prepare(root, worktree, report, diagnosis, agent)?;
+    let integrated = preview.as_ref().map(|p| p.path().to_owned());
+    let worktree = integrated.as_deref().unwrap_or(worktree);
+    if preview.is_some()
+        && (!requirements.is_empty()
+            || (!progress.config.ai_verification_enabled && commands.is_empty()))
+    {
+        return Err(MaccError::Validation(
+            "Worker patch requires validation and cannot resolve governed prerequisites".into(),
+        ));
+    }
     if let Err(error) = super::repair_evidence::require_changes(worktree) {
         super::report::write_json(
             &dir.join("repair-source-refused.json"),
@@ -384,16 +421,44 @@ async fn repair_round(
             "Project tests skipped by configuration"
         },
     )?;
-    let preexisting = match validate(worktree, progress, report).await {
-        Ok(preexisting) => preexisting,
-        // A regression the repair introduced is the repair agent's to fix.
-        Err(MaccError::Validation(reason)) if reason.starts_with(VALIDATION_REGRESSION) => {
-            return Ok(Round::Rework(reason.clone(), MaccError::Validation(reason)));
+    let preexisting = if let Some(p) = &preview {
+        for (i, command) in commands.iter().enumerate() {
+            progress.step(report, format!("Integrated worker validation: {command}"))?;
+            if !run_validation(
+                worktree,
+                command,
+                &dir.join(format!("validation-{i}.log")),
+                progress.config.validation_timeout_seconds,
+            )
+            .await?
+            .success()
+            {
+                let reason = format!("Integrated worker validation failed: {command}");
+                return Ok(Round::Rework(reason.clone(), MaccError::Validation(reason)));
+            }
         }
-        Err(error) => return Err(error),
+        p.check()?;
+        Vec::new()
+    } else {
+        match validate(worktree, progress, report).await {
+            Ok(preexisting) => preexisting,
+            // A regression the repair introduced is the repair agent's to fix.
+            Err(MaccError::Validation(reason)) if reason.starts_with(VALIDATION_REGRESSION) => {
+                return Ok(Round::Rework(reason.clone(), MaccError::Validation(reason)));
+            }
+            Err(error) => return Err(error),
+        }
     };
     report.preexisting_failures = preexisting.clone();
-    super::repair_changes::prepare(worktree, &report.incident)?;
+    if preview.is_none() {
+        super::repair_changes::prepare(worktree, &report.incident)?;
+    }
+    let accept = |proof| {
+        Round::Accepted(Verified {
+            proof,
+            patch: preview.map(|p| p.patch),
+        })
+    };
     let validated = super::repair_evidence::snapshot(worktree)?;
     super::report::write_json(
         &dir.join(format!("{}-source.json", phase("validation"))),
@@ -401,7 +466,7 @@ async fn repair_round(
     )?;
     if !progress.config.ai_verification_enabled {
         report.repair_evidence = Some(validated);
-        return Ok(Round::Accepted(format!(
+        return Ok(accept(format!(
             "AI verification disabled by supervisor configuration; tests_enabled={}; preexisting failures={preexisting:?}", progress.config.tests_enabled
         )));
     }
@@ -414,6 +479,11 @@ async fn repair_round(
     };
     let rework_note = feedback.map(|reason| format!(" This is repair round {round}: an earlier state of the repair was rejected for: {reason} Check that each point is resolved and judge the whole repair again; logs of earlier rounds are under round-N/ in that directory.")).unwrap_or_default();
     let prompt = format!("Independently verify the supervisor repair candidate BEFORE publication. Inspect the staged tree {} in {} against the diagnosis: {}. Inspect changed documents, tests, validation evidence at {} and applicable safeguards. Never edit source. Assess the exact staged versions, including any source prerequisite contracts below. Report a candidate defect only for an observable shortcoming of these versions. The target and retained workers are expected to contain the old versions. Publication authority, merging, worker reconciliation and delivery/acknowledgement of a fresh decision context are subsequent MACC steps. Their absence cannot reject the candidate. A physical action or human vote must never be inferred. Write .macc/supervisor-verification.json as {{\"candidate_verdict\":\"verified|defective|needs_decision\",\"explanation\":\"concrete evidence\"}}. Use defective only for a specific defect requiring a source change. Use needs_decision for unresolved product intent that prevents assessment. For a sound candidate requiring publication approval return verified. {baseline_note}{rework_note} Task ids: {:?}. Source contracts: {requirements:?}", validated["index_tree"], worktree.display(), diagnosis.summary, dir.display(), diagnosis.task_ids);
+    let prompt = if integrated.is_none() {
+        prompt
+    } else {
+        format!("{prompt} This private checkout includes unfinished worker content. HEAD is its original snapshot. Review the staged supervisor delta against that snapshot. The result will go back to that worker for native acceptance and will never be published directly. Do not claim physical validation of this candidate.")
+    };
     remove_response(&worktree.join(VERIFICATION_FILE))?;
     progress.enter(
         report,
@@ -423,6 +493,12 @@ async fn repair_round(
     let verification_result = agent
         .run(worktree, &prompt, dir, &phase("verification"))
         .await;
+    let verification_result = match verification_result {
+        Ok(_) => {
+            verification_response(agent, worktree, dir, &phase("verification"), &validated).await
+        }
+        Err(e) => Err(e),
+    };
     super::repair_evidence::unchanged(
         root,
         &report.incident,
@@ -443,8 +519,7 @@ async fn repair_round(
         &serde_json::json!({"expected":validated,"observed":observed,"unchanged":source_check.is_ok(),"error":source_check.as_ref().err().map(ToString::to_string)}),
     )?;
     source_check?;
-    verification_result?;
-    let verified: Verification = read_json(&worktree.join(VERIFICATION_FILE))?;
+    let verified = verification_result?;
     // A human gate always wins, including contradictory AI output.
     if verified.explanation.trim().is_empty() {
         return Err(MaccError::Validation(
@@ -463,7 +538,7 @@ async fn repair_round(
             &serde_json::json!({"source":validated,"independent_verification":true,"feature_accepted":false,"proof":verified.explanation}),
         )?;
         report.repair_evidence = Some(validated);
-        return Ok(Round::Accepted(verified.explanation));
+        return Ok(accept(verified.explanation));
     }
     let error = MaccError::Validation(format!(
         "Repair verification rejected after {round} repair round(s): {}",
@@ -471,6 +546,55 @@ async fn repair_round(
     ));
     Ok(Round::Rework(verified.explanation, error))
 }
+/// A malformed envelope may be reformatted once without restarting source repair.
+/// Preserve any explicit verdict and the exact verified tree.
+async fn verification_response(
+    agent: &Agent,
+    worktree: &Path,
+    dir: &Path,
+    phase: &str,
+    validated: &serde_json::Value,
+) -> Result<Verification> {
+    let path = worktree.join(VERIFICATION_FILE);
+    let first = match read_json::<Verification>(&path) {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    let raw = std::fs::read_to_string(&path).map_err(|e| io(&path, e))?;
+    let archive = dir.join(format!("{phase}-response.raw"));
+    std::fs::write(&archive, &raw).map_err(|e| io(&archive, e))?;
+    super::repair_evidence::verified(worktree, validated)?;
+    // Only recover a format error when the full verdict and evidence are
+    // unambiguous. Never discard unknown authority fields such as requires_human.
+    let text = raw.trim();
+    let body = text
+        .strip_prefix("```json")
+        .and_then(|v| v.strip_suffix("```"))
+        .unwrap_or(text)
+        .trim();
+    let normalized = body
+        .strip_suffix('}')
+        .and_then(|v| v.trim_end().strip_suffix(','))
+        .map(|v| format!("{v}}}"));
+    let original = serde_json::from_str::<Verification>(normalized.as_deref().unwrap_or(body))
+        .map_err(|_| first)?;
+    remove_response(&path)?;
+    let prompt=format!("PROTOCOL CORRECTION ONLY. Reformat your independent verification from {archive:?} into .macc/supervisor-verification.json. Preserve your existing verdict and evidence. Return exactly {{\"candidate_verdict\":\"verified|defective|needs_decision\",\"explanation\":\"original evidence\"}}. If no verdict existed, stop. Do not repeat review or modify source.");
+    agent
+        .run(worktree, &prompt, dir, &format!("{phase}-protocol"))
+        .await?;
+    super::repair_evidence::verified(worktree, validated)?;
+    let fixed: Verification = read_json(&path)?;
+    if fixed.candidate_verdict != original.candidate_verdict
+        || fixed.explanation != original.explanation
+    {
+        return Err(MaccError::Validation(
+            "Protocol correction changed the verification verdict".into(),
+        ));
+    }
+    Ok(fixed)
+}
+
 fn io(path: &Path, source: std::io::Error) -> MaccError {
     MaccError::Io {
         path: path.display().to_string(),
@@ -536,7 +660,7 @@ mod tests {
     }
 }
 
-fn remove_response(path: &Path) -> Result<()> {
+pub(super) fn remove_response(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

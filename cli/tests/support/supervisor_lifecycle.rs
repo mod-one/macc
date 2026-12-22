@@ -284,7 +284,12 @@ fn supervisor_registers_new_script_without_repair_or_operator_approval() {
         check.id
     );
     assert_eq!(task.state, "blocked");
-    assert!(check.checked_at.is_none());
+    // Registration immediately replays technical checks, even before restart.
+    assert!(check.checked_at.is_some());
+    assert_eq!(
+        check.last.as_ref().unwrap().status,
+        macc_core::coordinator::resume_check::Status::Waiting
+    );
     assert_eq!(
         std::fs::read_to_string(root.join("defect.txt")).unwrap(),
         "broken\n"

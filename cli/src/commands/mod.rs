@@ -13,6 +13,7 @@ pub mod config;
 pub mod context;
 pub mod coordinator;
 pub mod decisions;
+pub mod device_validation;
 pub mod doctor;
 pub mod failure;
 pub mod hooks;

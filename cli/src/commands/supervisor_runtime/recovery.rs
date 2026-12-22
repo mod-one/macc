@@ -421,6 +421,8 @@ pub(super) async fn intervene(
                 .into(),
         ));
     }
+    super::worker_patch::select_owner(&mut diagnosis, &report.incident);
+    report.diagnosis = Some(diagnosis.clone());
     let source_repair_refs =
         match super::external_verification::source_repair_refs(&paths.root, &diagnosis.task_ids) {
             Ok(refs) => refs,
@@ -438,7 +440,41 @@ pub(super) async fn intervene(
     }
     report.validation = repair::validation_commands(&paths.root, config)?;
     let scope = super::candidate::Scope::capture(&paths.root, &diagnosis.task_ids)?;
-    let proof = repair::fix(&agent, &progress, &worktree, &diagnosis, report).await?;
+    let verified = repair::fix(&agent, &progress, &worktree, &diagnosis, report).await?;
+    let proof = verified.proof;
+    if let Some(patch) = verified.patch {
+        ensure_not_stopped(paths)?;
+        if !source_repair_refs.is_empty()
+            || scope != super::candidate::Scope::capture(&paths.root, &diagnosis.task_ids)?
+        {
+            return Err(MaccError::Validation(
+                "Worker patch scope changed or requires source publication".into(),
+            ));
+        }
+        let task = report
+            .incident
+            .tasks
+            .iter()
+            .find(|t| t.id == diagnosis.task_ids[0])
+            .expect("worker patch owner");
+        let id = task.id.clone();
+        write_json(
+            &dir.join("worker-patch.json"),
+            &json!({"task":id,"integrated_tree":patch.tree(),"proof":proof,"feature_accepted":false}),
+        )?;
+        macc_core::service::coordinator_workflow::resume_worker_patch(
+            paths,
+            canonical.automation.coordinator.as_ref(),
+            task,
+            &patch,
+        )?;
+        report.detail=format!("Validated correction returned to {id} as unfinished work. Native dev and acceptance required.");
+        report.status = "ready_to_resume".into();
+        if config.auto_restart && restart_allowed {
+            restart(paths, canonical, report, lock, &progress).await?;
+        }
+        return Ok(());
+    }
     let proof = format!(
         "{proof}; tests={}; AI verification={}",
         if config.tests_enabled {

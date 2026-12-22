@@ -35,6 +35,17 @@ pub(super) fn register(
     task: &Task,
     group: Vec<Value>,
 ) -> Result<Vec<(Proposal, String)>> {
+    match parse(task, group)? {
+        None => bindings.existing(root, config, task),
+        Some(proposals) => {
+            let ids = bindings.register(root, config, &proposals)?;
+            Ok(proposals.into_iter().zip(ids).collect())
+        }
+    }
+}
+
+/// Parse the complete group before any registration or replay.
+pub(super) fn parse(task: &Task, group: Vec<Value>) -> Result<Option<Vec<Proposal>>> {
     let count = group.len();
     let mut proposals = Vec::new();
     for mut value in group {
@@ -53,7 +64,7 @@ pub(super) fn register(
                     "Replay takes the task ID only, and uses every registered check",
                 ));
             }
-            return bindings.existing(root, config, task);
+            return Ok(None);
         }
         let proposal: Proposal = serde_json::from_value(value).map_err(invalid)?;
         match action {
@@ -77,10 +88,17 @@ pub(super) fn register(
                 ))
             }
         }
+        if let Some(classification) = proposal.classification {
+            classification
+                .validate(proposal.category)
+                .map_err(invalid)?;
+        }
+        if (proposal.category == Category::TechnicalCondition) != proposal.verifier.is_some() {
+            return Err(invalid("Only a technical condition takes a verifier"));
+        }
         proposals.push(proposal);
     }
-    let ids = bindings.register(root, config, &proposals)?;
-    Ok(proposals.into_iter().zip(ids).collect())
+    Ok(Some(proposals))
 }
 
 #[test]

@@ -25,18 +25,20 @@ pub(super) fn execute(
     submit(paths, coordinator_cfg, env_cfg, &request)
 }
 
+fn coordinator_live(paths: &ProjectPaths) -> bool {
+    std::fs::read_to_string(paths.root.join(".macc/state/coordinator.pid"))
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .is_some_and(crate::coordinator::helpers::is_pid_running)
+}
+
 pub fn submit(
     paths: &ProjectPaths,
     coordinator_cfg: Option<&CoordinatorConfig>,
     env_cfg: &CoordinatorEnvConfig,
     request: &Request,
 ) -> Result<()> {
-    let pid_path = paths.root.join(".macc/state/coordinator.pid");
-    let live = std::fs::read_to_string(pid_path)
-        .ok()
-        .and_then(|s| s.trim().parse::<i64>().ok())
-        .is_some_and(crate::coordinator::helpers::is_pid_running);
-    if live {
+    if coordinator_live(paths) {
         crate::coordinator::control::send_sync(&paths.root, request)
     } else {
         let _guard = crate::fs_lock::AdvisoryLock::acquire(
@@ -52,6 +54,51 @@ pub(crate) fn apply(
     coordinator_cfg: Option<&CoordinatorConfig>,
     env_cfg: &CoordinatorEnvConfig,
     request: &Request,
+) -> Result<()> {
+    apply_inner(paths, coordinator_cfg, env_cfg, request, None)
+}
+
+/// Only an in-process, validated, changed worker candidate can use this path.
+/// No flag in a serialized unblock request can bypass the stale retry guard.
+pub fn resume_worker_patch(
+    paths: &ProjectPaths,
+    config: Option<&CoordinatorConfig>,
+    task: &crate::coordinator::model::Task,
+    patch: &crate::coordinator::repair_handoff::Overlay,
+) -> Result<()> {
+    let _guard = crate::fs_lock::AdvisoryLock::acquire(
+        &paths.macc_dir.join("state/unblock.lock"),
+        Duration::ZERO,
+        "offline worker patch",
+    )?;
+    if coordinator_live(paths) {
+        return Err(MaccError::Validation(
+            "Coordinator already active; worker handoff deferred".into(),
+        ));
+    }
+    let mut request = Request::new(
+        task,
+        &format!(
+            "Supervisor integrated worker tree {} for native validation; no acceptance inferred",
+            patch.tree()
+        ),
+    )?;
+    request.restart_only = true;
+    apply_inner(
+        paths,
+        config,
+        &CoordinatorEnvConfig::default(),
+        &request,
+        Some(patch),
+    )
+}
+
+fn apply_inner(
+    paths: &ProjectPaths,
+    coordinator_cfg: Option<&CoordinatorConfig>,
+    env_cfg: &CoordinatorEnvConfig,
+    request: &Request,
+    patch: Option<&crate::coordinator::repair_handoff::Overlay>,
 ) -> Result<()> {
     request.validate()?;
     let task_id = request.task_id.as_str();
@@ -109,7 +156,23 @@ pub(crate) fn apply(
             "Task '{task_id}' is blocked by a dependency. Resolve or unblock the root task shown in its error instead."
         )));
     }
-    if task.task_runtime.last_error_code.as_deref() == Some("E902") {
+    if patch.is_some() {
+        if task.task_runtime.last_error_code.as_deref() != Some("E902")
+            || task.task_runtime.completion_kind.as_deref() != Some("error_with_changes")
+            || task.current_phase() != "dev"
+            || !crate::supervisor::incident::repair_candidate(task)
+            || !task.has_worktree_attached()
+            || !task.task_runtime.resume_checks.is_empty()
+            || task
+                .worktree_path()
+                .is_some_and(|p| occupied.iter().any(|other| other == p))
+            || crate::coordinator::decisions::pending_for_task(&paths.root, task_id)?.is_some()
+        {
+            return Err(MaccError::Validation(
+                "Worker is not eligible for a supervisor patch".into(),
+            ));
+        }
+    } else if task.task_runtime.last_error_code.as_deref() == Some("E902") {
         let limit = env_cfg
             .phase_runner_max_attempts
             .unwrap_or_else(|| {
@@ -169,7 +232,9 @@ pub(crate) fn apply(
     let repaired_base = if task.has_worktree_attached() {
         let reference =
             crate::config::CoordinatorConfigResolved::resolve(coordinator_cfg).reference_branch;
-        if merge_checkpoint {
+        if let Some(patch) = patch {
+            Some(patch.apply(&paths.root, task, &reference)?)
+        } else if merge_checkpoint {
             let base = crate::coordinator::retained_reconciliation::reconcile(
                 &paths.root,
                 task,

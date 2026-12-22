@@ -4,7 +4,7 @@ use macc_core::supervisor::incident::Incident;
 use macc_core::{MaccError, Result};
 use std::{collections::BTreeSet, path::Path};
 
-pub fn prepare(worktree: &Path, incident: &Incident) -> Result<()> {
+pub(super) fn stage(worktree: &Path) -> Result<()> {
     // Baseline verification stages a full snapshot, including the copied runner
     // configuration. Publish only application changes from this repair slot.
     let staged_setup = git(
@@ -47,31 +47,57 @@ pub fn prepare(worktree: &Path, incident: &Incident) -> Result<()> {
         action: "record supervisor staged changes".into(),
         source,
     })?;
-    let staged: BTreeSet<_> = git(worktree, &["diff", "--cached", "--name-only", "-z"])?
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned)
-        .collect();
+    Ok(())
+}
+
+pub fn prepare(worktree: &Path, incident: &Incident) -> Result<()> {
+    stage(worktree)?;
+    if let Some((id, path)) = overlaps(worktree, incident)?.first() {
+        return Err(refusal(id, path));
+    }
+    Ok(())
+}
+
+pub(super) fn refusal(id: &str, path: &str) -> MaccError {
+    MaccError::Validation(format!("Supervisor repair overlaps unfinished task {id} at {path}; repair and worker work retained. Only an eligible, independently scoped worker correction can be handed back."))
+}
+
+pub(super) fn overlaps(worktree: &Path, incident: &Incident) -> Result<Vec<(String, String)>> {
+    let mut owners = Vec::new();
+    let staged: BTreeSet<_> = git(
+        worktree,
+        &["diff", "--cached", "--no-renames", "--name-only", "-z"],
+    )?
+    .split('\0')
+    .filter(|p| !p.is_empty())
+    .map(str::to_owned)
+    .collect();
     for task in &incident.tasks {
         let Some(worker) = task.worktree_path().map(Path::new).filter(|p| p.exists()) else {
             continue;
         };
-        let changed = git(worker, &["diff", "HEAD", "--name-only", "-z"])?;
+        let changed = git(
+            worker,
+            &["diff", "HEAD", "--no-renames", "--name-only", "-z"],
+        )?;
+        let indexed = git(
+            worker,
+            &["diff", "--cached", "--no-renames", "--name-only", "-z"],
+        )?;
         let new = git(
             worker,
             &["ls-files", "--others", "--exclude-standard", "-z"],
         )?;
         if let Some(path) = changed
             .split('\0')
+            .chain(indexed.split('\0'))
             .chain(new.split('\0'))
             .find(|p| staged.contains(*p))
         {
-            return Err(MaccError::Validation(format!(
-                "Supervisor repair overlaps unfinished task {} at {path}; repair and worker work retained. Repair prerequisites separately; resume the task for its implementation and acceptance instead of copying its delivery into a supervisor commit.", task.id
-            )));
+            owners.push((task.id.clone(), path.to_owned()));
         }
     }
-    Ok(())
+    Ok(owners)
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ pub mod control;
 pub mod control_plane;
 pub mod decisions;
 pub mod delivery_evidence;
+pub mod device_validation;
 pub mod drain;
 pub mod engine;
 pub mod error_normalizer;

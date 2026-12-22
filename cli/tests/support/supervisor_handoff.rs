@@ -395,3 +395,92 @@ fn disabled_decision_policy_still_delivers_and_checks_the_worker_handoff() {
     assert!(!log.join("verification-prompt.txt").exists());
     assert!(dm::active_plan(root).is_err());
 }
+
+#[test]
+fn protocol_retry_then_three_way_worker_correction_never_publishes_worker_changes() {
+    let tmp = fixture(false);
+    let root = tmp.path();
+    std::fs::write(root.join("defect.txt"), "broken\na\nb\nc\nd\ne\nold\n").unwrap();
+    git(root, &["commit", "-qam", "base"]);
+    let head = git_out(root, &["rev-parse", "HEAD"]);
+    let worker = attach_worker(root);
+    std::fs::write(worker.join("defect.txt"), "broken\na\nb\nc\nd\ne\nworker\n").unwrap();
+    let paths = ProjectPaths::from_root(root);
+    let db = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+    let mut snapshot = db.load_snapshot().unwrap();
+    let rt = &mut snapshot.registry.tasks[0].task_runtime;
+    rt.last_error_code = Some("E902".into());
+    rt.completion_kind = Some("error_with_changes".into());
+    rt.unmet_preconditions.clear();
+    rt.retries = Some(1);
+    db.save_snapshot(&snapshot).unwrap();
+    edit_config(
+        root,
+        "    tool: fake\n",
+        "    tool: fake\n    auto_restart: false\n",
+    );
+    edit_config(
+        root,
+        "test $(cat defect.txt) = fixed",
+        "grep -q fixed defect.txt && grep -q worker defect.txt && test -f pending.txt",
+    );
+    let script = root.join(".macc/fake-agent.sh");
+    let text=std::fs::read_to_string(&script).unwrap()
+        .replace("*\"Diagnose first\"*",r#"*"PROTOCOL CORRECTION ONLY"*"#)
+        .replace("*\"authorized MACC supervisor repair agent\"*","*\"Diagnose first\"*) echo '{' > .macc/supervisor-diagnosis.json ;;\n *\"authorized MACC supervisor repair agent\"*")
+        .replace(r"printf 'fixed\n' > defect.txt","sed -i 's/broken/fixed/' defect.txt");
+    std::fs::write(&script, text).unwrap();
+    let _supervisor = start(root);
+    let report = settled(root, "ready_to_resume");
+    assert_eq!(report["intervention"]["repair_rounds"], 1);
+    assert!(report["intervention"]["commit"].is_null());
+    assert_eq!(git_out(root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git_out(&worker, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        std::fs::read_to_string(worker.join("defect.txt")).unwrap(),
+        "fixed\na\nb\nc\nd\ne\nworker\n"
+    );
+    assert_eq!(db.load_snapshot().unwrap().registry.tasks[0].state, "todo");
+}
+
+#[test]
+fn unreadable_aggregate_does_not_consume_or_block_independent_repairs() {
+    let tmp = fixture(false);
+    let root = tmp.path();
+    let db = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(
+        &ProjectPaths::from_root(root),
+    ));
+    let mut snapshot = db.load_snapshot().unwrap();
+    let mut other = snapshot.registry.tasks[0].clone();
+    other.id = "OTHER".into();
+    snapshot.registry.tasks.push(other);
+    db.save_snapshot(&snapshot).unwrap();
+    edit_config(
+        root,
+        "    tool: fake\n",
+        "    tool: fake\n    auto_restart: false\n",
+    );
+    let script = root.join(".macc/fake-agent.sh");
+    let text=std::fs::read_to_string(&script).unwrap()
+        .replace("*\"Diagnose first\"*",r#"*"ISOLATED DIAGNOSIS"*"Diagnose only ROOT"*"#)
+        .replace("*\"Independently verify\"*",r#"*"Diagnose first"*) echo '{' > .macc/supervisor-diagnosis.json ;;
+ *"Independently verify"*) echo '{"candidate_verdict":"verified","explanation":"fixture root corrected and regression command passed",}' > .macc/supervisor-verification.json ;;
+ *"PROTOCOL CORRECTION ONLY"*"independent verification"*"#);
+    std::fs::write(&script, text).unwrap();
+    let _supervisor = start(root);
+    let report = settled(root, "repair_integrated");
+    assert_eq!(report["intervention"]["repair_rounds"], 1);
+    assert_eq!(
+        report["intervention"]["diagnosis"]["task_ids"],
+        serde_json::json!(["ROOT"])
+    );
+    assert_eq!(
+        db.load_snapshot()
+            .unwrap()
+            .registry
+            .find_task("OTHER")
+            .unwrap()
+            .state,
+        "blocked"
+    );
+}

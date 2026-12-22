@@ -92,6 +92,16 @@ pub fn diagnose_stall_native(
                     )),
                 }
             }
+            if disposition != StallDisposition::WaitingForApproval {
+                if let Some(worker) = registry
+                    .find_task(&stuck.id)
+                    .and_then(|task| task.worktree_path())
+                {
+                    let summary = crate::git::pending_files(std::path::Path::new(worker))
+                        .unwrap_or_else(|_| "status unavailable".into());
+                    line.push_str(&format!("; uncommitted: {summary}"));
+                }
+            }
             line
         })
         .collect();

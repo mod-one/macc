@@ -1,5 +1,6 @@
 //! Bind supervisor-authored proposals to MACC's pre-diagnosis snapshot.
 mod group;
+mod protocol;
 use super::repair::{scope_diagnosis, Diagnosis};
 use macc_core::{
     config::CoordinatorConfig,
@@ -7,6 +8,7 @@ use macc_core::{
     supervisor::incident::Incident,
     MaccError, Result,
 };
+pub(super) use protocol::correct;
 use serde::Deserialize;
 use std::path::Path;
 

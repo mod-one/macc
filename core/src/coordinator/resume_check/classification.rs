@@ -47,7 +47,7 @@ impl Category {
 }
 
 impl Classification {
-    pub(crate) fn validate(self, category: Category) -> crate::Result<()> {
+    pub fn validate(self, category: Category) -> crate::Result<()> {
         use VerificationMethod::*;
         let valid = match category {
             Category::TechnicalCondition => self.verification == Automatic,

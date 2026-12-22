@@ -26,6 +26,7 @@ fn state_with_worker_and_intervention() -> (tempfile::TempDir, AppState) {
         prd: "bootstrap.json".into(),
     });
     s.coordinator_snapshot = Some(state::CoordinatorTaskSnapshot {
+        pending_files: Default::default(),
         total: 2,
         todo: 0,
         active: 1,
@@ -332,4 +333,24 @@ fn active_supervisor_remains_visible_without_workers() {
     for label in ["supervisor active", "active 0", "response BOOT-VERIFY"] {
         assert!(screen.contains(label), "{label} missing in {screen}");
     }
+}
+
+#[test]
+fn retained_worker_displays_uncommitted_work_separately() {
+    let (_project, mut s) = state_with_worker_and_intervention();
+    let snap = s.coordinator_snapshot.as_mut().unwrap();
+    snap.task_rows[0].workflow_state = WorkflowState::Blocked;
+    snap.pending_files.insert(
+        "BOOT-DOC".into(),
+        (
+            "worker-01".into(),
+            std::time::Instant::now(),
+            "29 tracked · 621 untracked".into(),
+        ),
+    );
+    let screen = text(&render(&s, 150, 44));
+    assert!(
+        screen.contains("Uncommitted") && screen.contains("29 tracked · 621 untracked"),
+        "{screen}"
+    );
 }

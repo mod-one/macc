@@ -1058,7 +1058,13 @@ pub fn status_porcelain_v1(
     };
     let output = run_git_output(
         worktree_path,
-        &["status", "--porcelain=v1", "-z", untracked_flag],
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            untracked_flag,
+        ],
         "status porcelain",
     )?;
     if !output.status.success() {
@@ -1637,4 +1643,29 @@ pub fn tracked_source_files(root: &Path) -> Result<Vec<String>> {
                 .map_err(|_| MaccError::Validation("Non-UTF8 tracked filename".into()))
         })
         .collect()
+}
+
+/// Tracked changes (staged and unstaged counted once) and non-ignored new files.
+pub fn pending_files(worktree: &Path) -> Result<String> {
+    let files = status_porcelain_v1(worktree, true)?;
+    let new = files
+        .iter()
+        .filter(|e| e.index_status == '?' && e.worktree_status == '?')
+        .count();
+    let tracked = files.len() - new;
+    Ok(format!("{tracked} tracked · {new} untracked"))
+}
+
+#[test]
+fn pending_files_counts_staged_and_unstaged_once_and_skips_ignored() {
+    let d = tempfile::tempdir().unwrap();
+    let w = d.path();
+    let git = |args: &[&str]| assert!(run_git_output(w, args, "fixture").unwrap().status.success());
+    git(&["init", "-q"]);
+    std::fs::write(w.join(".gitignore"), "ignored\n").unwrap();
+    git(&["add", ".gitignore"]);
+    std::fs::write(w.join(".gitignore"), "ignored\nother\n").unwrap();
+    std::fs::write(w.join("ignored"), "ignore").unwrap();
+    std::fs::write(w.join("new"), "new").unwrap();
+    assert_eq!(pending_files(w).unwrap(), "1 tracked · 1 untracked");
 }

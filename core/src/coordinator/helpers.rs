@@ -1233,6 +1233,47 @@ pub fn ensure_coordinator_run_id() -> String {
     generated
 }
 
+/// Preserve alternatives and their conditions verbatim from the covered contracts.
+/// These references are evidence, not extra tasks assigned to this performer.
+pub fn validation_contract(prd: &serde_json::Value, id: &str) -> serde_json::Value {
+    let Some(tasks) = prd["tasks"].as_array() else {
+        return serde_json::Value::Null;
+    };
+    let Some(owner) = tasks.iter().find(|t| t["id"] == id) else {
+        return serde_json::Value::Null;
+    };
+    let mut ids = vec![id];
+    for key in [&owner["dependencies"], &owner["device_phase"]["covers"]] {
+        ids.extend(
+            key.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str()),
+        );
+    }
+    let mut contracts = serde_json::Map::new();
+    for task in tasks {
+        if let Some(key) = task["id"].as_str().filter(|v| ids.contains(v)) {
+            let mut fields = serde_json::Map::new();
+            for name in [
+                "acceptance_criteria",
+                "alternatives",
+                "verification",
+                "steps",
+                "requirements",
+            ] {
+                if let Some(value) = task.get(name) {
+                    fields.insert(name.to_string(), value.clone());
+                }
+            }
+            if !fields.is_empty() {
+                contracts.insert(key.to_string(), fields.into());
+            }
+        }
+    }
+    contracts.into()
+}
+
 /// The exact scoped execution contract, shared by dispatch and recovery previews.
 pub fn scoped_prd_for_task(prd_file: &Path, task_id: &str) -> Result<serde_json::Value> {
     let prd_raw = std::fs::read_to_string(prd_file).map_err(|e| MaccError::Io {
@@ -1271,13 +1312,19 @@ pub fn scoped_prd_for_task(prd_file: &Path, task_id: &str) -> Result<serde_json:
             task_id, e
         ))
     })?;
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "source_repositories": prd.get("source_repositories").cloned().unwrap_or_else(|| serde_json::json!({})),
         "integration_policy": prd.get("integration_policy").cloned().unwrap_or_else(|| serde_json::json!({})),
         "global_constraints": prd.get("global_constraints").cloned().unwrap_or_else(|| serde_json::json!([])),
         "lot": prd.get("lot").cloned().unwrap_or(serde_json::Value::Null),
         "tasks": [selected],
     });
+    if payload["tasks"][0]["device_phase"]["mode"] == "session" {
+        payload["validation_contracts"] = validation_contract(&prd, task_id);
+        if super::device_validation::android_session(&payload["tasks"][0]) {
+            payload["android_validation"] = true.into();
+        }
+    }
     Ok(payload)
 }
 

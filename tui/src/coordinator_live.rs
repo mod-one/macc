@@ -210,6 +210,16 @@ pub(super) fn draw(f: &mut Frame, state: &AppState, body_area: Rect) {
             Span::styled("   Title: ", Style::default().fg(theme.muted)),
             Span::styled(title, Style::default()),
         ]));
+        if let Some((_, _, summary)) = state
+            .coordinator_snapshot
+            .as_ref()
+            .and_then(|s| s.pending_files.get(&t.task_id))
+        {
+            detail_lines.push(Line::from(vec![
+                Span::styled("Uncommitted ", Style::default().fg(theme.muted)),
+                Span::raw(summary.clone()),
+            ]));
+        }
         if t.workflow_state == macc_core::coordinator::WorkflowState::Blocked {
             detail_lines.push(Line::styled(
                 "[e] Request a change: send an instruction to the supervisor; evidence is optional. This is not a retry.",

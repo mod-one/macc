@@ -359,9 +359,39 @@ remain compatible and can finish their current intervention.
 
 Repair commits fix prerequisites. They must not import unfinished implementations
 or evidence from performer worktrees. Publication rejects paths currently edited
-by incident workers; overlapping work stays retained for explicit reconciliation.
+by incident workers. A separate handoff handles compatible edits for one worker.
 Task completion requires the task's own acceptance evidence and delivery metadata.
 A supervisor commit or private WIP snapshot never certifies task delivery.
+
+### Returning a correction to a worker
+
+For a blocked dev attempt with E902 and `error_with_changes`, MACC checks the
+supervisor patch against retained tracked, staged and untracked paths. A single
+eligible owner on the same base can receive the complete patch. MACC builds a
+three-way merge in Git and checks out the result in a temporary directory.
+Configured validation commands and independent verification run there. At least
+one validation method must be enabled. Conflicts, multiple owners, changed state,
+governed prerequisites and failed checks prevent transfer.
+
+After validation MACC rechecks ownership, the reference, HEAD, index and content.
+It returns the result as unfinished changes on the original worker, preserving
+its index. The intervention log records the tree and evidence in
+`worker-patch.json`. The original phase must still establish acceptance.
+Automatic restart follows the supervisor settings and restart budget. When
+automatic restart is unavailable, the task remains queued for the next run.
+The TUI reports pending files separately from commits ahead of the reference.
+
+MACC archives invalid diagnosis JSON and requests one format correction before
+registering any checks. Only invalid groups can be replaced. Unresolved groups
+and their dependants stay blocked. If the combined response remains unreadable,
+MACC can diagnose independent roots separately, one at a time. A verifier may
+reformat an unambiguous original verdict while preserving its exact evidence.
+Unexpected authority fields, missing verdicts and changed evidence stop transfer.
+Protocol corrections consume no source repair rounds or task reviews.
+
+See [worker repair handoff](adr/WORKER_REPAIR_HANDOFF.md) for the ownership rules.
+
+### Published prerequisite repairs
 
 On an authorized unblock, MACC pins the worker's full non-ignored content and its
 original index as private Git refs under `refs/macc/recovery/`. The handoff record
@@ -407,3 +437,38 @@ supports journaled recovery of a provable idle collision and uses normal
 independent-review/publication checks. Unknown ownership remains escalated.
 Application-specific validation-script recommendations must be assessed
 separately; they do not justify weakening MACC review receipts.
+
+## Android device sessions
+
+A PRD session uses `device_phase.mode` set to `session` and
+`device_phase.platform` set to `android`. Older sessions can be identified by
+Android, APK or ADB references in their title, description, steps or scope
+reference. An explicit platform takes precedence. Optional `device_phase.serial`
+and `device_phase.package` pin the device and application.
+
+The scoped PRD carries the validation criteria of the assigned task, its direct
+dependencies and tasks in `device_phase.covers`. The performer and supervisor
+must check the conditions of any permitted alternative, record which path ran and
+retain other required checks. A successful simulation only covers the requirement
+that explicitly allows it.
+
+From the assigned worker root, wrap the project's actual commands. The following
+example uses placeholder project scripts, an output path and environment values.
+
+```sh
+macc device-validation build --serial "$SERIAL" --package "$PACKAGE" --apk "$APK" -- ./build-and-install
+macc device-validation replay -- ./run-device-checks
+macc device-validation verify
+```
+
+The runner supplies the task and attempt identifiers. Build and install a single
+APK inside the worker. Use a fresh build if a cached output lacks a corresponding
+receipt. The device must support `adb shell pm path` and `sha256sum`. Split APKs
+are unsupported. The receipt lives in `.macc/device-validation.json`. MACC compares
+the installed digest with the local APK after deployment, before and after the
+replay and at successful dev, fix or test completion. A changed candidate requires
+a new build and replay. The source fingerprint includes HEAD and non-ignored
+worktree content with a limited exception for evidence formats under the declared
+docs manifest directory. Project commands remain responsible for building the
+correct variant and covering the required interactions. A matching digest alone
+does not establish functional acceptance.

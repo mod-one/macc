@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 pub(super) struct Scope {
     plan: String,
     contracts: std::collections::BTreeMap<String, String>,
@@ -398,19 +398,7 @@ impl Candidate {
     }
 }
 
-pub(super) fn freeze(
-    worktree: &Path,
-    target: &Target,
-    incident: &Incident,
-    source: &Value,
-) -> Result<(String, Vec<String>)> {
-    super::repair_changes::prepare(worktree, incident)?;
-    super::repair_evidence::verified(worktree, source)?;
-    if source["head"] != target.base {
-        return Err(MaccError::Validation(
-            "Candidate was not prepared on the recorded base".into(),
-        ));
-    }
+pub(super) fn checked_paths(worktree: &Path) -> Result<Vec<String>> {
     let paths = git(
         worktree,
         &["diff", "--cached", "--no-renames", "--name-only", "-z"],
@@ -429,6 +417,23 @@ pub(super) fn freeze(
             "Repair changed protected task/state/secret files".into(),
         ));
     }
+    Ok(paths)
+}
+
+pub(super) fn freeze(
+    worktree: &Path,
+    target: &Target,
+    incident: &Incident,
+    source: &Value,
+) -> Result<(String, Vec<String>)> {
+    super::repair_changes::prepare(worktree, incident)?;
+    super::repair_evidence::verified(worktree, source)?;
+    if source["head"] != target.base {
+        return Err(MaccError::Validation(
+            "Candidate was not prepared on the recorded base".into(),
+        ));
+    }
+    let paths = checked_paths(worktree)?;
     let tree = source["index_tree"]
         .as_str()
         .ok_or_else(|| MaccError::Validation("Missing candidate tree".into()))?;

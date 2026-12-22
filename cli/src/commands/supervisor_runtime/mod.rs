@@ -27,6 +27,7 @@ mod shutdown;
 mod task_requeue;
 mod validation_results;
 mod watchdog;
+mod worker_patch;
 mod workspace;
 use recovery::intervene;
 pub use report::{record_failure, record_shutdown};
