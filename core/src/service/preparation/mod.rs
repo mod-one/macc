@@ -4,6 +4,7 @@ pub mod interactive;
 mod mcp;
 mod o2;
 mod progress;
+pub mod runtime;
 #[cfg(test)]
 mod tests;
 mod tools;

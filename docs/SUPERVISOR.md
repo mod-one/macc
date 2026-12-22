@@ -131,6 +131,13 @@ only after spawn and `prompt_delivered_at` only after successful prompt transpor
 `last_heartbeat` describes liveness, never acknowledgement, progress or success.
 The LIVE read path neither reconciles responses nor acquires a supervisor lock.
 
+If the provider rejected the selected model, correct the model and run
+`macc supervisor config check`. On its next cycle the supervisor checks the
+failure receipt, the current decision revision and the replacement model on
+the same primary tool. It requeues the original answer only when the failed
+attempt produced no acknowledgement, proposal or applied effect. Keeping the
+same model does not trigger a retry. The usual approval rules still apply.
+
 The shared queue snapshot also exposes `blocked_breakdown`: disjoint `roots`,
 `external_waits` and `dependents` counts whose sum is the blocked task count.
 CLI, TUI and Web show these separately; the supervisor never increases task totals.
@@ -243,8 +250,12 @@ explicitly disabled. These settings are independent from coordinator phase overr
 - **CLI:** `macc supervisor config show` lists effective values and field help.
   `macc supervisor config set <field> <value>` updates one field transactionally;
   unknown fields and invalid values are rejected without changing the file.
-  `macc supervisor config check` checks the configuration, resolves its ToolSpec
-  and inspects configured validation commands without executing tests or calling AI.
+  `macc supervisor config check` resolves the primary tool and runs its configured
+  account check. It compares the effective model with the live catalog when the
+  adapter exposes one and reports any unverified checks. It inspects validation
+  commands without running tests or generating an AI response.
+  The coordinator performs the same checks before claiming a task. If the
+  session expired, renew it with the indicated command and resume the queue.
 - **TUI:** Configuration → **Supervisor** (tab **7**). Enter/Space toggles
   booleans and cycles enabled tools. Left/Right adjusts positive numeric values.
   Use `e` for exact text entry, confirm with Enter, cancel with Esc. Optional overrides

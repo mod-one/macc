@@ -286,3 +286,34 @@ async fn preparation_exception_is_handled_by_the_actual_launch_boundary() {
 
 #[path = "scoped_prd_tests.rs"]
 mod scoped_prd_tests;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dispatch_checks_expiration_before_acquiring_a_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tools = tmp.path().join(".macc/tools.d");
+    std::fs::create_dir_all(&tools).unwrap();
+    let spec = json!({
+        "api_version":"v1","id":"fixture","display_name":"Fixture","fields":[],
+        "performer":{"command":"unused","runner":"unused","args":[],
+            "preparation":{
+                "verify":{"command":"sh","args":["-c", r#"echo '{"ready":true,"expiry":"2000-01-01T00:00:00Z"}'"#]},
+                "expected_json":{"/ready":true}, "expires_at_pointer":"/expiry"
+            }
+        }
+    });
+    std::fs::write(tools.join("fixture.tool.yaml"), spec.to_string()).unwrap();
+    let err = verify_performer(
+        tmp.path(),
+        &Default::default(),
+        &Default::default(),
+        "fixture",
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, MaccError::Coordinator { code: "E201", .. }),
+        "{err}"
+    );
+    assert!(!tmp.path().join(".macc/worktree").exists());
+}

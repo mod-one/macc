@@ -142,6 +142,15 @@ impl Agent {
             timeout: Duration::from_secs(config.intervention_timeout_seconds.max(1)),
         })
     }
+    pub(super) fn verify(&self) -> Result<macc_core::service::preparation::runtime::Verification> {
+        macc_core::service::preparation::runtime::verify(
+            &macc_core::ProjectPaths::from_root(&self.root),
+            &self.id,
+            &self.performer,
+            &self.model,
+        )
+    }
+
     /// Materialize file-only settings before read-only phase snapshots are taken.
     pub(super) fn prepare_settings(&self, cwd: &Path) -> Result<()> {
         for (placeholder, spec, value) in [
@@ -291,7 +300,9 @@ impl Agent {
                         &serde_json::to_value(&error)
                             .map_err(|e| MaccError::Validation(e.to_string()))?,
                     )?;
-                    if error.retryable || matches!(error.error_code.as_str(), "E601" | "E602") {
+                    if error.retryable
+                        || matches!(error.error_code.as_str(), "E201" | "E203" | "E601" | "E602")
+                    {
                         return Err(MaccError::Coordinator {
                             code: macc_core::coordinator::error_normalizer::canonical_to_error_code(
                                 &error.canonical_class,
@@ -299,7 +310,7 @@ impl Agent {
                             message: format!(
                                 "Supervisor {} {phase} failed: {}; see {}",
                                 self.id,
-                                error.raw_message,
+                                macc_core::save::redact_secrets_in_text(&error.raw_message),
                                 log_dir.display()
                             ),
                         });

@@ -1,5 +1,6 @@
 import { RuntimeAges } from '../../components/RuntimeAges';
 import { coordinatorActionUnavailable, coordinatorDisplay } from '../../coordinatorState';
+import { SupervisorRow } from '../../components/SupervisorRow';
 import { PreviousSupervisorDiagnosis, SupervisorDiagnosis } from '../../components/SupervisorDiagnosis';
 import { DiagnosticDeliveryStatus } from '../../components/DiagnosticDeliveryStatus';
 /**
@@ -12,7 +13,7 @@ import React, {
 import { useNavigate } from 'react-router-dom';
 import { useCoordinatorStore } from '../../store';
 import {
-  getRegistryTasks, getWorktrees,
+  getRegistryTasks, getWorktrees, getSnapshot,
   ApiClientError,
   buildUrl,
 } from '../../api/client';
@@ -20,6 +21,7 @@ import { resolveApiBaseUrl } from '../../api/config';
 import type {
   ApiCoordinatorAction,
   ApiRegistryTask,
+  ApiSupervisorLive,
   ApiWorktree,
 } from '../../api/models';
 import { StatusBadge, type StatusTone } from '../../components/StatusBadge';
@@ -538,17 +540,27 @@ const Console: React.FC = () => {
   const [toolFilter, setToolFilter] = useState('all');
   const [taskFilter, setTaskFilter] = useState<'active' | 'queue' | 'all'>('all');
 
+  const [supervisor, setSupervisor] = useState<ApiSupervisorLive | null>(null);
+
   // Poll data
   useEffect(() => {
+    const controller = new AbortController();
+    let polling = false;
     const fetchAll = async () => {
+      if (polling) return;
+      polling = true;
       await Promise.all([
+        getSnapshot({ signal: controller.signal })
+          .then(snapshot => setSupervisor(snapshot.supervisor ?? null))
+          .catch(() => setSupervisor(null)),
         getRegistryTasks().then(setTasks).catch(() => null),
         getWorktrees().then(setWorktrees).catch(() => null),
       ]);
+      polling = false;
     };
     void fetchAll();
     const id = setInterval(fetchAll, POLL_MS);
-    return () => clearInterval(id);
+    return () => { controller.abort(); clearInterval(id); };
   }, []);
 
   const isBusy = pendingAction !== null;
@@ -855,7 +867,12 @@ const Console: React.FC = () => {
               </div>
             </div>
 
-            {filteredWorkers.length === 0 ? (
+            {supervisor && (
+              <ul aria-label="Supervisor activity">
+                <SupervisorRow supervisor={supervisor} />
+              </ul>
+            )}
+            {filteredWorkers.length === 0 && !supervisor ? (
               <div
                 style={{
                   padding: '32px 16px',

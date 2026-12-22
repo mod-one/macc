@@ -64,6 +64,26 @@ fn state_with_worker_and_intervention() -> (tempfile::TempDir, AppState) {
 }
 
 #[test]
+fn paused_provider_error_uses_the_matching_diagnosis() {
+    let (_project, mut state) = state_with_worker_and_intervention();
+    state.coordinator_pause_error = Some("E901 missing explanation".into());
+    state.coordinator_pause_task_id = Some("BOOT-DOC".into());
+    state.coordinator_pause_summary =
+        Some(macc_core::service::run_summary::CoordinatorRunSummary {
+            task_id: Some("BOOT-DOC".into()),
+            error_code: Some("E201".into()),
+            cause: "Login expired. Renew the session.".into(),
+            ..Default::default()
+        });
+    let screen = text(&render(&state, 160, 44));
+    assert!(
+        screen.contains("Login expired. Renew the session."),
+        "{screen}"
+    );
+    assert!(!screen.contains("E901 missing explanation"));
+}
+
+#[test]
 fn live_response_row_is_pinned_without_inflating_task_counts() {
     let (_project, mut state) = state_with_worker_and_intervention();
     let live = state
@@ -288,5 +308,28 @@ fn retained_lock_names_owner_without_offering_a_phase_retry() {
     assert!(text(&render(&state, 140, 40)).contains("PRD queue waiting for resources"));
     for key in [KeyCode::Char('r'), KeyCode::Char('s'), KeyCode::Enter] {
         assert!(command_catalog::resolve(&state, key, false).is_none());
+    }
+}
+
+#[test]
+fn active_supervisor_remains_visible_without_workers() {
+    let (_project, mut state) = state_with_worker_and_intervention();
+    let tasks = state.coordinator_snapshot.as_mut().unwrap();
+    tasks.task_rows.clear();
+    tasks.active = 0;
+    let live = state
+        .observations
+        .latest
+        .as_mut()
+        .unwrap()
+        .intervention
+        .as_mut()
+        .unwrap();
+    live.active = true;
+    live.status = "processing".into();
+    live.kind = macc_core::supervisor::live::SupervisorWorkKind::Response;
+    let screen = text(&render(&state, 180, 48));
+    for label in ["supervisor active", "active 0", "response BOOT-VERIFY"] {
+        assert!(screen.contains(label), "{label} missing in {screen}");
     }
 }

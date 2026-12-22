@@ -7,9 +7,10 @@ gitignore:
   - CLAUDE.md
 performer:
   preparation:
-    authentication_errors: ["not logged in", "not logged into", "authentication required", "unauthorized"]
+    authentication_errors: ["not logged in", "not logged into", "authentication required", "unauthorized", "login expired", "token expired", "failed to authenticate"]
     network_errors: ["could not resolve host", "connection refused", "network is unreachable", "connection timed out", "tls handshake timeout"]
     verify: {command: claude, args: [auth, status, --json]}
+    expires_at_pointer: /loginExpiresAt
     authentication_json: {"/loggedIn": false}
     expected_json: {"/loggedIn": true}
     setup: {command: claude, args: [auth, login]}

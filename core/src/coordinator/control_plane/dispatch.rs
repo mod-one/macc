@@ -562,6 +562,41 @@ pub(super) fn dispatch_limit_reached(
     true
 }
 
+async fn verify_performer(
+    root: &Path,
+    canonical: &crate::config::CanonicalConfig,
+    task: &crate::coordinator::model::Task,
+    tool: &str,
+) -> Result<()> {
+    use crate::{
+        service::{context::ToolRun, preparation::runtime},
+        tool::ToolSpecLoader,
+    };
+    let (specs, _) =
+        ToolSpecLoader::new(ToolSpecLoader::default_search_paths(root)).load_all_with_embedded();
+    // Readiness is an optional adapter capability. Leave runners without a
+    // probe to the existing checkout and launch validation.
+    let Some(spec) = specs.into_iter().find(|s| s.id == tool) else {
+        return Ok(());
+    };
+    let Some(performer) = spec.performer.as_ref().filter(|p| p.preparation.is_some()) else {
+        return Ok(());
+    };
+    let routing = crate::coordinator::model_routing::decide(
+        task,
+        "implementation",
+        canonical.automation.model_routing.as_ref(),
+    );
+    let tier = (routing.mode == "auto").then(|| routing.tier.as_str());
+    let run = ToolRun::resolve_with_tier(&spec, canonical, None, tier);
+    let paths = crate::ProjectPaths::from_root(root);
+    let performer = performer.clone();
+    tokio::task::spawn_blocking(move || runtime::verify(&paths, &spec.id, &performer, &run.model))
+        .await
+        .map_err(|e| MaccError::Validation(format!("Readiness check interrupted: {e}")))??;
+    Ok(())
+}
+
 pub(super) async fn run_dispatch_pipeline(
     ctx: DispatchPipelineContext<'_>,
     remaining_budget: usize,
@@ -629,7 +664,7 @@ pub(super) async fn run_dispatch_pipeline(
         if !super::decision_preflight::ready(repo_root, &mut registry, &candidate.task.id)? {
             continue;
         }
-        let typed = crate::coordinator::model::TaskRegistry::from_value(&registry)?;
+        let mut typed = crate::coordinator::model::TaskRegistry::from_value(&registry)?;
         let selected = typed
             .find_task(&candidate.task.id)
             .ok_or_else(|| MaccError::Validation("Selected task disappeared".into()))?;
@@ -728,7 +763,6 @@ pub(super) async fn run_dispatch_pipeline(
                     continue;
                 }
                 MergeGateResult::Retained => {
-                    let mut retained = typed;
                     let validation_checkout = if let Some(resume) = &candidate.task.resume_worktree
                     {
                         resume_attached_worktree(
@@ -753,7 +787,7 @@ pub(super) async fn run_dispatch_pipeline(
                         }
                         None => false,
                     };
-                    if let Some(task) = retained.find_task_mut(&candidate.task.id) {
+                    if let Some(task) = typed.find_task_mut(&candidate.task.id) {
                         task.ensure_runtime().retained_review = Some(Default::default());
                         if resume_validation {
                             task.set_workflow_state(crate::coordinator::WorkflowState::InProgress);
@@ -764,7 +798,7 @@ pub(super) async fn run_dispatch_pipeline(
                             task.touch_state_changed(&now_iso_coordinator());
                         }
                     }
-                    registry = retained.to_value()?;
+                    registry = typed.to_value()?;
                     let msg = format!(
                         "Retained task={} has no accepted delivery on {}; resuming validation",
                         candidate.task.id, candidate.task.base_branch
@@ -811,6 +845,15 @@ pub(super) async fn run_dispatch_pipeline(
                     }
                 }
             }
+        }
+        // Check the selected performer before reserving a worker or consuming a retry.
+        let task = typed.find_task(&candidate.task.id).ok_or_else(|| {
+            MaccError::Validation("Task disappeared before readiness check".into())
+        })?;
+        if let Err(error) = verify_performer(repo_root, canonical, task, &candidate.task.tool).await
+        {
+            deferred.insert(candidate.task.id.clone(), error);
+            continue;
         }
         let acquired =
             acquire_worktree_for_dispatch(repo_root, &registry, &candidate, cfg, state, logger)

@@ -114,10 +114,6 @@ pub(super) fn run(
     name: &str,
     timeout: u64,
 ) -> std::result::Result<std::path::PathBuf, Failure> {
-    use std::{
-        process::{Command, Stdio},
-        time::{Duration, Instant},
-    };
     if name
         .chars()
         .any(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
@@ -139,6 +135,19 @@ pub(super) fn run(
             .to_string_lossy()
             .as_bytes(),
     )?;
+    execute(paths, command, timeout, path)
+}
+
+pub(super) fn execute(
+    paths: &ProjectPaths,
+    command: &ToolInstallCommand,
+    timeout: u64,
+    path: PathBuf,
+) -> std::result::Result<PathBuf, Failure> {
+    use std::{
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -200,6 +209,13 @@ pub(super) fn run(
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
     let _ = child.wait();
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 10 * 1024 * 1024) {
+        return Err(Failure::new(
+            FailureKind::OutputLimit,
+            &path,
+            "output exceeded 10 MiB".into(),
+        ));
+    }
     result
         .map(|_| path.clone())
         .map_err(|(kind, reason)| Failure::new(kind, &path, reason))

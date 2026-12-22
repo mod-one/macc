@@ -1878,6 +1878,20 @@ fn render_coordinator_pause_overlay(f: &mut Frame, state: &AppState) {
             ),
             crate::ui::theme().warn,
         )
+    } else if let Some(s) = summary.filter(|s| {
+        matches!(s.error_code.as_deref(), Some("E201" | "E203"))
+            && s.task_id.as_deref() == task
+            && task.is_some()
+            && !s.cause.trim().is_empty()
+    }) {
+        (
+            "Coordinator paused — Tool unavailable",
+            format!(
+                "{retry_target}\n\n{}\n\n{}\n\n[r] Retry phase after correction   [o] Logs   [Esc] Keep stopped",
+                s.cause, s.next_action
+            ),
+            crate::ui::theme().warn,
+        )
     } else if let Some(reason) = state.queue_resource_pause() {
         ("PRD queue waiting for resources", format!("{reason}\n\nRun `macc coordinator prds status` to inspect reservations. Resume when the owner releases the resource. Retained worktrees are preserved.\n\n[u] Resume queue   [o] Logs   [Esc] Keep stopped"), crate::ui::theme().warn)
     } else if let Some(reason) = state.queue_transition_pause() {

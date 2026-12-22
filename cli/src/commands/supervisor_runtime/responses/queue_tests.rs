@@ -347,3 +347,59 @@ async fn quota_defers_job_without_burning_attempt_and_shared_cooldown_prevents_n
     assert_eq!(q.job(), job);
     assert_eq!(fs::read(q.received()).unwrap(), prompt_before);
 }
+
+#[tokio::test]
+async fn model_correction_replays_only_the_unacknowledged_answer_once() {
+    let mut q = Queue::new();
+    q.fixture
+        .canonical
+        .automation
+        .supervisor
+        .as_mut()
+        .unwrap()
+        .model = Some("old".into());
+    q.save_config();
+    q.enqueue();
+    let script = q.paths.root.join(".macc/fake.sh");
+    let working = fs::read(&script).unwrap();
+    fs::write(
+        &script,
+        "#!/bin/sh\ncat >/dev/null\necho FAKE_MODEL_REJECTED >&2\nexit 1\n",
+    )
+    .unwrap();
+    assert!(process_one(&q.paths, "supervisor-test").await.unwrap());
+    let rejected = q.job();
+    assert_eq!(rejected.status, "failed");
+    assert!(
+        rejected.detail.contains("FAKE_MODEL_REJECTED"),
+        "{}",
+        rejected.detail
+    );
+    fs::write(script, working).unwrap();
+    assert!(!process_one(&q.paths, "supervisor-test").await.unwrap());
+    assert_eq!(q.job(), rejected);
+    // Exercise old E901 receipts using the current adapter's classification.
+    let path = q.attempt_dir().join("tool-error.json");
+    let mut receipt: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    receipt["canonical_class"] = json!("Unknown");
+    receipt["error_code"] = json!("E901");
+    fs::write(path, receipt.to_string()).unwrap();
+    q.fixture
+        .canonical
+        .automation
+        .supervisor
+        .as_mut()
+        .unwrap()
+        .model = Some("new".into());
+    q.save_config();
+    assert!(process_one(&q.paths, "supervisor-test").await.unwrap());
+    let replayed = q.job();
+    assert_eq!(replayed.id, rejected.id);
+    assert_eq!(replayed.answer_version, rejected.answer_version);
+    assert_eq!(replayed.attempts, 1);
+    assert!(replayed.acknowledged_at.is_some(), "{}", replayed.detail);
+    assert!(fs::read_to_string(q.received())
+        .unwrap()
+        .contains("Report verification as deferred"));
+    assert!(!process_one(&q.paths, "supervisor-test").await.unwrap());
+}

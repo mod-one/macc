@@ -9,6 +9,15 @@ struct FakeNormalizer;
 
 impl ErrorNormalizer for FakeNormalizer {
     fn normalize(&self, exit_code: i32, stderr: &str, _stdout: &str) -> Option<ToolError> {
+        if exit_code != 0 && stderr.trim() == "FAKE_MODEL_REJECTED" {
+            return Some(ToolError {
+                provider: "fake".into(),
+                canonical_class: CanonicalClass::ModelUnavailable,
+                error_code: "E203".into(),
+                raw_message: stderr.trim().into(),
+                ..Default::default()
+            });
+        }
         (exit_code != 0 && stderr.trim() == "FAKE_QUOTA_WAIT").then(|| ToolError {
             provider: "fake".into(),
             canonical_class: CanonicalClass::QuotaExhausted,

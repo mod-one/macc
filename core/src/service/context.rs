@@ -163,7 +163,7 @@ impl ToolRun {
         Self::resolve_with_tier(spec, canonical, explicit_model, tier.as_deref())
     }
 
-    fn resolve_with_tier(
+    pub(crate) fn resolve_with_tier(
         spec: &crate::tool::ToolSpec,
         canonical: &crate::config::CanonicalConfig,
         explicit_model: Option<&str>,

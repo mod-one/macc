@@ -182,3 +182,27 @@ fn waiting_for_a_tool_does_not_spend_the_attempt_budget() {
         3
     ));
 }
+
+#[test]
+fn config_check_uses_live_catalog_and_reports_unavailable_model() {
+    let (_tmp, paths, canonical, mut config) = project();
+    let spec = paths.root.join(".macc/tools.d/primary.tool.yaml");
+    let mut definition: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&spec).unwrap()).unwrap();
+    definition["performer"]["preparation"] = serde_json::json!({
+        "verify":{"command":"sh","args":["-c","echo 'available-1   Available (Low)'"]},
+        "model_catalog":"id_and_label"
+    });
+    std::fs::write(spec, definition.to_string()).unwrap();
+    let check =
+        |config: &SupervisorConfig| super::super::check_tool(&paths.root, &canonical, config);
+    let error = check(&config).unwrap_err().to_string();
+    assert!(
+        error.contains("primary-model") && error.contains("unavailable"),
+        "{error}"
+    );
+    config.model = Some("Available (Low)".into());
+    assert!(check(&config)
+        .unwrap()
+        .contains("account and model verified"));
+}

@@ -109,6 +109,7 @@ pub fn load_project_run_summary(
         .and_then(|id| registry.find_task(id))
     {
         refresh_resolved_decision(paths, task, &mut summary)?;
+        refresh_provider_error(sqlite, task, &mut summary)?;
         if crate::coordinator::phase_diagnostics::retained_apply_failure(task) {
             summary.headline = format!(
                 "{} · Apply preparation blocked before performer launch",
@@ -130,6 +131,71 @@ pub fn load_project_run_summary(
     }
     summary.refresh_supervisor(paths);
     Ok(Some(summary))
+}
+
+/// Old runners truncated the provider error before its message and stored a
+/// missing-explanation marker. Only consult the exact failed invocation, and
+/// only change the presentation (the task revision must remain authoritative).
+fn refresh_provider_error(
+    sqlite: &SqliteStorage,
+    task: &Task,
+    summary: &mut CoordinatorRunSummary,
+) -> Result<()> {
+    use crate::coordinator::error_normalizer::CanonicalClass;
+    use std::ops::ControlFlow;
+    let rt = &task.task_runtime;
+    if rt.last_error_origin.as_deref() != Some("provider")
+        || rt.last_error_code.as_deref() != Some("E901")
+        || !summary.cause.starts_with("(no explanation provided:")
+        || rt.run_id.as_deref() != Some(summary.run_id.as_str())
+        || rt.coordinator_epoch != Some(summary.epoch)
+        || rt.claim_id.is_none()
+    {
+        return Ok(());
+    }
+    let Some(tool) = task
+        .task_tool()
+        .or_else(|| rt.extra.get("tool_error")?.get("provider")?.as_str())
+    else {
+        return Ok(());
+    };
+    sqlite.scan_events_newest_first(
+        crate::coordinator_storage::EventQuery {
+            task_id: Some(&task.id),
+            event_type: Some("phase_result"),
+            skip_heartbeats: false,
+        },
+        |event| {
+            if event.run_id != rt.run_id
+                || event.claim_id != rt.claim_id
+                || event.coordinator_epoch != rt.coordinator_epoch
+                || event.phase != rt.current_phase
+            {
+                return ControlFlow::Continue(());
+            }
+            if event.status == "failed" {
+                if let Some(raw) = event.payload["provider_output"].as_str() {
+                    let inspection = crate::coordinator::runner_output::inspect(tool, 1, raw);
+                    if let Some(error) = inspection.error.filter(|e| {
+                        matches!(
+                            e.canonical_class,
+                            CanonicalClass::Auth | CanonicalClass::ModelUnavailable
+                        )
+                    }) {
+                        summary.headline =
+                            format!("{} · {} · {}", task.id, tool, error.canonical_class);
+                        summary.cause = error.raw_message;
+                        summary.error_code = Some(error.error_code);
+                        summary.next_action = format!(
+                            "Check {tool} access and model, then retry the retained phase for {}.",
+                            task.id
+                        );
+                    }
+                }
+            }
+            ControlFlow::Break(())
+        },
+    )
 }
 
 fn refresh_resolved_decision(
@@ -557,6 +623,14 @@ fn next_action_for(run: &CoordinatorRun, blocked: Option<&Task>, code: Option<&s
         if code == Some("E903") || !task.task_runtime.unmet_preconditions.is_empty() {
             return format!(
                 "Satisfy the recorded precondition(s) (this is not a tool failure; retrying unchanged will stop again), then run `macc coordinator unblock-task --task {} --evidence \"<evidence>\"`.",
+                task.id
+            );
+        }
+        if matches!(code, Some("E201" | "E203"))
+            && task.task_runtime.last_error_origin.as_deref() == Some("provider")
+        {
+            return format!(
+                "Check tool access and model, then retry the retained phase for {}.",
                 task.id
             );
         }

@@ -160,20 +160,28 @@ fn verify(
         spec.timeout_seconds,
     )
     .map_err(|failure| failure.classify(spec))?;
+    validate_output(&path, id, spec)
+}
+
+pub(super) fn validate_output(
+    path: &Path,
+    id: &str,
+    spec: &crate::tool::preparation::PreparationSpec,
+) -> std::result::Result<(), Failure> {
     if spec.require_output
-        && std::fs::read(&path)
+        && std::fs::read(path)
             .map(|raw| raw.iter().all(u8::is_ascii_whitespace))
             .unwrap_or(true)
     {
         return Err(Failure::new(
             FailureKind::InvalidResponse,
-            &path,
+            path,
             format!("{id} readiness returned no output"),
         ));
     }
-    if !spec.expected_json.is_empty() {
-        let invalid = |reason: String| Failure::new(FailureKind::InvalidResponse, &path, reason);
-        let raw = std::fs::read(&path).map_err(|e| invalid(e.to_string()))?;
+    if !spec.expected_json.is_empty() || spec.expires_at_pointer.is_some() {
+        let invalid = |reason: String| Failure::new(FailureKind::InvalidResponse, path, reason);
+        let raw = std::fs::read(path).map_err(|e| invalid(e.to_string()))?;
         if raw.len() > 65536 {
             return Err(invalid("Readiness JSON exceeds bound".into()));
         }
@@ -183,6 +191,26 @@ fn verify(
             .next()
             .ok_or_else(|| invalid("Readiness JSON missing".into()))?
             .map_err(|e| invalid(e.to_string()))?;
+        if let Some(deadline) = spec
+            .expires_at_pointer
+            .as_deref()
+            .and_then(|pointer| value.pointer(pointer))
+            .filter(|v| !v.is_null())
+        {
+            let at = deadline
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .ok_or_else(|| {
+                    invalid(format!("{id} returned an invalid login expiration date"))
+                })?;
+            if at <= chrono::Utc::now() {
+                return Err(Failure::new(
+                    FailureKind::Authentication,
+                    path,
+                    format!("{id} login expired at {at}"),
+                ));
+            }
+        }
         for (pointer, expected) in &spec.expected_json {
             if value.pointer(pointer) != Some(expected) {
                 let authentication = spec
@@ -195,7 +223,7 @@ fn verify(
                     } else {
                         FailureKind::InvalidResponse
                     },
-                    &path,
+                    path,
                     format!("{id} readiness predicate {pointer} is not satisfied"),
                 ));
             }

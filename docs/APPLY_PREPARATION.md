@@ -153,6 +153,14 @@ maps JSON pointers to explicit denial values, separately from `expected_json`
 readiness predicates. Missing/malformed JSON is an invalid response. Pattern
 classification never turns successful diagnostic chatter into a failed login.
 
+An optional `expires_at_pointer` selects an RFC 3339 login deadline in the
+verification JSON. A past deadline overrides a positive login flag. Missing or
+null deadlines leave the normal predicates in effect. For a probe that lists
+models, `model_catalog: id_and_label` declares two columns separated by a tab
+or at least two spaces. Before dispatch and supervisor execution, MACC matches
+the resolved model against a complete ID or display name. These checks never
+start login or consume a task attempt.
+
 Coordinator readiness uses the sum of declared tool version/probe budgets and
 enabled provider startup budgets, plus a 30-second storage/recovery margin.
 Provider adapters own their startup bound; it excludes installation and login.

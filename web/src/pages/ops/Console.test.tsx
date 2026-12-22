@@ -3,8 +3,10 @@ import { MemoryRouter } from 'react-router-dom';
 import { expect, it, vi } from 'vitest';
 import { useCoordinatorStore } from '../../store';
 import Console from './Console';
+import { getSnapshot } from '../../api/client';
 
 vi.mock('../../api/client', () => ({
+  getSnapshot: vi.fn().mockResolvedValue({ supervisor: null }),
   getRegistryTasks: vi.fn().mockResolvedValue([]),
   getWorktrees: vi.fn().mockResolvedValue([]),
 }));
@@ -30,4 +32,21 @@ it('updates the controls when a live run with no workers stops', async () => {
   expect(screen.getByRole('heading', { name: 'Stopped' })).toBeVisible();
   expect(screen.getByRole('button', { name: 'Run coordinator' })).toBeEnabled();
   expect(screen.getByRole('button', { name: 'Stop' })).toBeDisabled();
+});
+
+it.each(['response', 'repair'] as const)('shows a live supervisor %s without workers', async (kind) => {
+  vi.mocked(getSnapshot, { partial: true }).mockResolvedValueOnce({
+    supervisor: {
+      kind, active: true, running: true, status: 'processing', task_ids: ['T-10'],
+      tool: 'fixture', activity: 'Checking retained work', findings: [], attempt: 1,
+      incident_id: 'incident-1', started_at: null, phase_started_at: null,
+      diagnosis: null, reason: null, next_action: null, target_branch: null,
+      worktree: null, log_dir: null,
+    },
+  });
+  render(<Console />, { wrapper: MemoryRouter });
+  const row = await screen.findByTestId('supervisor-row');
+  expect(row).toHaveTextContent(`${kind} T-10`);
+  expect(row).toHaveTextContent('Checking retained work');
+  expect(screen.queryByText('No active workers.')).not.toBeInTheDocument();
 });

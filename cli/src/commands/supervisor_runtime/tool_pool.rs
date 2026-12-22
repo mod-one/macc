@@ -106,7 +106,13 @@ pub fn select(
             }
         };
         match blocked_until(&registry, &agent, now) {
-            None => return Ok(Selection::Available(Box::new(agent))),
+            None => match agent.verify() {
+                Ok(_) => return Ok(Selection::Available(Box::new(agent))),
+                Err(error) => {
+                    tracing::warn!(tool=%id, %error, "Supervisor tool failed readiness check");
+                    last_error.get_or_insert(error);
+                }
+            },
             Some(until) => waiting.push((agent.id.clone(), until)),
         }
     }

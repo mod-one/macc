@@ -53,8 +53,7 @@ pub fn run(app: &AppContext, command: &ConfigCommand) -> Result<()> {
         }
         ConfigCommand::Check => {
             config.validate()?;
-            let tool =
-                super::supervisor_runtime::configured_tool(&paths.root, &canonical, &config)?;
+            let tool = super::supervisor_runtime::check_tool(&paths.root, &canonical, &config)?;
             println!("AI tool: {tool}");
             if config.repair_enabled {
                 let commands = validation::commands(&paths.root, &config)?;
@@ -78,7 +77,7 @@ pub fn run(app: &AppContext, command: &ConfigCommand) -> Result<()> {
                 "tests_enabled={} ai_verification_enabled={} auto_restart={}",
                 config.tests_enabled, config.ai_verification_enabled, config.auto_restart
             );
-            println!("Configuration ready; commands were not executed.");
+            println!("Configuration checked. Validation commands were not executed.");
         }
     }
     Ok(())

@@ -71,6 +71,15 @@ pub(super) fn draw(f: &mut Frame, state: &AppState, body_area: Rect) {
     } else {
         summary.push(Span::raw("Tasks unavailable"));
     }
+    if snapshot
+        .and_then(|s| s.intervention.as_ref())
+        .is_some_and(|s| s.active)
+    {
+        summary.push(Span::styled(
+            "  ● supervisor active",
+            Style::default().fg(theme.good),
+        ));
+    }
     if !state.search_query.is_empty() {
         summary.push(Span::raw(format!("  Search: {}", state.search_query)));
     }
@@ -295,13 +304,22 @@ pub(super) fn draw(f: &mut Frame, state: &AppState, body_area: Rect) {
                 Span::styled(msg, Style::default()),
             ]));
         }
-        if let Some(ref err) = t.last_error {
+        let recovered = state.unresolved_run().filter(|summary| {
+            summary.task_id.as_deref() == Some(t.task_id.as_str())
+                && t.last_error_code.as_deref() == Some("E901")
+                && matches!(summary.error_code.as_deref(), Some("E201" | "E203"))
+        });
+        if let Some(err) = recovered.map(|s| &s.cause).or(t.last_error.as_ref()) {
             detail_lines.push(Line::from(vec![
                 Span::styled("Last Error: ", Style::default().fg(theme.muted)),
                 Span::styled(err, Style::default().fg(theme.bad)),
             ]));
         }
-        if let Some(ref exp) = t.result_explanation {
+        if let Some(exp) = t
+            .result_explanation
+            .as_ref()
+            .filter(|_| recovered.is_none())
+        {
             detail_lines.push(Line::from(vec![
                 Span::styled("Performer result:", Style::default().fg(theme.muted)),
                 Span::styled(format!(" {}", exp), Style::default().fg(theme.bad)),

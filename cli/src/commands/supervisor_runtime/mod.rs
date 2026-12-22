@@ -31,12 +31,19 @@ mod workspace;
 use recovery::intervene;
 pub use report::{record_failure, record_shutdown};
 use report::{slug, write_json, write_report, Intervention};
-pub(super) fn configured_tool(
+pub(super) fn check_tool(
     root: &Path,
     canonical: &CanonicalConfig,
     config: &macc_core::supervisor::SupervisorConfig,
 ) -> Result<String> {
-    Ok(tool::Agent::resolve(root, canonical, config)?.id)
+    use macc_core::service::preparation::runtime::Verification;
+    let agent = tool::Agent::resolve(root, canonical, config)?;
+    let checked = match agent.verify()? {
+        Verification::NoProbe => "account and model unverified (no adapter probe)",
+        Verification::Account => "account verified, model availability unverified",
+        Verification::AccountAndModel => "account and model verified",
+    };
+    Ok(format!("{} · {} · {checked}", agent.id, agent.model))
 }
 pub fn request_retry(paths: &ProjectPaths) -> Result<()> {
     write_json(

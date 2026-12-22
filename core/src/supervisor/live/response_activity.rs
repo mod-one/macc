@@ -74,7 +74,7 @@ impl ResponseActivity {
         )
     }
 
-    pub(super) fn read(root: &Path, job: &decisions::SupervisedResponse) -> Result<Option<Self>> {
+    pub fn read(root: &Path, job: &decisions::SupervisedResponse) -> Result<Option<Self>> {
         let file = path(root, &job.id);
         let raw = match std::fs::read(&file) {
             Ok(raw) => raw,

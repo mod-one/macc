@@ -19,6 +19,10 @@ fn patterns() -> &'static Vec<Pattern> {
     static PATTERNS: OnceLock<Vec<Pattern>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
         vec![
+            Pattern {
+                regex: Regex::new(r"(?im)^\s*(?:error:\s*)?invalid model selection\b").unwrap(),
+                class: CanonicalClass::ModelUnavailable,
+            },
             Pattern { regex: Regex::new(r"(?i)(individual\s+quota\s+reached)").unwrap(), class: CanonicalClass::QuotaExhausted },
             Pattern {
                 regex: Regex::new(
@@ -172,7 +176,19 @@ impl ErrorNormalizer for AgyErrorNormalizer {
         let error_code = canonical_to_error_code(&class).to_string();
         let retryable = is_retryable(&class);
         let user_action_required = is_user_action_required(&class);
-        let raw_message = truncate_raw_message(combined.trim());
+        let raw_message = if class == CanonicalClass::ModelUnavailable {
+            truncate_raw_message(
+                combined
+                    .lines()
+                    .find(|line| {
+                        line.to_ascii_lowercase()
+                            .contains("invalid model selection")
+                    })
+                    .unwrap_or("Invalid model selection"),
+            )
+        } else {
+            truncate_raw_message(combined.trim())
+        };
 
         Some(ToolError {
             provider: "agy".into(),
@@ -251,4 +267,18 @@ mod quota_tests {
         assert_eq!(reset_duration("Resets in 2d16h18m47s."), Some(231527));
         assert!(reset_duration("Resets in 999999999999999999999h").is_none());
     }
+}
+
+#[test]
+fn rejects_unavailable_model_before_generation() {
+    let error = AgyErrorNormalizer
+        .normalize(
+            1,
+            "error: invalid model selection (--model old)\nAvailable models:\n Other",
+            "",
+        )
+        .unwrap();
+    assert_eq!(error.canonical_class, CanonicalClass::ModelUnavailable);
+    assert!(!error.retryable && error.user_action_required);
+    assert!(!error.raw_message.contains("Available models"));
 }

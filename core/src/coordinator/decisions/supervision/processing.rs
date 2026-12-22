@@ -1,6 +1,41 @@
 use super::*;
 
 impl Store {
+    /// A rejected model never generated a proposal. Refund just that invocation
+    /// after the supervisor has verified its replacement and the failure receipt.
+    pub fn requeue_model_rejection(
+        &mut self,
+        expected: &SupervisedResponse,
+    ) -> crate::Result<bool> {
+        let _lock = self.mutation_lock()?;
+        let mut job = self.supervised_response(&expected.id)?;
+        if &job != expected
+            || job.status != "failed"
+            || job.owner.is_some()
+            || job.attempts == 0
+            || job.acknowledged_at.is_some()
+            || job.proposal.is_some()
+            || job.applied_at.is_some()
+            || job.configuration_applied
+            || !job.resume.is_empty()
+        {
+            return Ok(false);
+        }
+        if let Err(e) = self.check_supervised_revision(&job) {
+            self.retire_supervisor_proposal(&mut job, &e.to_string())?;
+            return Ok(false);
+        }
+        job.status = "queued".into();
+        job.detail = "Model corrected. Operator response queued for a fresh proposal.".into();
+        job.attempts -= 1;
+        job.delivered_at = None;
+        job.prompt_digest = None;
+        job.context_digest = None;
+        job.lease_until = 0;
+        self.save_supervised_response(&job)?;
+        Ok(true)
+    }
+
     pub fn claim_supervisor_response(
         &mut self,
         owner: &str,

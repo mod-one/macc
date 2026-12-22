@@ -46,7 +46,7 @@ fn patterns() -> &'static Vec<Pattern> {
             },
             // Authentication
             Pattern {
-                regex: Regex::new(r"(?i)(authentication_error|invalid.api.key|invalid_api_key)")
+                regex: Regex::new(r#"(?i)(authentication_error|invalid.api.key|invalid_api_key|failed to authenticate|login reached its time limit|"login_expired"\s*:\s*true)"#)
                     .unwrap(),
                 class: CanonicalClass::Auth,
             },
@@ -405,7 +405,24 @@ impl ErrorNormalizer for ClaudeErrorNormalizer {
         let error_code = canonical_to_error_code(&class).to_string();
         let retryable = is_retryable(&class);
         let user_action_required = is_user_action_required(&class);
-        let raw_message = truncate_raw_message(combined.trim());
+        let raw_message = if class == CanonicalClass::Auth {
+            static EXPIRED: OnceLock<Regex> = OnceLock::new();
+            if EXPIRED
+                .get_or_init(|| {
+                    Regex::new(r#"(?i)login reached its time limit|"login_expired"\s*:\s*true"#)
+                        .unwrap()
+                })
+                .is_match(&combined)
+            {
+                "Claude login expired. Run `claude auth login`, then `macc coordinator resume`."
+                    .into()
+            } else {
+                "Claude authentication failed. Check `claude auth status` and renew credentials."
+                    .into()
+            }
+        } else {
+            truncate_raw_message(combined.trim())
+        };
 
         Some(ToolError {
             provider: "claude".into(),
@@ -776,4 +793,17 @@ mod tests {
         assert_eq!(err.canonical_class, CanonicalClass::Timeout);
         assert!(err.retryable);
     }
+}
+
+#[test]
+fn expired_login_explains_how_to_resume() {
+    let error = ClaudeErrorNormalizer
+        .normalize(
+            1,
+            "",
+            r#"{"is_error":true,"api_error_params":{"login_expired":true}}"#,
+        )
+        .unwrap();
+    assert_eq!(error.error_code, "E201");
+    assert!(error.raw_message.contains("claude auth login"));
 }

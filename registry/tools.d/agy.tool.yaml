@@ -9,7 +9,8 @@ gitignore:
 performer:
   preparation:
     require_output: true
-    authentication_errors: ["not logged in", "not logged into", "authentication required", "unauthorized"]
+    model_catalog: id_and_label
+    authentication_errors: ["not logged in", "not logged into", "authentication required", "unauthorized", "login expired", "token expired", "failed to authenticate"]
     network_errors: ["could not resolve host", "connection refused", "network is unreachable", "connection timed out", "tls handshake timeout"]
     verify: {command: agy, args: [models]}
     setup: null

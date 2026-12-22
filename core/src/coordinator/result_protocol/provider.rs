@@ -37,6 +37,7 @@ fn plain_error(line: &str) -> bool {
         "too many requests",
         "permission denied",
         "authentication failed",
+        "failed to authenticate",
         "invalid api key",
         "not authenticated",
         "you've hit your ",

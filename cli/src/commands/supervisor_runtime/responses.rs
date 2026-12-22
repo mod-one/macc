@@ -1,4 +1,5 @@
 //! One bounded, proposal-only response reconciliation per supervisor cycle.
+mod model_retry;
 mod receipt;
 #[cfg(test)]
 mod tests;
@@ -43,15 +44,28 @@ pub(super) async fn process_one(paths: &ProjectPaths, owner: &str) -> Result<boo
     store.refresh_project_instructions()?;
     store.reconcile_supervisor_responses()?;
     let now = chrono::Utc::now().timestamp();
-    if !store
-        .supervisor_responses()?
+    let jobs = store.supervisor_responses()?;
+    let pending = jobs
         .iter()
-        .any(|job| dm::supervisor_response_reclaimable(job, now))
-    {
+        .any(|job| dm::supervisor_response_reclaimable(job, now));
+    if !pending && !jobs.iter().any(|job| job.status == "failed") {
         return Ok(false);
     }
     let canonical = macc_core::load_canonical_config(&paths.config_path)?;
     let config = canonical.automation.supervisor.clone().unwrap_or_default();
+    // Do not probe a provider every watchdog cycle for an unchanged failure.
+    let retry = if pending {
+        None
+    } else {
+        let primary = Agent::resolve(&paths.root, &canonical, &config)?;
+        let Some(job) = jobs
+            .iter()
+            .find(|job| model_retry::corrected(paths, job, &primary))
+        else {
+            return Ok(false);
+        };
+        Some((job, primary))
+    };
     if !dm::policy(&paths.root)?.enabled {
         return Ok(false);
     }
@@ -61,6 +75,15 @@ pub(super) async fn process_one(paths: &ProjectPaths, owner: &str) -> Result<boo
         super::tool_pool::Selection::Available(agent) => *agent,
         super::tool_pool::Selection::Unavailable { .. } => return Ok(false),
     };
+    if let Some((job, primary)) = retry {
+        if agent.id != primary.id
+            || agent.model != primary.model
+            || !store.requeue_model_rejection(job)?
+        {
+            return Ok(false);
+        }
+        tracing::info!(job_id=%job.id,tool=%agent.id,model=%agent.model,"Requeued operator response after model correction");
+    }
     let Some(context) = store.claim_supervisor_response(owner)? else {
         return Ok(false);
     };

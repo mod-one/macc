@@ -17,6 +17,7 @@
 //! | CanonicalClass   | E-series | Retryable? | User action? |
 //! |------------------|----------|------------|--------------|
 //! | Auth             | E201     | No         | Yes          |
+//! | ModelUnavailable | E203     | No         | Yes          |
 //! | Billing          | E201     | No         | Yes          |
 //! | RateLimit        | E601     | Yes        | No           |
 //! | QuotaExhausted   | E602     | No         | Yes          |
@@ -93,6 +94,8 @@ pub const E504_POST_MERGE_VALIDATION_FAILED: &str = "E504";
 pub enum CanonicalClass {
     /// Invalid or expired API key / token.
     Auth,
+    /// Provider rejected the requested model before generation.
+    ModelUnavailable,
     /// Account billing or payment issue.
     Billing,
     /// Transient rate-limit (HTTP 429 or equivalent). Retryable with backoff.
@@ -128,6 +131,7 @@ impl std::fmt::Display for CanonicalClass {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let label = match self {
             Self::Auth => "auth",
+            Self::ModelUnavailable => "model_unavailable",
             Self::Billing => "billing",
             Self::RateLimit => "rate_limit",
             Self::QuotaExhausted => "quota_exhausted",
@@ -224,6 +228,7 @@ pub trait ErrorNormalizer: Send + Sync {
 pub fn canonical_to_error_code(class: &CanonicalClass) -> &'static str {
     match class {
         CanonicalClass::Auth => "E201",
+        CanonicalClass::ModelUnavailable => "E203",
         CanonicalClass::Billing => "E201",
         CanonicalClass::RateLimit => "E601",
         CanonicalClass::QuotaExhausted => "E602",
@@ -264,6 +269,7 @@ pub fn error_code_to_canonical_class(code: &str) -> CanonicalClass {
         E104_PERFORMER_PARTIAL_CHANGES => CanonicalClass::Internal,
         E105_PERFORMER_EXIT_NON_ZERO => CanonicalClass::Internal,
         "E201" => CanonicalClass::Auth,
+        "E203" => CanonicalClass::ModelUnavailable,
         "E202" => CanonicalClass::PolicyViolation,
         "E301" => CanonicalClass::Internal,
         "E302" => CanonicalClass::Internal,
@@ -305,6 +311,7 @@ pub fn retry_policy_for_error_code(code: &str) -> RetryPolicy {
         | "E103"
         | "E201"
         | "E202"
+        | "E203"
         | E503_MERGE_BLOCKED_BY_POLICY
         | "E602"
         | "E901"
@@ -354,6 +361,7 @@ pub fn is_user_action_required(class: &CanonicalClass) -> bool {
     matches!(
         class,
         CanonicalClass::Auth
+            | CanonicalClass::ModelUnavailable
             | CanonicalClass::Billing
             | CanonicalClass::QuotaExhausted
             | CanonicalClass::PolicyViolation

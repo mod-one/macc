@@ -1138,7 +1138,9 @@ run_tool() {
       set_last_error "$runner_code" "runner" "${runner_detail:-checkpoint/output finalization failed; retained work requires inspection}"
     fi
     local result_exp=""
-    if [[ "$LAST_ERROR_CODE" == E602 ]]; then
+    if [[ "$LAST_ERROR_ORIGIN" == provider && ( "$LAST_ERROR_CODE" == E201 || "$LAST_ERROR_CODE" == E203 ) ]]; then
+      result_exp="$LAST_ERROR_MESSAGE"
+    elif [[ "$LAST_ERROR_CODE" == E602 ]]; then
       result_exp="provider quota exhausted (E602); retained work preserved"
     elif [[ "$LAST_ERROR_CODE" == E601 ]]; then
       result_exp="provider rate limited (E601); retry later"
