@@ -36,11 +36,11 @@ performer:
     args: ["--model", "{model}", "--conversation", "{session_id}", "--dangerously-skip-permissions"]
 model_tiers:
   mini:
-    model: "Gemini 4 Neon (Medium)"
+    model: &agy_mini "Gemini Neon (Medium)"
   standard:
-    model: "Gemini 4 Neon (Low)"
+    model: &agy_standard "Gemini Neon (Low)"
   heavy:
-    model: "Gemini 4 Hydrogen (Low)"
+    model: &agy_heavy "Gemini Hydrogen (Low)"
 defaults:
   sandbox: true
 install:
@@ -72,32 +72,32 @@ fields:
     kind:
       type: enum
       options: &agy_models
-        - "Gemini 4 Neon (High)"
-        - "Gemini 4 Neon (XHigh)"
-        - "Gemini 4 Neon (Medium)"
-        - "Gemini 4 Neon (Low)"
-        - "Gemini 4 Argon (Medium)"
-        - "Gemini 4 Argon (High)"
-        - "Gemini 4 Argon (Low)"
-        - "Gemini 4 Hydrogen (High)"
-        - "Gemini 4 Hydrogen (XHigh)"
-        - "Gemini 4 Hydrogen (Medium)"
-        - "Gemini 4 Hydrogen (Low)"
+        - "Gemini Neon (High)"
+        - "Gemini Neon (XHigh)"
+        - "Gemini Neon (Medium)"
+        - "Gemini Neon (Low)"
+        - "Gemini Carbon (Medium)"
+        - "Gemini Carbon (High)"
+        - "Gemini Carbon (Low)"
+        - "Gemini Helium (High)"
+        - "Gemini Helium (XHigh)"
+        - "Gemini Helium (Medium)"
+        - "Gemini Helium (Low)"
+        - "Gemini Hydrogen (High)"
+        - "Gemini Hydrogen (XHigh)"
+        - "Gemini Hydrogen (Medium)"
+        - "Gemini Hydrogen (Low)"
         - "Orchestrator (Neon)"
-        - "Orchestrator (Argon)"
-        - "Gemini 3.8 Flash (High)"
-        - "Gemini 3.8 Flash (Medium)"
-        - "Gemini 3.8 Flash (Low)"
+        - "Orchestrator (Carbon)"
         - "Claude Opus 5.5 (Low)"
         - "Claude Opus 5.5 (Medium)"
         - "Claude Opus 5.5 (High)"
         - "Claude Sonnet 5.5 (Low)"
         - "Claude Sonnet 5.5 (Medium)"
         - "Claude Sonnet 5.5 (High)"
-        - "GPT-OSS 120B (Medium)"
     help: Antigravity model preset for workspace settings.
     pointer: /tools/config/agy/model
-    default: "Gemini 4 Neon (Low)"
+    default: *agy_standard
   - id: sandbox
     label: Sandbox
     kind:
@@ -126,7 +126,7 @@ fields:
       options: *agy_models
     help: "Model used when routing tier = mini."
     pointer: /tools/config/agy/model_tiers/mini/model
-    default: "Gemini 4 Hydrogen (Low)"
+    default: *agy_mini
   - id: tier_standard_model
     label: Standard tier — model
     kind:
@@ -134,7 +134,7 @@ fields:
       options: *agy_models
     help: "Model used when routing tier = standard."
     pointer: /tools/config/agy/model_tiers/standard/model
-    default: "Gemini 4 Neon (Low)"
+    default: *agy_standard
   - id: tier_heavy_model
     label: Heavy tier — model
     kind:
@@ -142,7 +142,7 @@ fields:
       options: *agy_models
     help: "Model used when routing tier = heavy."
     pointer: /tools/config/agy/model_tiers/heavy/model
-    default: "Gemini 4 Neon (Medium)"
+    default: *agy_heavy
 doctor:
   - kind: which
     value: agy

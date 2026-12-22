@@ -43,7 +43,7 @@ mod tests {
         );
 
         let config = AgyConfig {
-            model: "auto-gemini-3".to_string(),
+            model: "Gemini Neon (Low)".to_string(),
             sandbox: true,
 
             mcp_servers,

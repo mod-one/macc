@@ -35,19 +35,19 @@ mod tests {
     #[test]
     fn test_render_settings_json() {
         let config = AgyConfig {
-            model: "auto-gemini-3".to_string(),
+            model: "Gemini Neon (Low)".to_string(),
             sandbox: true,
 
             mcp_servers: BTreeMap::new(),
             tool_config: serde_json::json!({
-                "model": "auto-gemini-3",
+                "model": "Gemini Neon (Low)",
                 "sandbox": true,
                 "custom_option": "value"
             }),
         };
 
         let output = render_settings_json(&config);
-        assert!(output.contains("\"model\": \"auto-gemini-3\""));
+        assert!(output.contains("\"model\": \"Gemini Neon (Low)\""));
         assert!(output.contains("\"sandbox\": true"));
         assert!(output.contains("\"custom_option\": \"value\""));
     }

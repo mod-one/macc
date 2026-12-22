@@ -14,8 +14,8 @@ pub use descriptor::{
 };
 pub use loader::{ToolDiagnostic, ToolSpecLoader};
 pub use registry::{
-    AdapterRegistration, MockAdapter, ProjectContextSection, TestAdapter, ToolAdapter,
-    ToolRegistry, AGENTS_MD_ORCHESTRATOR,
+    canonical_model, AdapterRegistration, MockAdapter, ProjectContextSection, TestAdapter,
+    ToolAdapter, ToolRegistry, AGENTS_MD_ORCHESTRATOR,
 };
 pub use spec::*;
 

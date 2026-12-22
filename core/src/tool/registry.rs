@@ -37,6 +37,11 @@ pub trait ToolAdapter: Send + Sync {
     }
     /// Unique identifier for the tool.
     fn id(&self) -> String;
+    /// Translate a renamed model without changing the project's stored settings.
+    fn canonical_model(&self, model: String) -> String {
+        model
+    }
+
     /// Project directory used for copied catalog skills.
     fn skill_install_directory(&self) -> String {
         format!(".{}/skills", self.id())
@@ -133,6 +138,19 @@ pub struct AdapterRegistration {
 }
 
 inventory::collect!(AdapterRegistration);
+
+/// Apply the same adapter aliases to direct invocations, workers and live labels.
+pub fn canonical_model(tool: &str, model: String) -> String {
+    static REGISTRY: std::sync::OnceLock<ToolRegistry> = std::sync::OnceLock::new();
+    match REGISTRY
+        .get_or_init(ToolRegistry::from_inventory)
+        .adapters
+        .get(tool)
+    {
+        Some(adapter) => adapter.canonical_model(model),
+        None => model,
+    }
+}
 
 /// A registry that holds and manages tool adapters.
 pub struct ToolRegistry {

@@ -268,7 +268,10 @@ fn resolve_runtime_placeholders(
 ) -> BTreeMap<String, String> {
     let mut placeholders = BTreeMap::new();
     if let Some(model) = resolve_tool_model(spec, canonical) {
-        placeholders.insert("model".to_string(), model);
+        placeholders.insert(
+            "model".to_string(),
+            crate::tool::canonical_model(&spec.id, model),
+        );
     }
     if let Some(effort) = resolve_tool_effort(spec, canonical) {
         placeholders.insert("effort".to_string(), effort);
@@ -463,7 +466,9 @@ fn apply_user_model_tiers(
     let Some(user_tiers) = user_tiers else { return };
 
     for (tier_name, tier_val) in user_tiers {
-        if let Ok(tier) = serde_json::from_value::<crate::tool::ModelTierSpec>(tier_val.clone()) {
+        if let Ok(mut tier) = serde_json::from_value::<crate::tool::ModelTierSpec>(tier_val.clone())
+        {
+            tier.model = crate::tool::canonical_model(tool_id, tier.model);
             runtime.model_tiers.insert(tier_name.clone(), tier);
         }
     }

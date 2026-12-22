@@ -194,7 +194,10 @@ impl ToolRun {
         let effort = nonempty(tier.and_then(|t| t.effort))
             .or_else(|| nonempty(crate::worktree::resolve_tool_effort(spec, canonical)))
             .unwrap_or_default();
-        Self { model, effort }
+        Self {
+            model: crate::tool::canonical_model(&spec.id, model),
+            effort,
+        }
     }
 }
 

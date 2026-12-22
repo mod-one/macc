@@ -8,14 +8,14 @@ tools:
     agy:
       context:
         protect: true
-      model: Gemini 4 Neon (Low)
+      model: Gemini Neon (Low)
       model_tiers:
         heavy:
-          model: Gemini 4 Neon (Medium)
+          model: Gemini Neon (Medium)
         mini:
-          model: Gemini 4 Hydrogen (Low)
+          model: Gemini Hydrogen (Low)
         standard:
-          model: Gemini 4 Neon (Low)
+          model: Gemini Neon (Low)
       sandbox: true
     claude:
       context:

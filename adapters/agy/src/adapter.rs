@@ -12,6 +12,21 @@ impl ToolAdapter for AgyAdapter {
         "agy".to_string()
     }
 
+    fn canonical_model(&self, model: String) -> String {
+        // Only these display names changed. Preserve custom models and native IDs.
+        if let Some((family, level)) = model
+            .strip_prefix("Gemini 4 ")
+            .and_then(|s| s.split_once(' '))
+        {
+            if matches!(family, "Neon" | "Hydrogen")
+                && matches!(level, "(Low)" | "(Medium)" | "(High)" | "(XHigh)")
+            {
+                return format!("Gemini {family} {level}");
+            }
+        }
+        model
+    }
+
     fn skill_install_directory(&self) -> String {
         ".agents/skills".into()
     }

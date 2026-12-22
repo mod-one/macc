@@ -111,6 +111,7 @@ impl Agent {
             .clone()
             .or_else(|| setting(spec.fields.iter().find(|f| f.id == "model")))
             .unwrap_or_default();
+        let model = macc_core::tool::canonical_model(&id, model);
         let effort_key = spec
             .performer
             .as_ref()
@@ -472,25 +473,15 @@ performer:
         )
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let (specs, _) = ToolSpecLoader::new(vec![]).load_all_with_embedded();
-        let mut performer = specs
-            .into_iter()
-            .find(|s| s.id == "agy")
-            .and_then(|s| s.performer)
-            .unwrap();
-        assert!(performer.model_config.is_none());
-        performer.command = fake.display().to_string();
-        let mut config = SupervisorConfig::default();
-        config.model = Some("Gemini 3.8 Flash (Medium)".into());
-        let agent = Agent {
-            root: temp.path().into(),
-            config,
-            id: "agy".into(),
-            performer,
-            model: "Gemini 3.8 Flash (Medium)".into(),
-            effort: String::new(),
-            timeout: Duration::from_secs(10),
+        let config = SupervisorConfig {
+            tool: Some("agy".into()),
+            model: Some("Gemini 4 Neon (Low)".into()),
+            ..Default::default()
         };
+        let mut agent = Agent::resolve(temp.path(), &CanonicalConfig::default(), &config).unwrap();
+        assert!(agent.performer.model_config.is_none());
+        agent.performer.command = fake.display().to_string();
+        agent.timeout = Duration::from_secs(10);
         agent
             .run(temp.path(), "hello", &temp.path().join("log"), "t")
             .await
@@ -498,7 +489,7 @@ performer:
         let argv = std::fs::read_to_string(&capture).unwrap();
         let argv: Vec<&str> = argv.lines().collect();
         let pos = argv.iter().position(|a| *a == "--model").unwrap();
-        assert_eq!(argv[pos + 1], "Gemini 3.8 Flash (Medium)");
+        assert_eq!(argv[pos + 1], "Gemini Neon (Low)");
         assert!(!temp.path().join(".agents/settings.json").exists());
     }
 }

@@ -66,7 +66,7 @@ pub fn resolve(task: &Task, config: &CanonicalConfig, specs: &[ToolSpec]) -> (St
         .filter(|v| !v.trim().is_empty())
         .or_else(|| spec.and_then(|spec| crate::worktree::resolve_tool_effort(spec, config)))
         .unwrap_or_else(|| "-".into());
-    (model, effort)
+    (crate::tool::canonical_model(tool, model), effort)
 }
 
 #[cfg(test)]
