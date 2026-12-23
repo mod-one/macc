@@ -2,6 +2,12 @@
 use super::{store::*, *};
 use serde_json::json;
 
+/// Supervisor edits and isolated conflict resolution share the same control-file boundary.
+pub(in crate::coordinator) fn agent_control_component(name: &str) -> bool {
+    matches!(name, "AGENTS.md" | "GEMINI.md" | "CLAUDE.md") // macc:allow-tool-name: protected project control file
+        || matches!(name, ".codex" | ".claude" | ".gemini" | ".agents") // macc:allow-tool-name: protected agent directories
+}
+
 pub(super) fn validate_source_path(path: &str) -> crate::Result<()> {
     if path.is_empty()
         || path.chars().any(char::is_control)
@@ -11,6 +17,7 @@ pub(super) fn validate_source_path(path: &str) -> crate::Result<()> {
             s.is_empty()
                 || s == "."
                 || s == ".."
+                || agent_control_component(s)
                 || s == ".git"
                 || s == ".macc"
                 || s == ".env"
@@ -19,11 +26,6 @@ pub(super) fn validate_source_path(path: &str) -> crate::Result<()> {
         || path.contains(['*', '?'])
         || path.ends_with(".prd.json")
         || path == "prd.json"
-        || matches!(path, "AGENTS.md" | "GEMINI.md" | "CLAUDE.md") // macc:allow-tool-name: protected project control file
-        || path.starts_with(".codex/") // macc:allow-tool-name: protected project control file
-        || path.starts_with(".claude/") // macc:allow-tool-name: protected project control file
-        || path.starts_with(".gemini/") // macc:allow-tool-name: protected project control file
-        || path.starts_with(".agents/")
     {
         return Err(error(format!(
             "Source repair path is not an application source path: {path}"
@@ -518,6 +520,10 @@ mod tests {
             "AGENTS.md",
             "docs/p.prd.json",
             ".codex/config.toml",
+            "apps/.claude/settings.json",
+            "apps/.gemini/config",
+            "lib/.agents/skills/SKILL.md",
+            "apps/AGENTS.md",
             "src/invalid\nname.rs",
         ] {
             assert!(validate_source_path(path).is_err(), "{path}");

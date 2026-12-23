@@ -2022,7 +2022,6 @@ impl SqliteStorage {
         }
 
         registry.resource_locks = Self::read_lock_rows(conn)?;
-        registry.updated_at = Some(now_iso_string());
         registry
             .extra
             .insert("schema_version".into(), Value::from(1));
@@ -2091,7 +2090,8 @@ impl SqliteStorage {
                 registry
                     .external_merged_task_ids
                     .extend(meta_external_merged_task_ids);
-                registry.updated_at = meta_updated_at.or(registry.updated_at);
+                // A read must not manufacture a revision for an undated registry.
+                registry.updated_at = meta_updated_at;
                 for (key, value) in meta_extra {
                     registry.extra.insert(key, value);
                 }

@@ -64,6 +64,7 @@ mod presentation;
 mod reconciliation;
 mod runtime;
 mod source_recovery;
+pub(super) use source_recovery::agent_control_component;
 pub use source_recovery::RepairPublication;
 mod waiting;
 pub(crate) use waiting::record_refresh_failure;

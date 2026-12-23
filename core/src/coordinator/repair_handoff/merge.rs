@@ -86,16 +86,9 @@ pub(super) async fn combine(
             || name.split('/').any(|p| {
                 matches!(
                     p,
-                    ".git"
-                        | ".macc"
-                        | ".github"
-                        | ".claude"
-                        | ".codex"
-                        | "prd"
-                        | "prd.json"
-                        | "AGENTS.md"
-                        | ".gitattributes"
-                ) || p.starts_with(".env")
+                    ".git" | ".macc" | ".github" | "prd" | "prd.json" | ".gitattributes"
+                ) || crate::coordinator::decisions::agent_control_component(p)
+                    || p.starts_with(".env")
                     || p.ends_with(".prd.json")
                     || p.starts_with("prd_")
             })

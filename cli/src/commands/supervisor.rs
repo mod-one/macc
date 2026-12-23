@@ -58,6 +58,8 @@ impl<'a> SupervisorCommand<'a> {
         coordinator_pid: Option<u32>,
         retry: bool,
     ) -> Result<()> {
+        // A stop issued while the daemon is starting must win over --retry.
+        let started = chrono::Utc::now();
         let paths = self.app.ensure_initialized_paths()?;
         let canonical = self.app.canonical_config()?;
         let settings = canonical.automation.supervisor.clone().unwrap_or_default();
@@ -113,7 +115,7 @@ impl<'a> SupervisorCommand<'a> {
                         .map(|pid| vec!["--coordinator-pid".to_string(), pid.to_string()])
                         .unwrap_or_default(),
                 )
-                .env(SUPERVISOR_DAEMON_CHILD_ENV, "1")
+                .env(SUPERVISOR_DAEMON_CHILD_ENV, started.to_rfc3339())
                 .env("MACC_INTERNAL_INVOCATION", "1")
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(daemon_log.try_clone().map_err(|e| {
@@ -172,8 +174,13 @@ impl<'a> SupervisorCommand<'a> {
         }
 
         let owner = Owner::acquire(&paths.root)?;
-        if retry {
-            super::supervisor_runtime::request_retry(&paths)?;
+        let policy = if retry {
+            let requested_at = std::env::var(SUPERVISOR_DAEMON_CHILD_ENV)
+                .ok()
+                .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok())
+                .map_or(started, |parent| parent.min(started));
+            let policy =
+                super::supervisor_runtime::StopPolicy::request_retry(&paths, requested_at)?;
             let ledger = paths.root.join(".macc/state/supervisor-interventions.json");
             if ledger.exists() {
                 let backup = ledger.with_extension(format!(
@@ -186,7 +193,10 @@ impl<'a> SupervisorCommand<'a> {
                     source,
                 })?;
             }
-        }
+            policy
+        } else {
+            Default::default()
+        };
         let process_id = std::process::id();
         let supervisor_handle = ProcessHandle {
             kind: ProcessKind::Supervisor,
@@ -223,14 +233,14 @@ impl<'a> SupervisorCommand<'a> {
                 let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                     .map_err(|e| MaccError::Validation(format!("Supervisor SIGTERM handler: {e}")))?;
                 tokio::select! {
-                    result = super::supervisor_runtime::run(paths.clone(), canonical.clone(), attach, &owner.instance) => result,
+                    result = super::supervisor_runtime::run(paths.clone(), canonical.clone(), &policy, attach, &owner.instance) => result,
                     _ = term.recv() => Ok(()),
                     result = tokio::signal::ctrl_c() => result.map_err(|e| MaccError::Validation(e.to_string())),
                 }
             }
             #[cfg(not(unix))]
             { tokio::select! {
-                result = super::supervisor_runtime::run(paths.clone(), canonical.clone(), attach, &owner.instance) => result,
+                result = super::supervisor_runtime::run(paths.clone(), canonical.clone(), &policy, attach, &owner.instance) => result,
                 result = tokio::signal::ctrl_c() => result.map_err(|e| MaccError::Validation(e.to_string())),
             } }
         });

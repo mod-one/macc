@@ -53,14 +53,28 @@ pub(crate) fn idle(task: &Task) -> bool {
 /// its locks until the group drains. On timeout, normal dispatch checks still
 /// fence the worktree and all shared resources.
 pub(super) async fn drain(group: &LaunchedGroup, grace: Duration) -> Result<bool> {
+    wait_for_exit(grace, || group.has_live_members()).await
+}
+
+async fn wait_for_exit(grace: Duration, mut live: impl FnMut() -> Result<bool>) -> Result<bool> {
     let deadline = tokio::time::Instant::now() + grace;
-    while group.has_live_members()? {
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(false);
+    loop {
+        let observation = live();
+        match &observation {
+            Ok(false) => return Ok(true),
+            Ok(true) => {}
+            // Linux can deny access to environ while an exiting descendant
+            // still has a live pidfd. Keep the claim through this uncertainty.
+            Err(MaccError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(_) => return observation,
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return observation.map(|_| false);
+        }
+        tokio::time::sleep_until(deadline.min(now + Duration::from_millis(100))).await;
     }
-    Ok(true)
 }
 
 /// Recheck at dispatch, including groups from a previous coordinator process.
@@ -116,24 +130,57 @@ mod tests {
     use super::*;
     use crate::coordinator::runtime::Scope;
     use std::{
+        io::{Read, Write},
         os::unix::process::CommandExt,
         process::{Command, Stdio},
     };
+
+    #[tokio::test]
+    async fn drain_rechecks_denied_access_but_never_treats_it_as_exit() {
+        let denied = || MaccError::Io {
+            path: "/proc/123/environ".into(),
+            action: "verify managed process generation".into(),
+            source: std::io::ErrorKind::PermissionDenied.into(),
+        };
+        let mut observations = [Err(denied()), Ok(true), Ok(false)].into_iter();
+        assert!(
+            wait_for_exit(Duration::from_secs(3), || observations.next().unwrap())
+                .await
+                .unwrap()
+        );
+        assert!(observations.next().is_none());
+        assert!(matches!(
+            wait_for_exit(Duration::ZERO, || Err(denied())).await,
+            Err(MaccError::Io { source, .. }) if source.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+    }
 
     #[tokio::test]
     async fn drain_waits_for_a_descendant_after_launcher_exit() {
         let generation = uuid::Uuid::new_v4();
         let scope = Scope::PerformerGroup;
         let mut launcher = Command::new("sh")
-            .args(["-c", "exec 3<&0; cat <&3 >/dev/null &", "launcher"])
+            .args(["-c", "exec 3<&0; cat <&3 &", "launcher"])
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .env(scope.env(), generation.to_string())
             .process_group(0)
             .spawn()
             .unwrap();
-        let input = launcher.stdin.take().unwrap();
+        let mut input = launcher.stdin.take().unwrap();
         let group = LaunchedGroup::from_child(launcher.id() as i32, generation, scope);
-        launcher.wait().unwrap();
+        assert!(launcher.wait().unwrap().success());
+        // The shell can exit before cat has exec'd. Prove the descendant is
+        // serving the pipe before asserting that it keeps the claim alive.
+        input.write_all(b"x").unwrap();
+        let mut echo = [0];
+        launcher
+            .stdout
+            .take()
+            .unwrap()
+            .read_exact(&mut echo)
+            .unwrap();
+        assert_eq!(&echo, b"x");
         assert!(!drain(&group, Duration::ZERO).await.unwrap());
         drop(input);
         assert!(drain(&group, Duration::from_secs(3)).await.unwrap());

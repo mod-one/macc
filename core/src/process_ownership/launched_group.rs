@@ -147,18 +147,78 @@ mod linux {
     }
 
     impl Target {
+        fn open(pid: i32) -> Result<Option<Self>> {
+            // SAFETY: pidfd_open takes a positive PID and zero flags.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+            if fd < 0 {
+                let e = io::Error::last_os_error();
+                return if gone(&e) { Ok(None) } else { Err(error(e)) };
+            }
+            // SAFETY: the kernel returned a new owned descriptor.
+            let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+            Ok(Some(Self { pid, fd }))
+        }
+
         fn alive(&self) -> Result<bool> {
+            self.alive_after(0)
+        }
+
+        fn alive_after(&self, timeout_ms: i32) -> Result<bool> {
             // An exited child can remain in /proc until its parent reaps it.
             let mut state = libc::pollfd {
                 fd: self.fd.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             };
-            // SAFETY: poll receives one initialized descriptor and never blocks.
-            match unsafe { libc::poll(&mut state, 1, 0) } {
+            // SAFETY: poll receives one initialized descriptor and a bounded timeout.
+            match unsafe { libc::poll(&mut state, 1, timeout_ms) } {
                 0 => Ok(true),
                 -1 => Err(error(io::Error::last_os_error())),
                 _ => Ok(false),
+            }
+        }
+
+        fn has_marker(&self, marker: &[u8]) -> Result<bool> {
+            let path = format!("/proc/{}/environ", self.pid);
+            self.verify_marker(marker, || fs::read(&path))
+        }
+
+        fn verify_marker(
+            &self,
+            marker: &[u8],
+            mut read: impl FnMut() -> io::Result<Vec<u8>>,
+        ) -> Result<bool> {
+            // exec can replace the address space between reads of environ,
+            // leaving an empty or truncated first snapshot. Exit can also
+            // deny access just before the pidfd becomes readable.
+            let matches = |env: &[u8]| {
+                env.split_inclusive(|b| *b == 0)
+                    .any(|entry| entry.strip_suffix(&[0]) == Some(marker))
+            };
+            let first = read();
+            let wait_ms = match &first {
+                Ok(env) if matches(env) => return Ok(true),
+                Ok(env) if env.is_empty() => Some(10),
+                Ok(_) => Some(0), // Reopen a possible short read without delaying unrelated processes.
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Some(10),
+                _ => None,
+            };
+            let result = if let Some(timeout) = wait_ms {
+                if !self.alive_after(timeout)? {
+                    return Ok(false);
+                }
+                read()
+            } else {
+                first
+            };
+            match result {
+                Ok(env) => Ok(matches(&env)),
+                Err(e) if gone(&e) || !self.alive()? => Ok(false),
+                Err(source) => Err(MaccError::Io {
+                    path: format!("/proc/{}/environ", self.pid),
+                    action: "verify managed process generation".into(),
+                    source,
+                }),
             }
         }
 
@@ -195,14 +255,6 @@ mod linux {
         }
     }
 
-    fn has_marker(pid: i32, marker: &[u8]) -> Result<bool> {
-        match fs::read(format!("/proc/{pid}/environ")) {
-            Ok(env) => Ok(env.split(|b| *b == 0).any(|v| v == marker)),
-            Err(e) if gone(&e) => Ok(false),
-            Err(e) => Err(error(e)),
-        }
-    }
-
     pub(super) fn leader_matches(group: &LaunchedGroup) -> Result<bool> {
         if group.leader <= 1 || !member(group, group.leader) {
             return Ok(false);
@@ -212,10 +264,10 @@ mod linux {
                 super::super::process_identity(group.leader.into()).as_ref() == Some(expected)
             );
         }
-        has_marker(
-            group.leader,
-            format!("{}={}", group.scope.env(), group.generation).as_bytes(),
-        )
+        let Some(target) = Target::open(group.leader)? else {
+            return Ok(false);
+        };
+        target.has_marker(format!("{}={}", group.scope.env(), group.generation).as_bytes())
     }
 
     pub(super) fn members(group: &LaunchedGroup) -> Result<Vec<Target>> {
@@ -238,23 +290,14 @@ mod linux {
             if !member(group, pid) {
                 continue;
             }
-            // SAFETY: pidfd_open takes a positive PID and zero flags.
-            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
-            if fd < 0 {
-                let e = io::Error::last_os_error();
-                if gone(&e) {
-                    continue;
-                }
-                return Err(error(e));
-            }
-            // SAFETY: the kernel returned a new owned descriptor.
-            let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+            let Some(target) = Target::open(pid)? else {
+                continue;
+            };
             if !member(group, pid) {
                 continue;
             }
             // Only a private session guarantees every member descends from the
             // launcher. A worker group can share the invoking shell's session.
-            let target = Target { pid, fd };
             if !target.alive()? {
                 continue;
             }
@@ -263,11 +306,56 @@ mod linux {
                 continue;
             }
             if (leader && (group.scope == Scope::CoordinatorSession || pid == group.leader))
-                || has_marker(pid, marker.as_bytes())?
+                || target.has_marker(marker.as_bytes())?
             {
                 targets.push(target);
             }
         }
         Ok(targets)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn transient_environment_requires_a_matching_generation_on_retry() {
+            let target = Target::open(std::process::id() as i32).unwrap().unwrap();
+            let marker = b"GEN=test";
+            for first in [
+                Ok(vec![]),
+                Ok(b"OTHER=a\0GE".to_vec()),
+                Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            ] {
+                let mut reads = [first, Ok(b"OTHER=a\0GEN=test\0".to_vec())].into_iter();
+                assert!(target
+                    .verify_marker(marker, || reads.next().unwrap())
+                    .unwrap());
+            }
+            let mut reads = [Ok(b"GEN=test".to_vec()), Ok(b"GEN=other\0".to_vec())].into_iter();
+            assert!(!target
+                .verify_marker(marker, || reads.next().unwrap())
+                .unwrap());
+        }
+
+        #[test]
+        fn persistent_denial_on_a_live_process_fails_closed() {
+            let target = Target::open(std::process::id() as i32).unwrap().unwrap();
+            let err = target
+                .verify_marker(b"GEN=test", || Err(io::ErrorKind::PermissionDenied.into()))
+                .unwrap_err();
+            assert!(matches!(err, MaccError::Io {path, source, ..}
+                if path == format!("/proc/{}/environ", target.pid) && source.kind() == io::ErrorKind::PermissionDenied));
+        }
+
+        #[test]
+        fn denied_environment_during_exit_is_resolved_by_the_pinned_pidfd() {
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            let target = Target::open(child.id() as i32).unwrap().unwrap();
+            child.wait().unwrap();
+            assert!(!target
+                .verify_marker(b"GEN=test", || Err(io::ErrorKind::PermissionDenied.into()))
+                .unwrap());
+        }
     }
 }

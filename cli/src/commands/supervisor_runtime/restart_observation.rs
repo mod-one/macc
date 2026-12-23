@@ -73,6 +73,7 @@ fn resumed(
 
 pub async fn wait(
     paths: &ProjectPaths,
+    policy: &super::StopPolicy,
     old_run: &str,
     ids: &[String],
     timeout: Duration,
@@ -81,7 +82,7 @@ pub async fn wait(
     let deadline = Instant::now() + timeout;
     let mut observed_since = None;
     loop {
-        if super::shutdown::requested(paths)? {
+        if policy.requested(paths)? {
             return Err(MaccError::Validation(
                 "Operator stopped coordinator during restart observation".into(),
             ));

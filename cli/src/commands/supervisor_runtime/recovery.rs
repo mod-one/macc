@@ -3,20 +3,18 @@ use super::report::{write_json, Intervention};
 use super::task_requeue::requeue;
 use super::{candidate::Candidate, io};
 use macc_core::config::CanonicalConfig;
-use macc_core::supervisor::{incident, SupervisorConfig};
+use macc_core::supervisor::incident;
 use macc_core::{MaccError, ProjectPaths, Result};
 use serde_json::json;
-use std::path::Path;
 use std::time::Duration;
 pub(super) async fn intervene(
-    paths: &ProjectPaths,
+    progress: super::report::Progress<'_>,
     canonical: &CanonicalConfig,
-    config: &SupervisorConfig,
     report: &mut Intervention,
-    dir: &Path,
     lock: &macc_core::fs_lock::AdvisoryLock,
     restart_allowed: bool,
 ) -> Result<()> {
+    let (paths, config, dir) = (progress.paths, progress.config, progress.dir);
     let current = super::candidate::inspect(paths, canonical.automation.coordinator.as_ref())?
         .ok_or_else(|| {
             MaccError::Validation("Coordinator incident changed before intervention".into())
@@ -26,7 +24,7 @@ pub(super) async fn intervene(
             "Coordinator epoch changed before intervention".into(),
         ));
     }
-    ensure_not_stopped(paths)?;
+    progress.policy.ensure_not_stopped(paths)?;
     if report
         .incident
         .reason
@@ -36,7 +34,6 @@ pub(super) async fn intervene(
             "{}: review and explicitly accept the PRD queue transition; no application repair or AI diagnosis is appropriate", macc_core::prd_queue::transition::CODE
         )));
     }
-    let progress = super::report::Progress { paths, config, dir };
     config.validate()?;
     // Recheck under the intervention lock before acting on the watchdog preview.
     if let Some(wait) = super::policy::resource_wait(paths, &current, canonical)? {
@@ -395,6 +392,7 @@ pub(super) async fn intervene(
         }
         result?
     };
+    progress.policy.ensure_not_stopped(paths)?;
     for id in deferred {
         if !diagnosis.related_task_ids.contains(&id) {
             diagnosis.related_task_ids.push(id)
@@ -492,7 +490,7 @@ pub(super) async fn intervene(
         repair::fix(&agent, &progress, &worktree, &diagnosis, report, revalidate).await?;
     let proof = verified.proof;
     if let Some(patch) = verified.patch {
-        ensure_not_stopped(paths)?;
+        progress.policy.ensure_not_stopped(paths)?;
         if !source_repair_refs.is_empty()
             || scope != super::candidate::Scope::capture(&paths.root, &diagnosis.task_ids)?
         {
@@ -569,7 +567,7 @@ async fn deliver(
     report.target_branch = candidate.branch.clone();
     report.repair_evidence = Some(candidate.source.clone());
     report.detail = candidate.proof.clone();
-    ensure_not_stopped(paths)?;
+    progress.policy.ensure_not_stopped(paths)?;
     if let Err(e) = candidate.check(&paths.root, config) {
         report.status = "integration_deferred".into();
         report.detail = e.to_string();
@@ -601,6 +599,7 @@ async fn deliver(
         write_json(&progress.dir.join("publication-authority.json"), authority)?;
     }
     let target = super::workspace::target(&paths.root, canonical.automation.coordinator.as_ref())?;
+    progress.policy.ensure_not_stopped(paths)?;
     if let Err(e) = candidate.publish(&paths.root, &target) {
         report.status = "integration_deferred".into();
         report.detail = e.to_string();
@@ -614,7 +613,7 @@ async fn deliver(
         "requeuing",
         "Checking verified files and reconciling retained workers",
     )?;
-    ensure_not_stopped(paths)?;
+    progress.policy.ensure_not_stopped(paths)?;
     let handoff = (|| -> Result<()> {
         if !candidate.decisions.is_empty() {
             macc_core::coordinator::decisions::Store::open(&paths.root)?.complete_source_repairs(
@@ -642,7 +641,7 @@ async fn deliver(
         return Ok(());
     }
     if let Err(e) = restart(paths, canonical, report, lock, progress).await {
-        ensure_not_stopped(paths)?;
+        progress.policy.ensure_not_stopped(paths)?;
         report.status = "resume_pending".into();
         report.detail = e.to_string();
     }
@@ -665,7 +664,7 @@ async fn restart_only(
         "requeuing",
         format!("Resuming {} without a source repair", ids.join(", ")),
     )?;
-    ensure_not_stopped(paths)?;
+    progress.policy.ensure_not_stopped(paths)?;
     let proof = format!("supervisor restart: incident {}", report.incident.id);
     requeue(paths, canonical, ids, &proof, true)?;
     restart(paths, canonical, report, lock, progress).await
@@ -693,7 +692,7 @@ async fn restart(
         "restart_requested",
         "Restarting the coordinator; recovery not yet verified",
     )?;
-    ensure_not_stopped(paths)?;
+    progress.policy.ensure_not_stopped(paths)?;
     let pid = macc_core::service::coordinator::coordinator_restart_after_intervention(
         paths,
         canonical.automation.coordinator.as_ref(),
@@ -729,6 +728,7 @@ async fn restart(
     )?;
     super::restart_observation::wait(
         paths,
+        progress.policy,
         &report.incident.run_id,
         &ids,
         Duration::from_secs(15),
@@ -756,15 +756,6 @@ async fn stop_orphan_jobs(incident: &macc_core::supervisor::incident::Incident) 
                 MaccError::Validation(format!("Stopping orphan performer: {error}"))
             })??;
         }
-    }
-    Ok(())
-}
-
-fn ensure_not_stopped(paths: &ProjectPaths) -> Result<()> {
-    if super::shutdown::requested(paths)? {
-        return Err(MaccError::Validation(
-            "Operator stopped coordinator; intervention canceled without restart".into(),
-        ));
     }
     Ok(())
 }

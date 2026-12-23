@@ -229,7 +229,15 @@ macc supervisor start --daemon --retry
 ```
 
 The previous ledger is archived. Successful incident IDs stay deduplicated within
-a ledger; reports and isolated worktrees survive supervisor restarts.
+a ledger. Reports and isolated worktrees survive supervisor restarts.
+
+For a blocked, failed or crashed run, an explicit retry supersedes the exact
+graceful or forced stop recorded before the command began. MACC records that
+stop in the attempt's `trigger.json` and keeps the original coordinator control
+intact until the next run. This exception applies only to that supervisor
+process and coordinator epoch. A new stop takes precedence, including one
+issued during daemon startup. Starting without `--retry` still honors the
+recorded stop. Runs marked `stopped` or `stopped_by_user` remain stopped.
 
 ## Evidence and architecture
 

@@ -170,10 +170,97 @@ esac
     drop(supervisor);
 }
 
+fn record_late_stop(root: &Path) {
+    let paths = ProjectPaths::from_root(root);
+    let db = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+    let mut run = db.get_latest_coordinator_run().unwrap().unwrap();
+    let now = chrono::Utc::now();
+    run.started_at = (now - chrono::Duration::minutes(3)).to_rfc3339();
+    run.stopped_at = Some((now - chrono::Duration::minutes(2)).to_rfc3339());
+    db.upsert_coordinator_run(&run).unwrap();
+    db.set_coordinator_control(&macc_core::coordinator_storage::CoordinatorControl {
+        mode: "graceful_stopping".into(),
+        requested_at: Some((now - chrono::Duration::minutes(1)).to_rfc3339()),
+        requested_by: Some("cli".into()),
+        drain_snapshot_json: None,
+        force_grace_seconds: None,
+        cleanup_after_force: None,
+        reason: Some("operator stop".into()),
+    })
+    .unwrap();
+}
+
 #[test]
-fn attached_supervisor_cancels_an_active_diagnosis_on_operator_force_stop() {
+fn explicit_daemon_retry_recovers_the_same_incident_after_a_late_stop() {
     let temp = fixture(false);
     let root = temp.path();
+    record_late_stop(root);
+    // Ordinary monitoring must leave this stop in place.
+    let first = start(root);
+    wait_for(|| report(root).is_some_and(|v| v["intervention"]["status"] == "escalated"));
+    drop(first);
+    let before = report(root).unwrap();
+    assert!(before["intervention"]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Operator stopped"));
+    assert_eq!(before["intervention"]["repair_rounds"], 0);
+
+    struct Daemon<'a>(&'a Path);
+    impl Drop for Daemon<'_> {
+        fn drop(&mut self) {
+            let _ = macc_core::supervisor::instance::stop(self.0, None);
+        }
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_macc"))
+        .current_dir(root)
+        .args(["supervisor", "start", "--daemon", "--retry"])
+        .env("TOKIO_WORKER_THREADS", "2")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _daemon = Daemon(root);
+    wait_for_recovered(root);
+    let after = report(root).unwrap();
+    assert_eq!(
+        after["intervention"]["incident"]["id"],
+        before["intervention"]["incident"]["id"]
+    );
+    assert_eq!(after["intervention"]["attempt"], 2);
+    let trigger: Value = serde_json::from_slice(
+        &std::fs::read(root.join(".macc/log/supervisor/run-fixture-1-attempt-2/trigger.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(trigger["reason"], "explicit_retry");
+    assert_eq!(trigger["superseded_stop"]["mode"], "graceful_stopping");
+    assert_eq!(trigger["superseded_stop"]["epoch"], 1);
+    assert_eq!(
+        std::fs::read_to_string(root.join("defect.txt")).unwrap(),
+        "fixed\n"
+    );
+}
+
+#[test]
+fn attached_supervisor_cancels_an_active_diagnosis_on_operator_force_stop() {
+    check_force_stop(false);
+}
+
+#[test]
+fn new_force_stop_interrupts_an_explicit_retry_during_diagnosis() {
+    check_force_stop(true);
+}
+
+fn check_force_stop(retry: bool) {
+    let temp = fixture(false);
+    let root = temp.path();
+    if retry {
+        record_late_stop(root);
+    }
     std::fs::write(
         root.join(".macc/fake-agent.sh"),
         "#!/bin/sh\nsleep 60 &\necho $! > .macc/tool-child.pid\nwait\n",
@@ -190,6 +277,7 @@ fn attached_supervisor_cancels_an_active_diagnosis_on_operator_force_stop() {
                 "--coordinator-pid",
                 "99999999",
             ])
+            .args(retry.then_some("--retry"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -46,12 +46,7 @@ pub(super) fn check_tool(
     };
     Ok(format!("{} · {} · {checked}", agent.id, agent.model))
 }
-pub fn request_retry(paths: &ProjectPaths) -> Result<()> {
-    write_json(
-        &paths.root.join(".macc/state/supervisor-retry-request.json"),
-        &json!({"requested_at":chrono::Utc::now().to_rfc3339()}),
-    )
-}
+pub(super) use shutdown::StopPolicy;
 mod tool;
 mod tool_pool;
 use macc_core::config::CanonicalConfig;
@@ -64,19 +59,24 @@ use std::time::Duration;
 pub async fn run(
     paths: ProjectPaths,
     canonical: CanonicalConfig,
+    policy: &StopPolicy,
     attached: bool,
     instance: &macc_core::supervisor::instance::Instance,
 ) -> Result<()> {
     tokio::select! {
-        result = run_monitor(paths.clone(), canonical) => result,
-        result = shutdown::wait_for_operator_stop(&paths, attached, instance) => result,
+        result = run_monitor(paths.clone(), canonical, policy) => result,
+        result = shutdown::wait_for_operator_stop(policy, &paths, attached, instance) => result,
     }
 }
 
-async fn run_monitor(paths: ProjectPaths, canonical: CanonicalConfig) -> Result<()> {
+async fn run_monitor(
+    paths: ProjectPaths,
+    canonical: CanonicalConfig,
+    policy: &StopPolicy,
+) -> Result<()> {
     let config = canonical.automation.supervisor.clone().unwrap_or_default();
     loop {
-        match monitor(paths.clone()).await {
+        match monitor(paths.clone(), policy).await {
             Ok(()) => return Ok(()),
             Err(error) => {
                 record_failure(&paths, &config, &error.to_string())?;
@@ -88,7 +88,7 @@ async fn run_monitor(paths: ProjectPaths, canonical: CanonicalConfig) -> Result<
     }
 }
 
-async fn monitor(paths: ProjectPaths) -> Result<()> {
+async fn monitor(paths: ProjectPaths, policy: &StopPolicy) -> Result<()> {
     workspace::reconcile(&paths.root)?;
     let ledger_path = paths.root.join(".macc/state/supervisor-interventions.json");
     let mut ledger: policy::Ledger = if ledger_path.exists() {
@@ -161,20 +161,23 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
                 && macc_core::coordinator::helpers::is_pid_running(r.pid)
         });
         let coordinator = canonical.automation.coordinator.as_ref();
-        let wake_due = match replay.poll(
-            &paths,
-            coordinator,
-            run.as_ref(),
-            running,
-            response_processed,
-        ) {
-            Ok(checked) => checked,
-            Err(error) => {
-                tracing::warn!(%error,"Deferred supervisor resume checks");
-                false
-            }
-        };
-        if !running {
+        // Native wakes must honor the same stop as the repair/restart path.
+        let stopped = !running && policy.requested(&paths)?;
+        let wake_due = !stopped
+            && match replay.poll(
+                &paths,
+                coordinator,
+                run.as_ref(),
+                running,
+                response_processed,
+            ) {
+                Ok(checked) => checked,
+                Err(error) => {
+                    tracing::warn!(%error,"Deferred supervisor resume checks");
+                    false
+                }
+            };
+        if !running && !stopped {
             if wake_due
                 && config.auto_restart
                 && coordinator.is_none_or(|cfg| cfg.prd_files.is_empty())
@@ -307,7 +310,7 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
                         continue;
                     }
                     if retry_request.exists() {
-                        pending.trigger["reason"] = serde_json::json!("explicit_retry");
+                        policy.record_retry(&mut pending.trigger);
                     }
                     pending.attempts += 1;
                     let prefix = format!("{}-attempt-", slug(&incident.id));
@@ -373,11 +376,14 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
                         < policy::MAX_RESTARTS_PER_FINGERPRINT;
                     write_report(&paths, &config, &dir, &report)?;
                     let intervention_error = match intervene(
-                        &paths,
+                        report::Progress {
+                            paths: &paths,
+                            config: &config,
+                            dir: &dir,
+                            policy,
+                        },
                         &canonical,
-                        &config,
                         &mut report,
-                        &dir,
                         &_lock,
                         restart_allowed,
                     )

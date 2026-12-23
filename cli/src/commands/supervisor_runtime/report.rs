@@ -55,6 +55,7 @@ pub(super) struct Intervention {
 /// Records each phase and step as it starts, so clients can show live progress.
 pub(super) struct Progress<'a> {
     pub(super) paths: &'a ProjectPaths,
+    pub(super) policy: &'a super::StopPolicy,
     pub(super) config: &'a SupervisorConfig,
     pub(super) dir: &'a Path,
 }

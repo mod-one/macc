@@ -104,6 +104,9 @@ fn invalid_or_incomplete_batch_publishes_neither_packets_nor_references() {
     let snapshot = DiagnosisSnapshot::capture(project.root(), None, &project.tasks());
     let before =
         state::coordinator_state_registry_load(project.root(), &Default::default()).unwrap();
+    // The fixture has no registry timestamp. Catch read-time timestamps even
+    // when both reads happen in the same second.
+    assert!(before.get("updated_at").is_none());
     let error = snapshot
         .register(project.root(), None, &[project.proposal.clone()])
         .unwrap_err();
