@@ -2502,7 +2502,7 @@ mod tests {
         validate_coordinator_runtime_transition_action, validate_coordinator_transition_action,
         COORDINATOR_TASK_REGISTRY_REL_PATH,
     };
-    use crate::test_support::run_git_ok;
+    use crate::test_support::{isolated_home, run_git_ok};
     use macc_core::service::tooling::{extract_version_token, run_version_command};
     use macc_core::TestEngine;
     use macc_core::{MaccError, McpCatalog, SkillsCatalog};
@@ -2510,12 +2510,6 @@ mod tests {
     use std::io;
     use std::net::TcpListener;
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, MutexGuard, OnceLock};
-
-    fn env_test_lock() -> MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
-    }
 
     fn bind_loopback() -> Option<(TcpListener, u16)> {
         match TcpListener::bind("127.0.0.1:0") {
@@ -2537,17 +2531,6 @@ mod tests {
 
     fn fixture_engine(ids: &[String]) -> TestEngine {
         TestEngine::with_fixtures_for_ids(ids)
-    }
-
-    fn write_executable_script(path: &std::path::Path, content: &str) {
-        std::fs::write(path, content).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
-        }
     }
 
     fn run_scripted_full_cycle(
@@ -3166,13 +3149,11 @@ mod tests {
 
     #[test]
     fn test_plan_with_tools_override() -> macc_core::Result<()> {
-        let _guard = env_test_lock();
+        if isolated_home().is_none() {
+            return Ok(());
+        }
         let temp_base = std::env::temp_dir().join(format!("macc_tools_test_{}", uuid_v4_like()));
         std::fs::create_dir_all(&temp_base).unwrap();
-        let temp_home = temp_base.join("home");
-        std::fs::create_dir_all(&temp_home).unwrap();
-        let old_home = std::env::var("HOME").ok();
-        std::env::set_var("HOME", &temp_home);
         let ids = fixture_ids();
         let tool_one = ids[0].clone();
         let tool_two = ids[1].clone();
@@ -3233,11 +3214,6 @@ mod tests {
         )?;
 
         // Cleanup
-        if let Some(old) = old_home {
-            std::env::set_var("HOME", old);
-        } else {
-            std::env::remove_var("HOME");
-        }
         std::fs::remove_dir_all(&temp_base).ok();
         Ok(())
     }
@@ -3283,7 +3259,7 @@ mod tests {
         .unwrap();
 
         let script = root.join("fake-full-cycle.sh");
-        write_executable_script(
+        fs::write(
             &script,
             r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -3311,7 +3287,8 @@ case "$action" in
     ;;
 esac
 "#,
-        );
+        )
+        .unwrap();
 
         let canonical = macc_core::config::CanonicalConfig::default();
         let coordinator_cfg = macc_core::config::CoordinatorConfig {
@@ -3378,13 +3355,14 @@ esac
         .unwrap();
 
         let script = root.join("fake-no-progress.sh");
-        write_executable_script(
+        fs::write(
             &script,
             r#"#!/usr/bin/env bash
 set -euo pipefail
 exit 0
 "#,
-        );
+        )
+        .unwrap();
 
         let canonical = macc_core::config::CanonicalConfig::default();
         let coordinator_cfg = macc_core::config::CoordinatorConfig {
@@ -3466,7 +3444,7 @@ exit 0
             std::env::temp_dir().join(format!("macc_cli_cp_deterministic_{}", uuid_v4_like()));
         std::fs::create_dir_all(&root).unwrap();
         let script = root.join("fake-cp-deterministic.sh");
-        write_executable_script(
+        fs::write(
             &script,
             r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -3494,7 +3472,8 @@ case "$action" in
   *) ;;
 esac
 "#,
-        );
+        )
+        .unwrap();
 
         let first = run_once(&root, &script)?;
         let second = run_once(&root, &script)?;
@@ -3527,7 +3506,7 @@ esac
         .unwrap();
 
         let script = root.join("fake-parallel-dispatch.sh");
-        write_executable_script(
+        fs::write(
             &script,
             r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -3548,13 +3527,17 @@ if [[ "$action" == "dispatch" ]]; then
   mv "$tmp" "$TASK_REGISTRY_FILE"
 fi
 "#,
-        );
+        )
+        .unwrap();
 
         let canonical = macc_core::config::CanonicalConfig::default();
         let env_cfg = CoordinatorEnvConfig {
             ..Default::default()
         };
 
+        // Model the transient writer deterministically, without timing a concurrent fork.
+        #[cfg(target_os = "linux")]
+        let _writer = fs::OpenOptions::new().append(true).open(&script).unwrap();
         run_coordinator_command(&root, &script, "dispatch", &[], &canonical, None, &env_cfg)?;
 
         let value: serde_json::Value =
@@ -3598,7 +3581,7 @@ fi
         .unwrap();
 
         let script = root.join("fake-retry-phase.sh");
-        write_executable_script(
+        fs::write(
             &script,
             r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -3621,7 +3604,8 @@ if [[ "$action" == "retry-phase" ]]; then
   mv "$tmp" "$TASK_REGISTRY_FILE"
 fi
 "#,
-        );
+        )
+        .unwrap();
 
         let canonical = macc_core::config::CanonicalConfig::default();
         let env_cfg = CoordinatorEnvConfig {
@@ -4177,6 +4161,9 @@ fi
 
     #[test]
     fn test_install_skill_cli() -> macc_core::Result<()> {
+        if isolated_home().is_none() {
+            return Ok(());
+        }
         let temp_base =
             std::env::temp_dir().join(format!("macc_install_skill_test_{}", uuid_v4_like()));
         std::fs::create_dir_all(&temp_base).unwrap();
@@ -4291,6 +4278,9 @@ fi
 
     #[test]
     fn test_install_mcp_cli() -> macc_core::Result<()> {
+        if isolated_home().is_none() {
+            return Ok(());
+        }
         let temp_base =
             std::env::temp_dir().join(format!("macc_install_mcp_test_{}", uuid_v4_like()));
         std::fs::create_dir_all(&temp_base).unwrap();
@@ -4589,6 +4579,9 @@ fi
 
     #[test]
     fn test_install_skill_multi_zip_cli() -> macc_core::Result<()> {
+        if isolated_home().is_none() {
+            return Ok(());
+        }
         use std::io::Write;
         let ids = fixture_ids();
         let tool_one = ids[0].clone();
@@ -4739,14 +4732,12 @@ fi
 
     #[test]
     fn test_install_skill_multi_git_cli() -> macc_core::Result<()> {
-        let _guard = env_test_lock();
+        if isolated_home().is_none() {
+            return Ok(());
+        }
         let temp_base =
             std::env::temp_dir().join(format!("macc_install_multi_git_test_{}", uuid_v4_like()));
         std::fs::create_dir_all(&temp_base).unwrap();
-        let temp_home = temp_base.join("home");
-        std::fs::create_dir_all(&temp_home).unwrap();
-        let old_home = std::env::var("HOME").ok();
-        std::env::set_var("HOME", &temp_home);
         let ids = fixture_ids();
         let tool_one = ids[0].clone();
 
@@ -4957,11 +4948,6 @@ fi
             );
         }
 
-        if let Some(old) = old_home {
-            std::env::set_var("HOME", old);
-        } else {
-            std::env::remove_var("HOME");
-        }
         std::fs::remove_dir_all(&temp_base).ok();
         Ok(())
     }
@@ -4969,6 +4955,9 @@ fi
     #[test]
     #[cfg(unix)]
     fn test_install_skill_rejects_symlink_cli() -> macc_core::Result<()> {
+        if isolated_home().is_none() {
+            return Ok(());
+        }
         use std::io::{BufRead, BufReader, Write};
         use std::thread;
 
@@ -5440,7 +5429,9 @@ fi
 
     #[test]
     fn test_save_restore_clear_init_workflow() -> macc_core::Result<()> {
-        let _guard = env_test_lock();
+        let Some(temp_home) = isolated_home() else {
+            return Ok(());
+        };
         let temp_base =
             std::env::temp_dir().join(format!("macc_save_restore_test_{}", uuid_v4_like()));
         std::fs::create_dir_all(&temp_base).unwrap();
@@ -5451,11 +5442,6 @@ fi
         std::fs::write(temp_base.join("dummy.txt"), "dummy").unwrap();
         run_git_ok(&temp_base, &["add", "dummy.txt"]);
         run_git_ok(&temp_base, &["commit", "-m", "initial commit"]);
-
-        let temp_home = temp_base.join("home");
-        std::fs::create_dir_all(&temp_home).unwrap();
-        let old_home = std::env::var("HOME").ok();
-        std::env::set_var("HOME", &temp_home);
 
         // 1. Initialize MACC
         run_with_engine(
@@ -5754,13 +5740,6 @@ fi
         // Verify test-save-1 deleted
         assert!(!temp_home.join(".macc/saves/test-save-1").exists());
 
-        // Cleanup HOME env var
-        if let Some(h) = old_home {
-            std::env::set_var("HOME", h);
-        } else {
-            std::env::remove_var("HOME");
-        }
-
         std::fs::remove_dir_all(&temp_base).ok();
         Ok(())
     }
@@ -5804,7 +5783,9 @@ fi
 
     #[test]
     fn test_save_handles_secrets_interactively() -> macc_core::Result<()> {
-        let _guard = env_test_lock();
+        let Some(temp_home) = isolated_home() else {
+            return Ok(());
+        };
         let temp_base =
             std::env::temp_dir().join(format!("macc_secrets_interactive_test_{}", uuid_v4_like()));
         std::fs::create_dir_all(&temp_base).unwrap();
@@ -5815,11 +5796,6 @@ fi
         std::fs::write(temp_base.join("dummy.txt"), "dummy").unwrap();
         run_git_ok(&temp_base, &["add", "dummy.txt"]);
         run_git_ok(&temp_base, &["commit", "-m", "initial commit"]);
-
-        let temp_home = temp_base.join("home");
-        std::fs::create_dir_all(&temp_home).unwrap();
-        let old_home = std::env::var("HOME").ok();
-        std::env::set_var("HOME", &temp_home);
 
         // Set env variable to force interactive mode in tests
         std::env::set_var("MACC_FORCE_INTERACTIVE", "true");
@@ -5960,12 +5936,6 @@ fi
         }
 
         // Cleanup
-        std::env::remove_var("MACC_FORCE_INTERACTIVE");
-        if let Some(h) = old_home {
-            std::env::set_var("HOME", h);
-        } else {
-            std::env::remove_var("HOME");
-        }
         std::fs::remove_dir_all(&temp_base).ok();
         Ok(())
     }

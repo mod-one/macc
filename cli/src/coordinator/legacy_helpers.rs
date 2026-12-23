@@ -309,37 +309,14 @@ pub(crate) fn run_coordinator_command(
     coordinator: Option<&macc_core::config::CoordinatorConfig>,
     env_cfg: &CoordinatorEnvConfig,
 ) -> Result<()> {
-    run_coordinator_command_with_options(
-        repo_root,
-        coordinator_path,
-        command_name,
-        extra_args,
-        canonical,
-        coordinator,
-        env_cfg,
-        false,
-    )
-}
-
-#[cfg(test)]
-fn run_coordinator_command_with_options(
-    repo_root: &std::path::Path,
-    coordinator_path: &std::path::Path,
-    command_name: &str,
-    extra_args: &[String],
-    canonical: &macc_core::config::CanonicalConfig,
-    coordinator: Option<&macc_core::config::CoordinatorConfig>,
-    env_cfg: &CoordinatorEnvConfig,
-    skip_storage_sync: bool,
-) -> Result<()> {
-    let mut command = std::process::Command::new(coordinator_path);
+    // A concurrent fork can briefly inherit a writable fixture descriptor.
+    // Let Bash read the script so only Bash needs to be executable (ETXTBSY).
+    let mut command = std::process::Command::new("bash");
     command.current_dir(repo_root);
+    command.arg("--").arg(coordinator_path);
     command.arg(command_name);
     command.args(extra_args);
     apply_coordinator_env(&mut command, canonical, coordinator, env_cfg);
-    if skip_storage_sync {
-        command.env("COORDINATOR_SKIP_STORAGE_SYNC", "1");
-    }
 
     let status = command.status().map_err(|e| MaccError::Io {
         path: coordinator_path.to_string_lossy().into(),

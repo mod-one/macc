@@ -44,3 +44,33 @@ pub(crate) fn isolate_fixture_project(root: &std::path::Path, tools: &[String]) 
     config.context_engine = Some(context);
     macc_core::save_canonical_config(&paths, &config).unwrap();
 }
+
+/// Run the current test in a child with a private HOME. A mutex around HOME
+/// writers cannot protect parallel readers of the cache and save directories.
+/// The parent owns cleanup, including on panic or early return in the child.
+#[cfg(test)]
+pub(crate) fn isolated_home() -> Option<std::path::PathBuf> {
+    const CHILD: &str = "MACC_CLI_TEST_HOME";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let home = std::path::PathBuf::from(path);
+        assert_eq!(std::env::var_os("HOME").as_deref(), Some(home.as_os_str()));
+        std::fs::create_dir(&home).unwrap();
+        return Some(home);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let thread = std::thread::current();
+    let name = thread.name().expect("named test thread");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env(CHILD, &home)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && home.is_dir(),
+        "Isolated test {name} did not complete successfully: {output:?}"
+    );
+    None
+}
