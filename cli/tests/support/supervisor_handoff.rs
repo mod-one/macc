@@ -484,3 +484,154 @@ fn unreadable_aggregate_does_not_consume_or_block_independent_repairs() {
         "blocked"
     );
 }
+
+#[test]
+fn rejected_worker_patch_survives_a_budget_commit_and_restarts_at_last_finding() {
+    let tmp = fixture(true);
+    let root = tmp.path();
+    edit_config(
+        root,
+        "    tool: fake\n",
+        "    tool: fake\n    auto_restart: false\n    max_repair_rounds: 1\n",
+    );
+    edit_config(
+        root,
+        "test $(cat defect.txt) = fixed",
+        "grep -q fixed defect.txt && grep -q worker defect.txt && test -f pending.txt",
+    );
+    std::fs::write(root.join("defect.txt"), "broken\na\nb\nc\nd\ne\nold\n").unwrap();
+    git(root, &["add", "-f", ".macc/macc.yaml", "defect.txt"]);
+    git(root, &["commit", "-qm", "tracked supervisor settings"]);
+    let worker = attach_worker(root);
+    std::fs::write(worker.join("defect.txt"), "broken\na\nb\nc\nd\ne\nworker\n").unwrap();
+    let paths = ProjectPaths::from_root(root);
+    let db = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+    let mut snapshot = db.load_snapshot().unwrap();
+    let rt = &mut snapshot.registry.tasks[0].task_runtime;
+    rt.last_error_code = Some("E902".into());
+    rt.completion_kind = Some("error_with_changes".into());
+    rt.unmet_preconditions.clear();
+    db.save_snapshot(&snapshot).unwrap();
+    let script = root.join(".macc/fake-agent.sh");
+    let text = std::fs::read_to_string(&script)
+        .unwrap()
+        .replace(
+            r"printf 'fixed\n' > defect.txt",
+            "sed -i 's/broken/fixed/' defect.txt",
+        )
+        .replace(
+            "fixture root corrected and regression command passed",
+            "also fix second regression",
+        );
+    std::fs::write(&script, &text).unwrap();
+    let supervisor = start(root);
+    let first = settled(root, "escalated");
+    assert!(
+        first["intervention"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("also fix second regression"),
+        "{first}"
+    );
+    drop(supervisor);
+    let slot = Path::new(first["intervention"]["worktree"].as_str().unwrap());
+    assert!(git_out(&worker, &["status", "--short"]).contains("pending.txt"));
+    edit_config(root, "max_repair_rounds: 1", "max_repair_rounds: 3");
+    git(root, &["commit", "-qam", "raise only repair budget"]);
+    let head = git_out(root, &["rev-parse", "HEAD"]);
+    let config = std::fs::read(root.join(".macc/macc.yaml")).unwrap();
+    std::fs::write(slot.join(".macc/macc.yaml"), &config).unwrap();
+    std::fs::write(
+        slot.join(".macc/supervisor-config.sha256"),
+        macc_core::coordinator::decisions::evidence_digest(&config),
+    )
+    .unwrap();
+    git(slot, &["add", "-f", ".macc/macc.yaml"]);
+    let text=text.replace("defective","verified").replace("sed -i 's/broken/fixed/' defect.txt",r#"grep -q fixed defect.txt && echo "$1" | grep -q 'also fix second regression' && echo extra > regression.txt"#);
+    std::fs::write(&script, text).unwrap();
+    let _next = start(root);
+    let report = settled(root, "ready_to_resume");
+    assert_eq!(
+        report["technical_recovery"]["reference"]["kind"],
+        "administrative"
+    );
+    assert_eq!(report["intervention"]["repair_rounds"], 1);
+    assert_eq!(git_out(&worker, &["rev-parse", "HEAD"]), head);
+    assert!(worker.join("regression.txt").is_file());
+    assert!(worker.join("pending.txt").is_file());
+    assert_eq!(
+        std::fs::read_to_string(worker.join("defect.txt")).unwrap(),
+        "fixed\na\nb\nc\nd\ne\nworker\n"
+    );
+    assert_eq!(git_out(root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(db.load_snapshot().unwrap().registry.tasks[0].state, "todo");
+}
+
+#[test]
+fn scoped_merge_retry_after_technical_failure_preserves_the_source_round() {
+    let tmp = fixture(false);
+    let root = tmp.path();
+    let worker = attach_worker(root);
+    std::fs::write(worker.join("defect.txt"), "worker\n").unwrap();
+    git(&worker, &["commit", "-qam", "partial worker delivery"]);
+    let worker_head = git_out(&worker, &["rev-parse", "HEAD"]);
+    let paths = ProjectPaths::from_root(root);
+    let db = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+    let mut snapshot = db.load_snapshot().unwrap();
+    let rt = &mut snapshot.registry.tasks[0].task_runtime;
+    rt.last_error_code = Some("E902".into());
+    rt.completion_kind = Some("error_with_changes".into());
+    rt.unmet_preconditions.clear();
+    db.save_snapshot(&snapshot).unwrap();
+    edit_config(
+        root,
+        "    tool: fake\n",
+        "    tool: fake\n    auto_restart: false\n",
+    );
+    edit_config(
+        root,
+        "test $(cat defect.txt) = fixed",
+        "grep -q 'worker fixed' defect.txt",
+    );
+    let script = root.join(".macc/fake-agent.sh");
+    let original = std::fs::read_to_string(&script).unwrap();
+    let interrupted = original.replace(
+        " *) exit 9 ;;",
+        r#" *"Resolve only the merge conflicts"*) exit 0 ;;
+ *) exit 9 ;;"#,
+    );
+    std::fs::write(&script, &interrupted).unwrap();
+    let first = start(root);
+    let blocked = settled(root, "escalated");
+    assert!(
+        blocked["intervention"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("MACC-REPAIR-CONFLICT"),
+        "{blocked}"
+    );
+    assert_eq!(blocked["technical_recovery"]["conflict_attempts"], 1);
+    assert_eq!(blocked["intervention"]["repair_rounds"], 1);
+    drop(first);
+    assert_eq!(
+        std::fs::read_to_string(worker.join("defect.txt")).unwrap(),
+        "worker\n"
+    );
+    let resolved=interrupted.replace(r#"conflicts"*) exit 0"#,r#"conflicts"*) test -d .git && grep -q '^<<<<<<< ' defect.txt && echo 'worker fixed' > defect.txt"#);
+    std::fs::write(&script, resolved).unwrap();
+    edit_config(
+        root,
+        "watchdog_interval_seconds: 1",
+        "watchdog_interval_seconds: 2",
+    );
+    let _next = start(root);
+    let report = settled(root, "ready_to_resume");
+    assert_eq!(report["technical_recovery"]["conflict_attempts"], 1);
+    assert_eq!(report["intervention"]["repair_rounds"], 0);
+    assert_eq!(
+        std::fs::read_to_string(worker.join("defect.txt")).unwrap(),
+        "worker fixed\n"
+    );
+    assert_eq!(git_out(&worker, &["rev-parse", "HEAD"]), worker_head);
+    assert_eq!(git_out(root, &["show", "HEAD:defect.txt"]), "broken");
+}

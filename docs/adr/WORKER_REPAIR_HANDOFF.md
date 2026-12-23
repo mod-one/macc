@@ -8,9 +8,12 @@ A path collision alone cannot tell whether two edits conflict.
 
 ## Decision
 
-Use the common HEAD as the merge base and snapshot the complete worker content
-and staged supervisor tree. Validate the merged tree in a private checkout with
-the worker snapshot as HEAD. This makes the staged diff show the exact correction
+Pin the original HEAD, index and non-ignored content before replay. Use Git
+objects and temporary checkouts to reconcile each side with the current
+reference. Merge the staged supervisor correction and the worker snapshot
+using that reference as their common parent. Limit conflict resolution to
+the listed text files in a disposable checkout. Validate the result in a
+private checkout with the reconciled worker snapshot as HEAD. This makes the staged diff show the exact correction
 to the independent verifier. Preserve the resulting tree identity through the
 native unblock service and check the recorded task revision under coordination
 and worktree locks. Keep recovery refs for the previous worker content and index.
@@ -23,6 +26,6 @@ and satisfies no approval. Ordinary publication retains its overlap guard.
 
 The validation checkout needs enough disk space for the retained content.
 Ignored dependencies and local device evidence stay in the original worktree.
-A failed validation, conflict, moved reference or ambiguous owner leaves the
+A failed validation, unresolved conflict, concurrent branch update or ambiguous owner leaves the
 worker available for reconciliation. The worker must rerun candidate-specific
 acceptance checks after handoff.

@@ -2,6 +2,35 @@
 use macc_core::supervisor::live::{SupervisorLive, SupervisorWorkKind};
 use macc_core::ProjectPaths;
 use serde_json::Value;
+/// Keep the action on screen even when the previous diagnosis is several pages.
+fn compact(reason: &str, limit: usize) -> String {
+    let line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((end, _)) = line.char_indices().nth(limit) {
+        format!("{}…", &line[..end])
+    } else {
+        line
+    }
+}
+
+pub(crate) fn escalation(
+    note: &macc_core::service::run_summary::SupervisorAnnotation,
+    width: usize,
+) -> Option<Vec<String>> {
+    if note.status != "escalated" {
+        return None;
+    }
+    let current = note.outcome.as_ref().unwrap_or(&note.diagnosis);
+    let mut lines = vec![compact(current, width.saturating_mul(2))];
+    if let Some(action) = &note.next_action {
+        lines.push(format!("Next: {action}"));
+    }
+    lines.push("Full report: macc supervisor report".into());
+    if note.outcome.is_some() {
+        lines.push(format!("Initial diagnosis: {}", note.diagnosis));
+    }
+    Some(lines)
+}
+
 pub fn status_strip(paths: &ProjectPaths) -> Option<String> {
     let live = macc_core::supervisor::live::load(paths);
     let value = std::fs::read(paths.root.join(".macc/state/supervisor-health.json"))
@@ -188,7 +217,12 @@ pub fn detail(
         ));
     }
     if let Some(reason) = &live.reason {
-        lines.push(("Reason:     ", reason.clone(), DetailKind::Problem));
+        let reason = if live.status == "escalated" {
+            compact(reason, 180)
+        } else {
+            reason.clone()
+        };
+        lines.push(("Reason:     ", reason, DetailKind::Problem));
     }
     if let Some(next) = &live.next_action {
         lines.push(("Next:       ", next.clone(), DetailKind::Action));

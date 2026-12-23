@@ -495,8 +495,21 @@ fn intervention_summary(report: &Value) -> Vec<String> {
         .get("repair_rounds")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    if rounds > 1 {
-        lines.push(format!("repair rounds: {rounds}"));
+    lines.push(format!("repair rounds: {rounds}"));
+    if let Some(technical) = report.get("technical_recovery") {
+        if let Some(advance) = technical["reference"]["kind"].as_str() {
+            lines.push(format!(
+                "reference change: {advance} ({})",
+                technical["reference"]["status"]
+                    .as_str()
+                    .unwrap_or("pending")
+            ));
+        }
+        let conflicts = technical["conflict_attempts"].as_u64().unwrap_or_default();
+        let protocols = technical["protocol_attempts"].as_u64().unwrap_or_default();
+        if conflicts + protocols > 0 {
+            lines.push(format!("technical attempts: conflict resolution {conflicts}, protocol correction {protocols}"));
+        }
     }
     let list = |pointer: &str| -> Vec<&str> {
         intervention

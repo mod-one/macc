@@ -411,18 +411,27 @@ pub(super) fn draw(f: &mut Frame, state: &AppState, body_area: Rect) {
                     ),
                 ]));
                 if let Some(note) = &summary.supervisor {
-                    logs_lines.push(Line::from(vec![
-                        Span::styled(
-                            format!("{}: ", note.heading()),
-                            Style::default().fg(theme.accent),
-                        ),
-                        Span::raw(note.diagnosis.clone()),
-                    ]));
-                    if let Some(outcome) = &note.outcome {
-                        logs_lines.push(Line::from(outcome.clone()));
-                    }
-                    if let Some(action) = &note.next_action {
-                        logs_lines.push(Line::from(format!("Supervisor next: {action}")));
+                    if let Some(lines) = crate::supervisor::escalation(note, body_area.width.into())
+                    {
+                        logs_lines.push(Line::styled(
+                            note.heading(),
+                            Style::default().fg(theme.warn),
+                        ));
+                        logs_lines.extend(lines.into_iter().map(Line::from));
+                    } else {
+                        logs_lines.push(Line::from(vec![
+                            Span::styled(
+                                format!("{}: ", note.heading()),
+                                Style::default().fg(theme.accent),
+                            ),
+                            Span::raw(note.diagnosis.clone()),
+                        ]));
+                        if let Some(outcome) = &note.outcome {
+                            logs_lines.push(Line::from(outcome.clone()));
+                        }
+                        if let Some(action) = &note.next_action {
+                            logs_lines.push(Line::from(format!("Supervisor next: {action}")));
+                        }
                     }
                 }
                 if let Some(checks) = summary.task_id.as_deref().and_then(|id| {
@@ -494,10 +503,16 @@ pub(super) fn draw(f: &mut Frame, state: &AppState, body_area: Rect) {
                         Span::raw(summary.dependent_task_ids.join(", ")),
                     ]));
                 }
-                logs_lines.push(Line::from(vec![
-                    Span::styled("Next: ", Style::default().fg(theme.accent)),
-                    Span::raw(summary.next_action.clone()),
-                ]));
+                if !summary
+                    .supervisor
+                    .as_ref()
+                    .is_some_and(|s| s.status == "escalated" && s.next_action.is_some())
+                {
+                    logs_lines.push(Line::from(vec![
+                        Span::styled("Next: ", Style::default().fg(theme.accent)),
+                        Span::raw(summary.next_action.clone()),
+                    ]));
+                }
                 if summary.repeated_count > 1 {
                     logs_lines.push(Line::from(Span::styled(
                     format!(

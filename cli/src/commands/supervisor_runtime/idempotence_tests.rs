@@ -62,7 +62,7 @@ fn drive(
     };
     for _ in 0..rounds {
         *now += 10 * 3600;
-        if !policy::ready(pending, context.clone(), *now, max_attempts) {
+        if !policy::ready(source, pending, context.clone(), *now, max_attempts) {
             continue;
         }
         pending.attempts += 1;

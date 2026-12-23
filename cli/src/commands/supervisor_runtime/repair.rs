@@ -309,6 +309,7 @@ pub async fn fix(
     worktree: &Path,
     diagnosis: &Diagnosis,
     report: &mut Intervention,
+    revalidate: bool,
 ) -> Result<Verified> {
     let rounds = progress.config.max_repair_rounds.max(1);
     // A kept slot may hold a repair that an earlier attempt's verification rejected.
@@ -316,10 +317,33 @@ pub async fn fix(
         .ok()
         .filter(|previous| previous.candidate_verdict == CandidateVerdict::Defective)
         .map(|previous| previous.explanation);
-    let mut round = 1;
+    let prior = previous_repair(
+        progress.dir,
+        &report.incident.id,
+        &diagnosis.task_ids,
+        report.attempt,
+    );
+    let mut revalidate = revalidate;
+    if let Some((log, previous)) = prior {
+        let marker = log.join("pending-validation.json");
+        if let Ok(input) = read_json::<serde_json::Value>(&marker) {
+            // Only reuse source, never the last verdict. A technical interruption
+            // resumes validation on the identical slot instead of editing it again.
+            revalidate |= input == super::repair_evidence::snapshot(worktree)?;
+        } else if let Ok(finding) = read_json::<serde_json::Value>(&log.join("last-defect.json")) {
+            feedback = finding["reason"].as_str().map(str::to_owned);
+        } else if let Some(reason) = previous["detail"]
+            .as_str()
+            .filter(|s| s.contains("Repair verification rejected after "))
+            .and_then(|s| s.split_once("round(s): "))
+        {
+            feedback = Some(reason.1.to_owned());
+        }
+    }
+    // Round zero rechecks an existing correction without invoking source repair.
+    let mut round = if revalidate { 0 } else { 1 };
     loop {
-        report.repair_rounds = round;
-        if round > 1 {
+        if round > 1 || (round == 1 && revalidate) {
             archive_round(progress.dir, round - 1)?;
         }
         let position = (round, rounds);
@@ -334,12 +358,54 @@ pub async fn fix(
         )
         .await?;
         match outcome {
-            Round::Accepted(proof) => return Ok(proof),
-            Round::Rework(_, error) if round >= rounds => return Err(error),
-            Round::Rework(reason, _) => feedback = Some(reason),
+            Round::Accepted(proof) => {
+                remove_response(&progress.dir.join("pending-validation.json"))?;
+                return Ok(proof);
+            }
+            Round::Rework(reason, error) => {
+                super::report::write_json(
+                    &progress.dir.join("last-defect.json"),
+                    &serde_json::json!({"round":round,"reason":reason}),
+                )?;
+                remove_response(&progress.dir.join("pending-validation.json"))?;
+                if round >= rounds {
+                    return Err(error);
+                }
+                feedback = Some(reason);
+            }
         }
         round += 1;
     }
+}
+// Temporary worker previews are discarded after verification. Retain the last
+// finding across technical attempts, scoped to this incident and repair owner.
+// This is feedback only, never evidence of acceptance.
+fn previous_repair(
+    dir: &Path,
+    incident: &str,
+    ids: &[String],
+    attempt: u32,
+) -> Option<(std::path::PathBuf, serde_json::Value)> {
+    let parent = dir.parent()?;
+    for n in (1..attempt).rev() {
+        let log = parent.join(format!("{}-attempt-{n}", super::report::slug(incident)));
+        let Ok(mut value) = read_json::<serde_json::Value>(&log.join("report.json")) else {
+            continue;
+        };
+        let previous = value["intervention"].take();
+        if previous["incident"]["id"] != incident {
+            continue;
+        }
+        if previous["repair_rounds"].as_u64().unwrap_or_default() == 0
+            && !log.join("pending-validation.json").exists()
+            && !log.join("last-defect.json").exists()
+        {
+            continue;
+        }
+        return (previous["diagnosis"]["task_ids"] == serde_json::json!(ids))
+            .then_some((log, previous));
+    }
+    None
 }
 /// Keep the validation logs of a rejected round apart from the next round's.
 fn archive_round(dir: &Path, round: u32) -> Result<()> {
@@ -375,26 +441,55 @@ async fn repair_round(
             format!("{name}-round-{round}")
         }
     };
-    let activity = match feedback {
-        Some(_) => format!(
-            "AI repair with {}, round {round}/{rounds}: addressing the rejection",
-            agent.id
-        ),
-        None => format!("AI repair with {} in the isolated worktree", agent.id),
-    };
-    progress.enter(report, "repairing", activity)?;
-    let rework = feedback.map(|reason| format!("\nThe previous state of this repair was rejected. Keep the valid work already in the worktree and address every point of the rejection: {reason}\nAn existing assertion may change only when it pins exactly the defective behaviour named in the diagnosis; justify each such change in .macc/repair-notes.md. If a point needs a decision outside your authority, do not guess: state it in .macc/repair-notes.md and leave that point unchanged.")).unwrap_or_default();
-    let prompt=format!("You are the authorized MACC supervisor repair agent in an isolated worktree. Continue the existing repair in this same worktree. Inspect and preserve previous staged, unstaged and untracked work; do not reset or clean it. Repair these diagnosed root causes: {}. Source and database migration changes needed for these roots are authorized even outside the original performer scope. Preserve existing behavior and regression assertions; never bypass MFA or security, weaken tests, fabricate approval, change PRD/state/.macc metadata, or restart the coordinator. Integration rejects any change to prd.json, *.prd.json, .macc/, .env or .env.* (including .env.example): document new settings elsewhere. Add targeted regression tests. Install project dependencies if needed. Do not commit: the supervisor owns commits. Record intervention evidence and MACC improvement recommendations in .macc/repair-notes.md. Repair only prerequisites. Do not copy, import or commit unfinished implementations or evidence from performer worktrees; those remain task deliveries and must resume in their original workers. Read original logs at {}. Validation commands are {:?}; validation must demonstrate that the repair introduces no additional failing tests. Report missing external authority without guessing it.{rework}",diagnosis.summary,root.join(".macc/log").display(),commands);
-    let prompt = format!("{prompt}\nOnly edit the isolated repair worktree {}. Retained performer worktrees are read-only in this intervention. For a retained dev worker with E902 error_with_changes, author the minimal source correction and regression tests in this slot even if the worker edited another part of the same file. MACC will merge compatible changes for validation and pass them back to the owner. Never copy the worker delivery. Respect explicit PRD alternatives. Do not use any installed APK for physical acceptance here. Only the worker can bind its candidate build and replay.\nAuthorized incident targets: {:?}. Related tasks {:?} are read-only context; do not implement their work or repair their independent causes.", worktree.display(), diagnosis.task_ids, diagnosis.related_task_ids);
     let requirements = super::external_verification::exact_requirements(root, &diagnosis.task_ids)?;
-    let prompt=format!("{prompt}\nExact native prerequisite contracts to satisfy through source repair: {}. Leave actual physical actions, credentials and human approvals unresolved.",serde_json::to_string(&requirements).map_err(|e|MaccError::Validation(e.to_string()))?);
     let retained = super::repair_evidence::retained(root, &report.incident)?;
-    let repair_result = agent.run(worktree, &prompt, dir, &phase("repair")).await;
-    super::repair_evidence::unchanged(root, &report.incident, &retained, dir, &phase("repair"))?;
-    repair_result?;
+    if round == 0 {
+        progress.enter(
+            report,
+            "validating",
+            "Revalidating retained correction without another source repair",
+        )?;
+    } else {
+        let activity = match feedback {
+            Some(_) => format!(
+                "AI repair with {}, round {round}/{rounds}: addressing the rejection",
+                agent.id
+            ),
+            None => format!("AI repair with {} in the isolated worktree", agent.id),
+        };
+        progress.enter(report, "repairing", activity)?;
+        let rework = feedback.map(|reason| format!("\nThe previous state of this repair was rejected. Keep the valid work already in the worktree and address every point of the rejection: {reason}\nAn existing assertion may change only when it pins exactly the defective behaviour named in the diagnosis; justify each such change in .macc/repair-notes.md. If a point needs a decision outside your authority, do not guess: state it in .macc/repair-notes.md and leave that point unchanged.")).unwrap_or_default();
+        let prompt=format!("You are the authorized MACC supervisor repair agent in an isolated worktree. Continue the existing repair in this same worktree. Inspect and preserve previous staged, unstaged and untracked work; do not reset or clean it. Repair these diagnosed root causes: {}. Source and database migration changes needed for these roots are authorized even outside the original performer scope. Preserve existing behavior and regression assertions; never bypass MFA or security, weaken tests, fabricate approval, change PRD/state/.macc metadata, or restart the coordinator. Integration rejects any change to prd.json, *.prd.json, .macc/, .env or .env.* (including .env.example): document new settings elsewhere. Add targeted regression tests. Install project dependencies if needed. Do not commit: the supervisor owns commits. Record intervention evidence and MACC improvement recommendations in .macc/repair-notes.md. Repair only prerequisites. Do not copy, import or commit unfinished implementations or evidence from performer worktrees; those remain task deliveries and must resume in their original workers. Read original logs at {}. Validation commands are {:?}; validation must demonstrate that the repair introduces no additional failing tests. Report missing external authority without guessing it.{rework}",diagnosis.summary,root.join(".macc/log").display(),commands);
+        let prompt = format!("{prompt}\nOnly edit the isolated repair worktree {}. Retained performer worktrees are read-only in this intervention. For a retained dev worker with E902 error_with_changes, author the minimal source correction and regression tests in this slot even if the worker edited another part of the same file. MACC will merge compatible changes for validation and pass them back to the owner. Never copy the worker delivery. Respect explicit PRD alternatives. Do not use any installed APK for physical acceptance here. Only the worker can bind its candidate build and replay.\nAuthorized incident targets: {:?}. Related tasks {:?} are read-only context; do not implement their work or repair their independent causes.", worktree.display(), diagnosis.task_ids, diagnosis.related_task_ids);
+        let prompt=format!("{prompt}\nExact native prerequisite contracts to satisfy through source repair: {}. Leave actual physical actions, credentials and human approvals unresolved.",serde_json::to_string(&requirements).map_err(|e|MaccError::Validation(e.to_string()))?);
+        let repair_result = agent.run(worktree, &prompt, dir, &phase("repair")).await;
+        super::repair_evidence::unchanged(
+            root,
+            &report.incident,
+            &retained,
+            dir,
+            &phase("repair"),
+        )?;
+        repair_result?;
+        report.repair_rounds = round;
+    }
+    super::repair_changes::stage(worktree)?;
+    super::report::write_json(
+        &dir.join("pending-validation.json"),
+        &super::repair_evidence::snapshot(worktree)?,
+    )?;
+    let resolver = super::workspace::advance::Resolver::new(agent, progress, round);
     // Freeze only the repair that this transaction can actually validate and
     // publish. Never accept prose describing an edit in a different worker.
-    let preview = super::worker_patch::Preview::prepare(root, worktree, report, diagnosis, agent)?;
+    let preview = super::worker_patch::Preview::prepare(
+        root,
+        worktree,
+        report,
+        diagnosis,
+        agent,
+        resolver.as_ref().map(|r| r as _),
+    )
+    .await?;
     let integrated = preview.as_ref().map(|p| p.path().to_owned());
     let worktree = integrated.as_deref().unwrap_or(worktree);
     if preview.is_some()
@@ -478,7 +573,7 @@ async fn repair_round(
         format!(" These validation commands fail on the unmodified base too and were not used as a gate: {preexisting:?}. For each, compare validation-N.log (with the repair) against baseline-N.log (unmodified base) in that directory, N being the position in {commands:?} counted from 0; report a defect for a new failure and identify it. Report inconclusive evidence separately.")
     };
     let rework_note = feedback.map(|reason| format!(" This is repair round {round}: an earlier state of the repair was rejected for: {reason} Check that each point is resolved and judge the whole repair again; logs of earlier rounds are under round-N/ in that directory.")).unwrap_or_default();
-    let prompt = format!("Independently verify the supervisor repair candidate BEFORE publication. Inspect the staged tree {} in {} against the diagnosis: {}. Inspect changed documents, tests, validation evidence at {} and applicable safeguards. Never edit source. Assess the exact staged versions, including any source prerequisite contracts below. Report a candidate defect only for an observable shortcoming of these versions. The target and retained workers are expected to contain the old versions. Publication authority, merging, worker reconciliation and delivery/acknowledgement of a fresh decision context are subsequent MACC steps. Their absence cannot reject the candidate. A physical action or human vote must never be inferred. Write .macc/supervisor-verification.json as {{\"candidate_verdict\":\"verified|defective|needs_decision\",\"explanation\":\"concrete evidence\"}}. Use defective only for a specific defect requiring a source change. Use needs_decision for unresolved product intent that prevents assessment. For a sound candidate requiring publication approval return verified. {baseline_note}{rework_note} Task ids: {:?}. Source contracts: {requirements:?}", validated["index_tree"], worktree.display(), diagnosis.summary, dir.display(), diagnosis.task_ids);
+    let prompt = format!("Independently verify the supervisor repair candidate BEFORE publication. From the first round, inspect every applicable acceptance criterion, regression risk, error path, and interaction across changed files. Collect ALL independently actionable defects in one verdict with locations and reproducible evidence. Do not stop at the first finding. Inspect the staged tree {} in {} against the diagnosis: {}. Inspect changed documents, tests, validation evidence at {} and applicable safeguards. Never edit source. Assess the exact staged versions, including any source prerequisite contracts below. Report a candidate defect only for an observable shortcoming of these versions. The target and retained workers are expected to contain the old versions. Publication authority, merging, worker reconciliation and delivery/acknowledgement of a fresh decision context are subsequent MACC steps. Their absence cannot reject the candidate. A physical action or human vote must never be inferred. Write .macc/supervisor-verification.json as {{\"candidate_verdict\":\"verified|defective|needs_decision\",\"explanation\":\"concrete evidence\"}}. Use defective only for a specific defect requiring a source change. Use needs_decision for unresolved product intent that prevents assessment. For a sound candidate requiring publication approval return verified. {baseline_note}{rework_note} Task ids: {:?}. Source contracts: {requirements:?}", validated["index_tree"], worktree.display(), diagnosis.summary, dir.display(), diagnosis.task_ids);
     let prompt = if integrated.is_none() {
         prompt
     } else {

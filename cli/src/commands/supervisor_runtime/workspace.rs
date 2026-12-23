@@ -1,4 +1,5 @@
 //! Owned supervisor slots and durable evidence, independent of attempt log directories.
+pub(super) mod advance;
 mod baseline;
 mod config_copy;
 mod creation;

@@ -42,7 +42,7 @@ pub(super) fn sync(root: &Path, slot: &Path) -> Result<()> {
     )
 }
 
-fn matches_receipt(slot: &Path) -> bool {
+pub(super) fn matches_receipt(slot: &Path) -> bool {
     let file = slot.join(CONFIG);
     if file.is_symlink() || slot.join(RECEIPT).is_symlink() || !file.is_file() {
         return false;
@@ -74,6 +74,19 @@ pub(super) fn restore_before_removal(root: &Path, slot: &Path) -> Result<()> {
         fs::remove_file(slot.join(CONFIG)).map_err(|e| io(&slot.join(CONFIG), e))?;
     } else {
         git(slot, &["restore", "--worktree", "--", CONFIG])?;
+    }
+    Ok(())
+}
+
+/// A tracked configuration can have advanced together with its branch.
+/// Only retire the old receipt if Git confirms both layers match HEAD.
+pub(super) fn refresh_receipt(slot: &Path) -> Result<()> {
+    if customized(slot)
+        && !slot.join(RECEIPT).is_symlink()
+        && !git(slot, &["ls-files", "--", CONFIG])?.is_empty()
+        && git(slot, &["status", "--porcelain", "--", CONFIG])?.is_empty()
+    {
+        fs::remove_file(slot.join(RECEIPT)).map_err(|e| io(&slot.join(RECEIPT), e))?;
     }
     Ok(())
 }

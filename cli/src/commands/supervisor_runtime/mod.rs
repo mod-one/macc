@@ -282,7 +282,15 @@ async fn monitor(paths: ProjectPaths) -> Result<()> {
                     }
                 }
                 let pending = ledger.incidents.entry(incident.id.clone()).or_default();
-                if !completed && policy::ready(pending, context, now, config.max_restart_attempts) {
+                if !completed
+                    && policy::ready(
+                        &paths.root,
+                        pending,
+                        context,
+                        now,
+                        config.max_restart_attempts,
+                    )
+                {
                     let Some(_lock) = macc_core::fs_lock::AdvisoryLock::try_acquire(
                         &paths.root.join(".macc/state/supervisor-intervention.lock"),
                         "supervisor intervention",

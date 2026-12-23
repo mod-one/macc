@@ -489,8 +489,8 @@ fn unchanged_reference_still_pins_pending_content_and_index() {
     );
 }
 
-#[test]
-fn overlay_merges_disjoint_hunks_and_preserves_index_and_untracked_work() {
+#[tokio::test]
+async fn overlay_merges_disjoint_hunks_and_preserves_index_and_untracked_work() {
     let (tmp, task) = fixture();
     let root = tmp.path();
     let worker = Path::new(task.worktree_path().unwrap());
@@ -508,7 +508,7 @@ fn overlay_merges_disjoint_hunks_and_preserves_index_and_untracked_work() {
     )
     .unwrap();
     git(root, &["add", "source.txt"]).unwrap();
-    let patch = Overlay::preview(&task, root).unwrap();
+    let patch = Overlay::preview(&task, root, None).await.unwrap();
     let temp = tempfile::tempdir().unwrap();
     patch.checkout(root, temp.path()).unwrap();
     assert_eq!(
@@ -535,17 +535,113 @@ fn overlay_merges_disjoint_hunks_and_preserves_index_and_untracked_work() {
     assert!(patch.apply(root, &task, "main").is_err());
 }
 
-#[test]
-fn overlay_conflict_does_not_change_worker() {
+#[tokio::test]
+async fn overlay_conflict_does_not_change_worker() {
     let (tmp, task) = fixture();
     let root = tmp.path();
     let worker = Path::new(task.worktree_path().unwrap());
     std::fs::write(worker.join("source.txt"), "local").unwrap();
     std::fs::write(root.join("source.txt"), "other").unwrap();
     git(root, &["add", "source.txt"]).unwrap();
-    assert!(Overlay::preview(&task, root).is_err());
+    assert!(Overlay::preview(&task, root, None).await.is_err());
     assert_eq!(
         std::fs::read_to_string(worker.join("source.txt")).unwrap(),
         "local"
+    );
+}
+
+#[tokio::test]
+async fn advanced_reference_and_both_repairs_are_checked_together_before_handoff() {
+    let (tmp, task) = fixture();
+    let root = tmp.path();
+    let worker = Path::new(task.worktree_path().unwrap());
+    std::fs::write(
+        worker.join("source.txt"),
+        "worker\ntwo\nthree\nfour\nfive\nsix\nseven\n",
+    )
+    .unwrap();
+    git(worker, &["add", "source.txt"]).unwrap();
+    std::fs::write(worker.join("proof.txt"), "retained").unwrap();
+    std::fs::write(root.join("prerequisite.txt"), "new base").unwrap();
+    git(root, &["commit", "-am", "reference advanced"]).unwrap();
+    std::fs::write(
+        root.join("source.txt"),
+        "one\ntwo\nthree\nfour\nfive\nsix\nrepair\n",
+    )
+    .unwrap();
+    git(root, &["add", "source.txt"]).unwrap();
+    let patch = Overlay::preview(&task, root, None).await.unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    patch.checkout(root, temp.path()).unwrap();
+    assert_eq!(
+        git(temp.path(), &["show", ":prerequisite.txt"]).unwrap(),
+        "new base"
+    );
+    assert_eq!(
+        git(temp.path(), &["show", ":source.txt"]).unwrap(),
+        "worker\ntwo\nthree\nfour\nfive\nsix\nrepair"
+    );
+    assert_eq!(
+        git(worker, &["show", "HEAD:prerequisite.txt"]).unwrap(),
+        "broken"
+    );
+    patch.apply(root, &task, "main").unwrap();
+    assert_eq!(
+        git(worker, &["show", ":prerequisite.txt"]).unwrap(),
+        "new base"
+    );
+    assert_eq!(
+        git(worker, &["show", ":source.txt"]).unwrap(),
+        "worker\ntwo\nthree\nfour\nfive\nsix\nseven"
+    );
+    assert_eq!(
+        git(worker, &["show", &format!("{}:proof.txt", patch.backup())]).unwrap(),
+        "retained"
+    );
+    assert_eq!(
+        crate::git::worktree_content_tree(worker).unwrap(),
+        patch.tree()
+    );
+}
+
+struct Resolve(bool);
+#[async_trait::async_trait]
+impl ConflictResolver for Resolve {
+    async fn resolve(&self, path: &Path, stage: &str, paths: &[String]) -> Result<()> {
+        assert_eq!(stage, "handoff");
+        assert_eq!(paths, ["source.txt"]);
+        assert!(std::fs::read_to_string(path.join("source.txt"))
+            .unwrap()
+            .contains("<<<<<<<"));
+        std::fs::write(path.join("source.txt"), "combined").unwrap();
+        if self.0 {
+            std::fs::write(path.join("unrelated"), "bad").unwrap();
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn only_scoped_resolution_can_reach_worker() {
+    let (tmp, task) = fixture();
+    let root = tmp.path();
+    let worker = Path::new(task.worktree_path().unwrap());
+    std::fs::write(worker.join("source.txt"), "local").unwrap();
+    std::fs::write(root.join("source.txt"), "other").unwrap();
+    git(root, &["add", "source.txt"]).unwrap();
+    assert!(Overlay::preview(&task, root, Some(&Resolve(true)))
+        .await
+        .is_err());
+    let patch = Overlay::preview(&task, root, Some(&Resolve(false)))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(worker.join("source.txt")).unwrap(),
+        "local"
+    );
+    patch.apply(root, &task, "main").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(worker.join("source.txt")).unwrap(),
+        "combined"
     );
 }

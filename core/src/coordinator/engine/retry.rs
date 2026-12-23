@@ -154,7 +154,7 @@ pub(super) fn resolve_retry_strategy(
                     outcome: BlockOutcome::RetryBudgetExhausted {
                         completion_kind,
                         tool_error: Box::new(None),
-                        attempts: task.task_runtime.retries_count(),
+                        retries: task.task_runtime.retries_count(),
                     },
                 };
             }

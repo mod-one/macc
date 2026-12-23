@@ -286,3 +286,41 @@ mod settings;
 
 #[path = "supervisor_handoff.rs"]
 mod handoff;
+
+#[test]
+fn autonomous_candidate_rechecks_advanced_reference_without_another_source_round() {
+    let tmp = fixture(false);
+    let root = tmp.path();
+    edit_config(
+        root,
+        "    tool: fake\n",
+        "    tool: fake\n    auto_restart: false\n",
+    );
+    std::fs::write(root.join("defect.txt"), "operator edit\n").unwrap();
+    let first = start(root);
+    let deferred = settled(root, "integration_deferred");
+    drop(first);
+    let old = deferred["intervention"]["commit"].as_str().unwrap();
+    git(root, &["restore", "--", "defect.txt"]);
+    std::fs::write(root.join("parallel.txt"), "separate delivery").unwrap();
+    git(root, &["add", "parallel.txt"]);
+    git(root, &["commit", "-qm", "advance reference"]);
+    let second = start(root);
+    let result = settled(root, "repair_integrated");
+    assert_eq!(result["intervention"]["repair_rounds"], 0);
+    assert_eq!(
+        result["technical_recovery"]["reference"]["kind"],
+        "application"
+    );
+    assert_ne!(result["intervention"]["commit"], old);
+    assert_eq!(git_out(root, &["show", "HEAD:defect.txt"]), "fixed");
+    assert_eq!(
+        git_out(root, &["show", "HEAD:parallel.txt"]),
+        "separate delivery"
+    );
+    let dir = Path::new(result["intervention"]["log_dir"].as_str().unwrap());
+    assert!(dir.join("superseded-candidate.json").exists());
+    assert!(dir.join("verification-round-0-prompt.txt").exists());
+    assert!(!dir.join("repair-prompt.txt").exists());
+    drop(second);
+}

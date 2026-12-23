@@ -1292,7 +1292,7 @@ pub(super) enum BlockOutcome {
     RetryBudgetExhausted {
         completion_kind: PerformerCompletionKind,
         tool_error: Box<Option<ToolError>>,
-        attempts: usize,
+        retries: usize,
     },
     /// A semantically terminal performer report. Unlike retry exhaustion this
     /// does not imply malfunction and consumes no additional dispatch.
@@ -4783,6 +4783,11 @@ mod tests {
             .unwrap_or_default();
         assert!(detail.contains("ai/codex/worker-01"), "got: {detail}");
         assert!(detail.contains("retry budget exhausted"), "got: {detail}");
+
+        assert!(
+            detail.contains("attempts=2 (initial=1, retries=1)"),
+            "got: {detail}"
+        );
 
         // Worktree stays attached: the commits are still there to recover.
         assert_eq!(task_val["worktree"]["branch"], "ai/codex/worker-01");

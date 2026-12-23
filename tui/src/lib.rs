@@ -1217,9 +1217,14 @@ fn render_watch_screen(f: &mut Frame, state: &AppState, area: Rect) {
         banner_lines.push(format!("⚠ COORDINATOR PAUSED — {pause_reason}"));
     }
     if let Some(note) = supervisor {
-        banner_lines.push(format!("{}: {}", note.heading(), note.diagnosis));
-        banner_lines.extend(note.outcome.iter().cloned());
-        banner_lines.extend(note.next_action.iter().cloned());
+        if let Some(lines) = supervisor::escalation(note, area.width.into()) {
+            banner_lines.push(note.heading());
+            banner_lines.extend(lines);
+        } else {
+            banner_lines.push(format!("{}: {}", note.heading(), note.diagnosis));
+            banner_lines.extend(note.outcome.iter().cloned());
+            banner_lines.extend(note.next_action.iter().cloned());
+        }
     }
     let content_area = if banner_lines.is_empty() {
         area
@@ -1833,6 +1838,20 @@ fn render_coordinator_pause_overlay(f: &mut Frame, state: &AppState) {
     let height = if supervisor.is_some() { 76 } else { 45 };
     let area = ui::centered_rect(75, height, ui::content_area(f.size()));
     f.render_widget(Clear, area);
+    if let Some((note, lines)) = supervisor.and_then(|n| {
+        supervisor::escalation(n, area.width.saturating_sub(2).into()).map(|l| (n, l))
+    }) {
+        let popup = Paragraph::new(lines.join("\n\n"))
+            .block(
+                Block::default()
+                    .title(note.heading())
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(crate::ui::theme().warn)),
+            )
+            .wrap(Wrap { trim: true });
+        f.render_widget(popup, area);
+        return;
+    }
     let diagnostic_label = summary.and_then(|s|s.diagnostic_delivery.as_ref()).map(|_| "Diagnostic report complete · feature changes requested · external verification pending\n").unwrap_or("");
     let message = state
         .coordinator_pause_error

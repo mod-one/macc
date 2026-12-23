@@ -185,7 +185,13 @@ pub fn context(
     Ok(context)
 }
 
-pub fn ready(pending: &mut Pending, context: Value, now: i64, max_attempts: u32) -> bool {
+pub fn ready(
+    root: &std::path::Path,
+    pending: &mut Pending,
+    context: Value,
+    now: i64,
+    max_attempts: u32,
+) -> bool {
     // A known human gate cannot be repaired by unrelated Git/runtime activity.
     if pending.status == "waiting"
         && pending
@@ -201,24 +207,15 @@ pub fn ready(pending: &mut Pending, context: Value, now: i64, max_attempts: u32)
         return false;
     }
     if pending.context != context {
-        // A settings-only change supplies missing checks or enables a phase;
-        // it does not invalidate the source diagnosis or spend another AI call.
-        let mut previous_evidence = pending.context.clone();
-        let mut next_evidence = context.clone();
-        if let Some(v) = previous_evidence.as_object_mut() {
-            v.remove("supervisor");
-        }
-        if let Some(v) = next_evidence.as_object_mut() {
-            v.remove("supervisor");
-        }
-        let diagnosis = if previous_evidence == next_evidence {
-            pending
-                .diagnosis
-                .clone()
-                .filter(|d| d.repairable && !d.requires_human && !d.restart_only)
-        } else {
-            None
-        };
+        let diagnosis =
+            if super::workspace::advance::same_evidence(root, &pending.context, &context) {
+                pending
+                    .diagnosis
+                    .clone()
+                    .filter(|d| d.repairable && !d.requires_human && !d.restart_only)
+            } else {
+                None
+            };
         let changed_fields: std::collections::BTreeSet<_> = pending
             .context
             .as_object()
@@ -417,7 +414,11 @@ pub fn next_action(pending: &Pending, report: &Intervention, max_attempts: u32) 
     }
     let human = report.diagnosis.as_ref().is_some_and(|d| d.requires_human)
         || report.detail.contains(super::repair::HUMAN_DECISION);
-    let action = if report
+    let action = if report.detail.contains("MACC-REPAIR-CONFLICT") {
+        format!("Inspect the conflicting paths and recovery refs above. Resolve the outstanding conflict in the owning worktree, preserve the other edits, then run `{RETRY}`.")
+    } else if report.detail.contains("Reconciliation deferred") {
+        format!("Check reconciliation.json, branch ownership and the retained index. Retry with `{RETRY}` once the reference and worktrees are stable.")
+    } else if report
         .detail
         .contains(super::repair::VALIDATION_INDETERMINATE)
     {
@@ -579,26 +580,28 @@ mod tests {
     }
 
     #[test]
-    fn settings_only_changes_reuse_diagnosis_but_source_changes_invalidate_it() {
+    fn only_operational_settings_reuse_diagnosis() {
         let diagnosis: Diagnosis =
             serde_json::from_value(json!({"summary":"missing API", "repairable":true})).unwrap();
         let mut p = Pending {
-            context: json!({"head":"a", "supervisor":{"tests_enabled":true}}),
+            context: json!({"head":"a", "supervisor":{"max_repair_rounds":3}}),
             diagnosis: Some(diagnosis),
             status: "waiting".into(),
             attempts: 3,
             ..Default::default()
         };
         assert!(ready(
+            std::path::Path::new("."),
             &mut p,
-            json!({"head":"a", "supervisor":{"tests_enabled":false}}),
+            json!({"head":"a", "supervisor":{"max_repair_rounds":10}}),
             10,
             3
         ));
         assert_eq!(p.diagnosis.as_ref().unwrap().summary, "missing API");
         assert!(ready(
+            std::path::Path::new("."),
             &mut p,
-            json!({"head":"b", "supervisor":{"tests_enabled":false}}),
+            json!({"head":"a", "supervisor":{"tests_enabled":false}}),
             10,
             3
         ));
@@ -639,12 +642,31 @@ mod tests {
             attempts: 1,
             ..Default::default()
         };
-        assert!(!ready(&mut record, ctx.clone(), 99, 3));
+        assert!(!ready(
+            std::path::Path::new("."),
+            &mut record,
+            ctx.clone(),
+            99,
+            3
+        ));
         record = serde_json::from_value(serde_json::to_value(record).unwrap()).unwrap();
-        assert!(ready(&mut record, ctx.clone(), 100, 3));
-        record.status = "waiting".into();
-        assert!(!ready(&mut record, ctx.clone(), 200, 3));
         assert!(ready(
+            std::path::Path::new("."),
+            &mut record,
+            ctx.clone(),
+            100,
+            3
+        ));
+        record.status = "waiting".into();
+        assert!(!ready(
+            std::path::Path::new("."),
+            &mut record,
+            ctx.clone(),
+            200,
+            3
+        ));
+        assert!(ready(
+            std::path::Path::new("."),
             &mut record,
             json!({"head":"a","available":true}),
             200,
@@ -672,8 +694,20 @@ mod tests {
             status: "retrying".into(),
             ..Default::default()
         };
-        assert!(!ready(&mut p, json!("old"), 100, 3));
-        assert!(ready(&mut p, json!("new"), 100, 3));
+        assert!(!ready(
+            std::path::Path::new("."),
+            &mut p,
+            json!("old"),
+            100,
+            3
+        ));
+        assert!(ready(
+            std::path::Path::new("."),
+            &mut p,
+            json!("new"),
+            100,
+            3
+        ));
     }
 }
 
@@ -775,10 +809,22 @@ mod human_wait_tests {
         let mut context = record.context.clone();
         context["head"] = json!("b");
         context["availability"] = json!(true);
-        assert!(!ready(&mut record, context.clone(), 100, 3));
+        assert!(!ready(
+            std::path::Path::new("."),
+            &mut record,
+            context.clone(),
+            100,
+            3
+        ));
         context["decision_gates"][0]["version"] = json!(2);
         context["decision_gates"][0]["status"] = json!("resolved");
-        assert!(ready(&mut record, context, 101, 3));
+        assert!(ready(
+            std::path::Path::new("."),
+            &mut record,
+            context,
+            101,
+            3
+        ));
         assert_eq!(record.trigger["reason"], "evidence_changed");
         assert!(record.trigger["changed_fields"]
             .as_array()

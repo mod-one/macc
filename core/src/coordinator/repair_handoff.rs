@@ -3,7 +3,11 @@ use crate::coordinator::model::Task;
 use crate::{MaccError, Result};
 use std::path::Path;
 
+mod advance;
+mod merge;
 mod overlay;
+pub use advance::Advance;
+pub use merge::ConflictResolver;
 pub use overlay::Overlay;
 
 pub const CANDIDATE_KEY: &str = "verified_repair_candidate";
@@ -133,30 +137,7 @@ fn reconcile_inner(
     }
     let tree = crate::git::worktree_content_tree(path)?;
     let index_tree = git(path, &["write-tree"])?;
-    // Dated by HEAD, not by the clock: identical retained work always yields
-    // the same backup commits, so a repeated attempt reuses its backup ref
-    // instead of minting a new one.
-    let stamp = format!(
-        "{} +0000",
-        git(path, &["log", "-1", "--format=%ct", &head])?
-    );
-    let snapshot = backup_commit(
-        path,
-        &tree,
-        &head,
-        "wip: preserve retained task before prerequisite repair",
-        &stamp,
-    )?;
-    let index = backup_commit(
-        path,
-        &index_tree,
-        &head,
-        "wip: preserve retained task index",
-        &stamp,
-    )?;
-    let backup = format!("refs/macc/recovery/{snapshot}-{index}");
-    git(root, &["update-ref", &backup, &snapshot])?;
-    git(root, &["update-ref", &format!("{backup}-index"), &index])?;
+    let (snapshot, index, backup) = pin_original(path, &head, &tree, &index_tree, false)?;
     let log = root.join(".macc/log/repair-handoff");
     std::fs::create_dir_all(&log).map_err(|source| MaccError::Io {
         path: log.display().to_string(),
@@ -180,14 +161,7 @@ fn reconcile_inner(
     })?;
     super::recovery_refs::retain_for_task(root, &task.id, &backup);
     if let Some(overlay) = overlay {
-        overlay.check(&target, &tree, &index_tree)?;
-        checkout_content(path, &tree, overlay.tree(), &head, &backup, || Ok(()))?;
-        if crate::git::worktree_content_tree(path)? != overlay.tree() {
-            return Err(MaccError::Validation(format!(
-                "Worker handoff content changed; original work at {backup}"
-            )));
-        }
-        return Ok(head);
+        return overlay.install(path, reference);
     }
     if head == target {
         return Ok(target);
@@ -282,7 +256,10 @@ fn checkout_content(
             "-z",
         ],
     )?;
-    let changed = git(path, &["diff", "--name-only", "-z", tree, merged])?;
+    let changed = git(
+        path,
+        &["diff", "--name-only", "--no-renames", "-z", tree, merged],
+    )?;
     if ignored.split('\0').filter(|p| !p.is_empty()).any(|p| {
         changed
             .split('\0')
@@ -323,6 +300,40 @@ fn checkout_content(
         .and_then(|_| apply(&["read-tree", "-m", "-u", tree, merged]));
     let _ = std::fs::remove_file(&scratch);
     applied
+}
+
+/// Commits are dated by HEAD so equal input layers reuse their recovery refs.
+/// The snapshot and index both pin the original commit as their first parent.
+fn pin_original(
+    path: &Path,
+    head: &str,
+    tree: &str,
+    index_tree: &str,
+    supervisor: bool,
+) -> Result<(String, String, String)> {
+    let stamp = format!("{} +0000", git(path, &["log", "-1", "--format=%ct", head])?);
+    let snapshot = backup_commit(
+        path,
+        tree,
+        head,
+        "wip: preserve retained task before prerequisite repair",
+        &stamp,
+    )?;
+    let index = backup_commit(
+        path,
+        index_tree,
+        head,
+        "wip: preserve retained task index",
+        &stamp,
+    )?;
+    let namespace = if supervisor { "supervisor/" } else { "" };
+    let backup = format!("refs/macc/recovery/{namespace}{snapshot}-{index}");
+    git(path, &["update-ref", &backup, &snapshot])?;
+    git(path, &["update-ref", &format!("{backup}-index"), &index])?;
+    if supervisor {
+        git(path, &["update-ref", &format!("{backup}-head"), head])?;
+    }
+    Ok((snapshot, index, backup))
 }
 
 fn backup_commit(

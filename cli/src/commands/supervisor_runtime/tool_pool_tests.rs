@@ -170,12 +170,14 @@ fn waiting_for_a_tool_does_not_spend_the_attempt_budget() {
         ..Default::default()
     };
     assert!(!super::super::policy::ready(
+        std::path::Path::new("."),
         &mut pending,
         serde_json::Value::Null,
         999,
         3
     ));
     assert!(super::super::policy::ready(
+        std::path::Path::new("."),
         &mut pending,
         serde_json::Value::Null,
         1_000,

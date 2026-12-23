@@ -354,3 +354,24 @@ fn retained_worker_displays_uncommitted_work_separately() {
         "{screen}"
     );
 }
+
+#[test]
+fn current_escalation_is_visible_before_long_initial_diagnosis() {
+    let (_project, mut state) = state_with_worker_and_intervention();
+    state.coordinator_pause_error = Some("initial generic failure".into());
+    let mut pause = state.coordinator_run_summary.clone().unwrap();
+    pause.supervisor = Some(
+        serde_json::from_value(serde_json::json!({
+            "status":"escalated","diagnosis":"original details ".repeat(120),
+            "outcome":"Conflicting paths in source.txt","next_action":"Inspect the recovery refs."
+        }))
+        .unwrap(),
+    );
+    state.coordinator_pause_summary = Some(pause);
+    let screen = text(&render(&state, 110, 32));
+    assert!(
+        screen.contains("Conflicting paths in source.txt")
+            && screen.contains("Inspect the recovery refs."),
+        "{screen}"
+    );
+}

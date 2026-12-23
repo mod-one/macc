@@ -17,14 +17,14 @@ impl Preview {
         self.checkout.path()
     }
 
-    pub fn prepare(
+    pub async fn prepare(
         root: &Path,
         slot: &Path,
         report: &Intervention,
         diagnosis: &Diagnosis,
         agent: &Agent,
+        resolver: Option<&dyn macc_core::coordinator::repair_handoff::ConflictResolver>,
     ) -> Result<Option<Self>> {
-        repair_changes::stage(slot)?;
         let owners = repair_changes::overlaps(slot, &report.incident)?;
         let Some((id, path)) = owners.first() else {
             return Ok(None);
@@ -46,7 +46,7 @@ impl Preview {
             return Err(repair_changes::refusal(id, path));
         }
         candidate::checked_paths(slot)?;
-        let patch = Overlay::preview(task, slot)?;
+        let patch = Overlay::preview(task, slot, resolver).await?;
         let checkout = tempfile::tempdir().map_err(|e| super::io(root, e))?;
         let dest = checkout.path();
         patch.checkout(root, dest)?;

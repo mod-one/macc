@@ -72,10 +72,18 @@ pub(super) fn overlaps(worktree: &Path, incident: &Incident) -> Result<Vec<(Stri
     .filter(|p| !p.is_empty())
     .map(str::to_owned)
     .collect();
+    let reference = git(worktree, &["rev-parse", "HEAD"])?;
     for task in &incident.tasks {
         let Some(worker) = task.worktree_path().map(Path::new).filter(|p| p.exists()) else {
             continue;
         };
+        // The worker can have committed its partial implementation before
+        // returning an error. Reference-only changes do not belong to it.
+        let base = git(worker, &["merge-base", "HEAD", &reference])?;
+        let committed = git(
+            worker,
+            &["diff", &base, "HEAD", "--no-renames", "--name-only", "-z"],
+        )?;
         let changed = git(
             worker,
             &["diff", "HEAD", "--no-renames", "--name-only", "-z"],
@@ -90,6 +98,7 @@ pub(super) fn overlaps(worktree: &Path, incident: &Incident) -> Result<Vec<(Stri
         )?;
         if let Some(path) = changed
             .split('\0')
+            .chain(committed.split('\0'))
             .chain(indexed.split('\0'))
             .chain(new.split('\0'))
             .find(|p| staged.contains(*p))

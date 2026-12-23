@@ -92,9 +92,18 @@ pub(super) async fn intervene(
         report.diagnosis = Some(diagnosis);
         return Err(MaccError::Validation(detail));
     }
-    if let Some(candidate) = Candidate::for_incident(&paths.root, &report.incident)? {
-        return deliver(paths, canonical, report, &progress, lock, candidate).await;
-    }
+    let candidate = match Candidate::for_incident(&paths.root, &report.incident)? {
+        Some(saved) => {
+            let target =
+                super::workspace::target(&paths.root, canonical.automation.coordinator.as_ref())?;
+            if !saved.can_replay(&paths.root, &target, config)? {
+                return deliver(paths, canonical, report, &progress, lock, saved).await;
+            }
+            report.diagnosis = Some(saved.diagnosis.clone());
+            Some(saved)
+        }
+        None => None,
+    };
     let deferred = super::scope::separate(&mut report.incident);
     if !deferred.is_empty() {
         write_json(
@@ -302,6 +311,42 @@ pub(super) async fn intervene(
     report.effort = (!agent.effort.is_empty()).then(|| agent.effort.clone());
     let target = super::workspace::target(&paths.root, canonical.automation.coordinator.as_ref())?;
     report.target_branch = target.branch.clone();
+    use super::workspace::advance::{Change, Resolver};
+    let resolver = Resolver::new(&agent, &progress, 0);
+    if let Some(saved) = candidate.as_ref() {
+        if !saved.can_replay(&paths.root, &target, config)? {
+            return Err(MaccError::Validation(
+                "Reconciliation deferred: candidate or reference changed".into(),
+            ));
+        }
+    }
+    if let Some(change) = super::workspace::advance::replay(
+        &paths.root,
+        &report.incident.id,
+        &target,
+        dir,
+        resolver.as_ref().map(|r| r as _),
+    )
+    .await?
+    {
+        if let Some(saved) = candidate.as_ref() {
+            saved.archive_for_revalidation(&paths.root, dir)?;
+        }
+        if change != Change::Administrative {
+            report.diagnosis = None;
+        }
+        progress.step(
+            report,
+            format!(
+                "Retained repair reconciled ({change:?}). Revalidating on {}",
+                target.base
+            ),
+        )?;
+    } else if candidate.is_some() {
+        return Err(MaccError::Validation(
+            "Reconciliation deferred: retained candidate slot was not available".into(),
+        ));
+    }
     let worktree = super::workspace::prepare(
         &paths.root,
         &report.incident.id,
@@ -440,7 +485,11 @@ pub(super) async fn intervene(
     }
     report.validation = repair::validation_commands(&paths.root, config)?;
     let scope = super::candidate::Scope::capture(&paths.root, &diagnosis.task_ids)?;
-    let verified = repair::fix(&agent, &progress, &worktree, &diagnosis, report).await?;
+    let revalidate = candidate
+        .as_ref()
+        .is_some_and(|c| c.diagnosis.task_ids == diagnosis.task_ids && c.worktree == worktree);
+    let verified =
+        repair::fix(&agent, &progress, &worktree, &diagnosis, report, revalidate).await?;
     let proof = verified.proof;
     if let Some(patch) = verified.patch {
         ensure_not_stopped(paths)?;
@@ -460,7 +509,7 @@ pub(super) async fn intervene(
         let id = task.id.clone();
         write_json(
             &dir.join("worker-patch.json"),
-            &json!({"task":id,"integrated_tree":patch.tree(),"proof":proof,"feature_accepted":false}),
+            &json!({"task":id,"backup":patch.backup(),"integrated_tree":patch.tree(),"proof":proof,"feature_accepted":false}),
         )?;
         macc_core::service::coordinator_workflow::resume_worker_patch(
             paths,

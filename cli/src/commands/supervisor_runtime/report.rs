@@ -102,6 +102,22 @@ pub(super) fn write_report(
         .unwrap_or_default();
     let mut value = json!({"timestamp":chrono::Utc::now().to_rfc3339(),"analysis_window_seconds":config.log_analysis_window_seconds,
         "health":{"status":if report.status == "recovered" {"healthy"} else {"degraded"},"reasons":[report.status.clone()]},"findings":[],"recommendations":[],"actions_taken":[],"suggested_code_changes":[],"improvement_hints":hints,"phase_policy":{"repair_enabled":config.repair_enabled,"tests_enabled":config.tests_enabled,"ai_verification_enabled":config.ai_verification_enabled,"auto_restart":config.auto_restart},"intervention":report});
+    let count = |prefix: &str, suffix: &str| {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with(prefix) && name.ends_with(suffix)
+            })
+            .count()
+    };
+    let replay = std::fs::read(dir.join("reconciliation.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    value["technical_recovery"] = json!({"reference":replay,"conflict_attempts":count("reconcile-","-prompt.txt"),"protocol_attempts":count("","-protocol-prompt.txt")});
     if let Ok(bytes) = std::fs::read(dir.join("agent-status.json")) {
         if let Ok(activity) = serde_json::from_slice::<serde_json::Value>(&bytes) {
             value["agent_activity"] = activity;

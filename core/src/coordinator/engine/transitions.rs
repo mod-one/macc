@@ -425,7 +425,7 @@ pub(super) fn apply_state_transitions(
             BlockOutcome::RetryBudgetExhausted {
                 completion_kind,
                 tool_error,
-                attempts,
+                retries,
             } => {
                 // Preserve committed work for error-with-changes so the operator
                 // can recover it. A failure without changes has no worktree state
@@ -445,22 +445,17 @@ pub(super) fn apply_state_transitions(
                 runtime.set_status(RuntimeStatus::Failed);
                 runtime.current_phase = None;
                 runtime.pid = None;
-                let detail = if *completion_kind == PerformerCompletionKind::ErrorWithoutChanges {
-                    format!(
-                        "{} (retry budget exhausted after {} attempt(s))",
-                        described, attempts
-                    )
+                let retained = if *completion_kind == PerformerCompletionKind::ErrorWithoutChanges {
+                    String::new()
                 } else if branch.is_empty() {
-                    format!(
-                        "{} (retry budget exhausted after {} attempt(s) in the same worktree)",
-                        described, attempts
-                    )
+                    ", in the same worktree".to_string()
                 } else {
-                    format!(
-                        "{} (retry budget exhausted after {} attempt(s); work is retained on branch {})",
-                        described, attempts, branch
-                    )
+                    format!(", work is retained on branch {branch}")
                 };
+                let detail = format!(
+                    "{described} (retry budget exhausted, attempts={} (initial=1, retries={retries}){retained})",
+                    retries.saturating_add(1)
+                );
                 runtime.set_last_error_details("E902", "coordinator", detail.clone());
                 runtime.last_error = Some(detail.clone());
                 task.tool = None;

@@ -156,8 +156,18 @@ per attempt. Each invocation uses `intervention_timeout_seconds`. Later rounds
 write `repair-round-N-*` and `verification-round-N-*` logs. Validation evidence
 from earlier rounds is retained under `round-N/`.
 
+The verifier is asked to collect all reproducible findings on its first pass.
+The incident log keeps the last rejection in `last-defect.json`, including
+findings from temporary checkouts. If a technical interruption leaves
+`pending-validation.json` and the same repair source, MACC retries validation
+before requesting another edit. The report separates source rounds from
+reference reconciliation, conflict resolution and protocol correction.
+
 After verification MACC pins the exact Git commit and records a candidate
-receipt for the incident. Subsequent attempts reuse that commit.
+receipt for the incident. An unpublished autonomous candidate on an older
+base can be replayed and revalidated when the reference advances. This
+technical pass uses zero new source rounds unless it exposes a defect.
+Published repairs and decision-bound candidates retain their exact commit.
 
 - `awaiting_approval` identifies the decision that must authorize publication.
   When decision management is enabled, the project policy applies to the exact
@@ -363,14 +373,35 @@ by incident workers. A separate handoff handles compatible edits for one worker.
 Task completion requires the task's own acceptance evidence and delivery metadata.
 A supervisor commit or private WIP snapshot never certifies task delivery.
 
+### When the reference advances
+
+MACC checks the incident marker, branch ownership and ancestry before replay.
+It records the old and new tips, change category, status and recovery ref in
+`reconciliation.json` in the intervention log. The ref stores the complete
+non-ignored contents, its `-index` companion stores the index and `-head`
+points at the previous supervisor commit. Inspect with `git show <ref>:<path>`
+or list backups with `git for-each-ref refs/macc/recovery/`.
+
+Only changes to repair and restart limits, watchdog and analysis intervals,
+or intervention timeout can count as administrative settings. Source and
+acceptance changes require a fresh diagnosis. A receipted copy of the runner
+configuration is excluded from the private merge inputs after backup.
+
+With repair and validation enabled, the supervisor may resolve text conflicts
+in a disposable checkout. MACC imports only the conflicting paths and checks
+for leftover conflict markers. Protected paths, binary conflicts, rewritten
+history and concurrent changes require inspection. The TUI shows the current
+reason and action before the original diagnosis.
+
 ### Returning a correction to a worker
 
 For a blocked dev attempt with E902 and `error_with_changes`, MACC checks the
 supervisor patch against retained tracked, staged and untracked paths. A single
-eligible owner on the same base can receive the complete patch. MACC builds a
-three-way merge in Git and checks out the result in a temporary directory.
+eligible owner can receive the complete patch. MACC brings the supervisor and
+worker snapshots onto the same reference using Git three-way merges. It checks
+out the combined result in a temporary directory.
 Configured validation commands and independent verification run there. At least
-one validation method must be enabled. Conflicts, multiple owners, changed state,
+one validation method must be enabled. Unresolved conflicts, multiple owners, changed state,
 governed prerequisites and failed checks prevent transfer.
 
 After validation MACC rechecks ownership, the reference, HEAD, index and content.

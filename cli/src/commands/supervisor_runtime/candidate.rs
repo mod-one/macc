@@ -208,6 +208,53 @@ impl Candidate {
         Ok(candidate)
     }
 
+    /// Rebuild only autonomous candidates. Never transfer an approval, decision
+    /// binding or publication receipt onto a new commit.
+    pub fn can_replay(
+        &self,
+        root: &Path,
+        target: &Target,
+        config: &macc_core::supervisor::SupervisorConfig,
+    ) -> Result<bool> {
+        if self.was_published()
+            || !self.owns_worktree()
+            || self.scope.is_some()
+            || !self.decisions.is_empty()
+            || self.branch.is_none()
+            || self.branch != target.branch
+            || self.base == target.base
+            || !config.repair_enabled
+            || !(config.tests_enabled || config.ai_verification_enabled)
+            || dm::policy(root)?.enabled
+            || !self.worktree.is_dir()
+        {
+            return Ok(false);
+        }
+        let base = git(root, &["merge-base", &target.base, &self.commit])?;
+        if base != self.base {
+            return Ok(false);
+        }
+        let tree = git(root, &["rev-parse", &format!("{}^{{tree}}", self.commit)])?;
+        Ok(self.source["index_tree"] == tree
+            && git(root, &["rev-parse", &format!("{}^", self.commit)])? == self.base
+            && git(&self.worktree, &["rev-parse", "HEAD"])? == self.commit
+            && git(&self.worktree, &["write-tree"])? == tree
+            && super::workspace::snapshot(&self.worktree)? == self.source["content_tree"])
+    }
+
+    pub fn archive_for_revalidation(&self, root: &Path, dir: &Path) -> Result<()> {
+        let path = Self::file(root, &self.incident);
+        if Self::load(root, &self.incident)?
+            .is_none_or(|saved| saved.commit != self.commit || saved.was_published())
+        {
+            return Err(MaccError::Validation(
+                "Candidate changed during reconciliation".into(),
+            ));
+        }
+        // The commit remains protected by its original private Git ref.
+        std::fs::rename(&path, dir.join("superseded-candidate.json")).map_err(|e| io(&path, e))
+    }
+
     pub fn was_published(&self) -> bool {
         self.published.is_some()
     }
