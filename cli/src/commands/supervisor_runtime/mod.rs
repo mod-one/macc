@@ -8,6 +8,7 @@ mod external_verification;
 #[cfg(test)]
 mod idempotence_tests;
 mod output_protocol_recovery;
+mod owner_wait;
 mod policy;
 mod product_findings;
 mod prompt;
@@ -473,7 +474,11 @@ async fn monitor(paths: ProjectPaths, policy: &StopPolicy) -> Result<()> {
                     }
                     ledger.last_status = report.status.clone();
                     if let Some(worktree) = report.worktree.as_ref().filter(|path| path.exists()) {
-                        let close = !candidate::pending(&report.status)
+                        let close = !report
+                            .diagnosis
+                            .as_ref()
+                            .is_some_and(|d| d.owner_wait.is_some())
+                            && !candidate::pending(&report.status)
                             && (pending.status != "retrying"
                                 || pending.attempts >= config.max_restart_attempts);
                         report.worktree_cleanup = Some(

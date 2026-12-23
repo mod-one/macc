@@ -529,6 +529,9 @@ impl Store {
         use super::store::*;
         use rusqlite::TransactionBehavior;
         let pending = self.decision(id)?;
+        if pending.is_owner_question() {
+            return Err(error("An explicit product owner answer is required"));
+        }
         if pending.request.kind == "intervention" {
             return Err(error("An inaccessible external action cannot be delegated or fabricated; record a scoped capability diagnostic"));
         }

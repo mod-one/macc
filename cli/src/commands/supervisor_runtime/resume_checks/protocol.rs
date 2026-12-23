@@ -6,6 +6,22 @@ use serde_json::Value;
 fn problems_for(response: &Response, incident: &Incident) -> Result<Vec<(String, String)>> {
     let groups = group::split(response.resume_checks.clone(), &response.diagnosis.task_ids)?;
     let mut errors = vec![];
+    let d = &response.diagnosis;
+    if groups.is_empty()
+        && d.requires_human
+        && !d.macc_repair_required
+        && d.external_prerequisites.is_empty()
+    {
+        if let [id] = d.task_ids.as_slice() {
+            if incident.tasks.iter().any(|t| {
+                t.id == *id
+                    && t.task_runtime.last_error_code.as_deref() == Some("E902")
+                    && t.task_runtime.completion_kind.as_deref() == Some("error_with_changes")
+            }) {
+                errors.push((id.clone(), "Explain the indispensable human input. Use request_owner_decision for a missing product rule and identify independent repairs. Never infer a question from unfinished acceptance work.".to_owned()));
+            }
+        }
+    }
     for (id, values) in groups {
         let task = incident
             .tasks
@@ -168,4 +184,34 @@ fn scoped_retry_preserves_other_groups_and_rejects_omitted_checks() {
     replace_invalid(&mut original,parse(serde_json::json!([{"task_id":"A","category":"external_action","classification":{"resolution":"external","verification":"manual"},"target":"service","phase":"dev","criterion":"Service available"}])),&errors,&incident).unwrap();
     assert!(problems_for(&original, &incident).unwrap().is_empty());
     assert_eq!(original.resume_checks[1]["action"], "request_resume");
+}
+
+#[test]
+fn incomplete_acceptance_gets_a_protocol_retry_for_an_exact_question() {
+    let incident: Incident = serde_json::from_value(serde_json::json!({
+        "id":"i","run_id":"r","epoch":1,"reason":"blocked","recent_events":[],
+        "tasks":[{"id":"A","state":"blocked","task_runtime":{"last_error_code":"E902","completion_kind":"error_with_changes"}}]
+    })).unwrap();
+    let parse = |checks: Value| {
+        serde_json::from_value::<Response>(serde_json::json!({
+        "summary":"Owner input and an unrelated UI defect","task_ids":["A"],"repairable":true,"requires_human":true,"resume_checks":checks
+    })).unwrap()
+    };
+    let revised = serde_json::json!([{"task_id":"A","action":"request_owner_decision","topic":"expiry",
+        "question":"Who may change expiry?","context":"Two actors are eligible","investigated":["Read the spec"],
+        "recommendation":"Keep current limits","independent_repair":{"description":"Fix input focus","paths":["src/input.ts"]}}]);
+    for initial in [
+        serde_json::json!([]),
+        serde_json::json!([{"task_id":"A","phase":"dev","category":"external_action","criterion":"Complete all acceptance","target":"delivery"}]),
+    ] {
+        let mut original = parse(initial);
+        let errors = problems_for(&original, &incident).unwrap();
+        assert_eq!(errors.len(), 1);
+        replace_invalid(&mut original, parse(revised.clone()), &errors, &incident).unwrap();
+        assert!(problems_for(&original, &incident).unwrap().is_empty());
+        assert_eq!(original.resume_checks, revised);
+    }
+    let mut invalid = revised;
+    invalid[0]["independent_repair"]["paths"] = serde_json::json!(["../escape"]);
+    assert_eq!(problems_for(&parse(invalid), &incident).unwrap().len(), 1);
 }

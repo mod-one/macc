@@ -192,6 +192,25 @@ pub fn ready(
     now: i64,
     max_attempts: u32,
 ) -> bool {
+    // Registering the question changes the gate ledger during this attempt.
+    // Wait for that exact version to change instead of rediagnosing our own write.
+    if pending.status == "waiting"
+        && pending
+            .diagnosis
+            .as_ref()
+            .and_then(|d| d.owner_wait.as_ref())
+            .is_some_and(|wait| {
+                context["decision_gates"].as_array().is_some_and(|gates| {
+                    gates.iter().any(|g| {
+                        g["id"] == wait.decision.id
+                            && g["version"] == wait.decision.version
+                            && g["status"] == "pending_human"
+                    })
+                })
+            })
+    {
+        return false;
+    }
     // A known human gate cannot be repaired by unrelated Git/runtime activity.
     if pending.status == "waiting"
         && pending
@@ -370,6 +389,13 @@ pub fn next_action(pending: &Pending, report: &Intervention, max_attempts: u32) 
     }
     if report.status == super::tool_pool::WAITING_TOOL {
         return Some("No action needed: the supervisor retries when a tool is available (see detail). Add another tool to `tools.enabled` to give it a fallback.".into());
+    }
+    if let Some(wait) = report
+        .diagnosis
+        .as_ref()
+        .and_then(|d| d.owner_wait.as_ref())
+    {
+        return Some(format!("Answer the exact product question in {}. The worker remains blocked until the decision is reconciled. Retained work requires full validation.", wait.message()));
     }
     if report.status == "waiting_condition" {
         return Some("MACC rechecks technical conditions automatically. With automatic restart enabled, each verified task resumes its retained phase. Otherwise run `macc coordinator run` when ready.".into());
@@ -769,7 +795,9 @@ pub fn restore_previous(
         return None;
     }
     let mut diagnosis = report.diagnosis?;
-    if diagnosis.repairable && !diagnosis.requires_human {
+    if super::owner_wait::refresh(&diagnosis, incident)
+        || (diagnosis.repairable && !diagnosis.requires_human)
+    {
         return None;
     }
     enrich(&mut diagnosis, incident, now);

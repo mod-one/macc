@@ -53,6 +53,7 @@ pub(super) fn recorded_wait(
             conditions.join("; ")
         ),
         task_ids: ids.keys().cloned().collect(),
+        owner_wait: None,
         resume_check_ids: ids,
         repairable: false,
         requires_human: false,
@@ -134,6 +135,7 @@ pub(super) fn read_response(
     // Issued packet IDs are MACC authority, not model-authored instructions.
     if let Some(object) = value.as_object_mut() {
         object.remove("resume_check_ids");
+        object.remove("owner_wait");
     }
     let mut diagnosis: Diagnosis = serde_json::from_value(value.clone()).map_err(|e| {
         MaccError::Validation(format!(
@@ -166,12 +168,14 @@ impl Response {
             resume_checks,
         } = self;
         diagnosis.resume_check_ids.clear();
+        diagnosis.owner_wait = None;
         scope_diagnosis(&mut diagnosis, incident);
         let groups = group::split(resume_checks, &diagnosis.task_ids)?;
         if groups.is_empty() {
             return Ok(diagnosis);
         }
         let mut accepted = Vec::new();
+        let mut questions = Vec::new();
         let mut rejected = std::collections::BTreeSet::new();
         for (id, group) in groups {
             let task = incident
@@ -180,7 +184,8 @@ impl Response {
                 .find(|t| t.id == id)
                 .expect("scoped diagnosis");
             match group::register(bindings, root, config, task, group) {
-                Ok(entries) => accepted.extend(entries),
+                Ok(group::Registered::Checks(entries)) => accepted.extend(entries),
+                Ok(group::Registered::Owner(wait)) => questions.push(wait),
                 Err(error) => {
                     diagnosis
                         .summary
@@ -197,9 +202,7 @@ impl Response {
                 return Err(MaccError::Validation(diagnosis.summary));
             }
         }
-        if accepted.is_empty() {
-            return Ok(diagnosis);
-        }
+        questions.retain(|q| diagnosis.task_ids.contains(&q.task_id));
         let (resume_checks, ids): (Vec<_>, Vec<_>) = accepted.into_iter().unzip();
         // Do not wait for an operator restart after a successful diagnosis.
         if resume_checks
@@ -212,7 +215,12 @@ impl Response {
                 tracing::warn!(%error,"Deferred newly registered resume checks");
             }
         }
-        route_registered(&mut diagnosis, incident, &resume_checks, ids);
+        if !resume_checks.is_empty() {
+            route_registered(&mut diagnosis, incident, &resume_checks, ids);
+        }
+        if !questions.is_empty() {
+            super::owner_wait::route(&mut diagnosis, questions, incident);
+        }
         Ok(diagnosis)
     }
 }

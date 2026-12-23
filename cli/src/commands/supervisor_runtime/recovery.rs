@@ -89,6 +89,15 @@ pub(super) async fn intervene(
         report.diagnosis = Some(diagnosis);
         return Err(MaccError::Validation(detail));
     }
+    // A previous decision or a legacy passive delivery wait cannot authorize
+    // reuse of the previous repair scope after an operator response or upgrade.
+    if report
+        .diagnosis
+        .as_ref()
+        .is_some_and(|d| super::owner_wait::refresh(d, &report.incident))
+    {
+        report.diagnosis = None;
+    }
     let candidate = match Candidate::for_incident(&paths.root, &report.incident)? {
         Some(saved) => {
             let target =
@@ -101,7 +110,8 @@ pub(super) async fn intervene(
         }
         None => None,
     };
-    let deferred = super::scope::separate(&mut report.incident);
+    let owners = super::owner_wait::pending_roots(&paths.root, &report.incident)?;
+    let deferred = super::scope::separate(&mut report.incident, owners);
     if !deferred.is_empty() {
         write_json(
             &dir.join("deferred-roots.json"),
@@ -187,6 +197,12 @@ pub(super) async fn intervene(
     if let Some(diagnosis) =
         super::external_verification::pending_diagnosis(&paths.root, &report.incident)?
     {
+        if diagnosis.owner_wait.is_some() {
+            report.status = "waiting_condition".into();
+            report.detail = diagnosis.summary.clone();
+            report.diagnosis = Some(diagnosis);
+            return Ok(());
+        }
         let detail = format!(
             "{} {}",
             diagnosis.summary,
@@ -248,7 +264,7 @@ pub(super) async fn intervene(
             super::checkpoint_recovery::preview(paths, &report.incident, dir)
         };
         if let Err(error) = &checkpoint_recovery {
-            report.diagnosis = Some(repair::Diagnosis {resume_check_ids:Default::default(),
+            report.diagnosis = Some(repair::Diagnosis {owner_wait: None, resume_check_ids:Default::default(),
                 summary: format!("MACC-CHECKPOINT-CONTEXT-DRIFT: retained checkpoint recovery was refused: {error}"),
                 repairable: false, requires_human: true, restart_only: false,
                 task_ids: report.incident.tasks.iter().filter(|t| incident::repair_candidate(t)).map(|t|t.id.clone()).collect(),
@@ -262,6 +278,7 @@ pub(super) async fn intervene(
             if !restart_allowed {
                 let message = format!("{}: native checkpoint recovery validated, but the restart budget for this unchanged work and decision binding is exhausted. Evidence: checkpoint-recovery.json. No checkpoint was reconciled and retained work is preserved; inspect the recurring refresh before explicitly retrying.", super::checkpoint_recovery::RESTART_LIMIT);
                 report.diagnosis = Some(repair::Diagnosis {
+                    owner_wait: None,
                     resume_check_ids: Default::default(),
                     summary: message.clone(),
                     repairable: false,
@@ -411,6 +428,9 @@ pub(super) async fn intervene(
         return Ok(());
     }
     super::product_findings::ensure_application_repair(&diagnosis)?;
+    if diagnosis.owner_wait.is_some() {
+        return super::owner_wait::handle(&agent, &progress, &worktree, &diagnosis, report).await;
+    }
     if diagnosis.restart_only && !diagnosis.requires_human {
         if !config.auto_restart {
             return Err(MaccError::Validation(

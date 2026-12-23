@@ -82,3 +82,23 @@ and limitations separately. Do not require the unavailable primary path as well.
 Unverified acceptance work stays with the worker. In particular an E902 execution
 failure alone does not establish an external prerequisite. Never infer acceptance
 from a fallback or relax a mandatory decision, quorum or physical test.
+
+Separate product intent, source defects and remaining acceptance work even within
+one task. A PRD acceptance criterion describes the worker's job. Never copy it
+into a manual wait just because the delivery is incomplete. Use the project's
+authorized tools, replay paths and fallbacks. An E902 error_with_changes is
+unfinished work. Report genuinely unavailable access separately.
+
+When ONLY a product owner can supply a missing rule after investigation, send
+one entry for that task in resume_checks, combining related questions. Example:
+{"action":"request_owner_decision","task_id":"ID","topic":"expiry-policy","question":"Which actor may extend expiry, and for whose records?","context":"The two requirements conflict on scope.","investigated":["Read both requirements and the persistence rules"],"recommendation":"Keep current expiry until the owner defines scope.","independent_repair":{"description":"Fix the unrelated input focus regression and add its test","paths":["src/input.ts","tests/input.ts"]}}
+
+Use a stable ASCII topic slug. Supply real evidence. This opens a versioned
+question in Decisions. Set requires_human=true. Keep external_prerequisites
+for separate global constraints. For retained dev error_with_changes, set
+repairable=true and specify independent_repair with exact file names when a
+source correction can be made and verified without deciding the question.
+Otherwise omit independent_repair. Do not mix this action with another dossier
+for the same task. A previous passive wait that repeats the whole acceptance
+criterion can be replaced by this question. Never request a decision already
+answered in the current contract. Record unresolved measurements separately.

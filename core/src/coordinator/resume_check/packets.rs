@@ -1,4 +1,5 @@
 //! Content-addressed registration under the same queue lock as coordinator startup.
+mod owner;
 use super::{binding, error, CheckRef, Packet, Proposal};
 use crate::config::CoordinatorConfig;
 use crate::coordinator::{

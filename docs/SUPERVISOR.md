@@ -511,3 +511,24 @@ worktree content with a limited exception for evidence formats under the declare
 docs manifest directory. Project commands remain responsible for building the
 correct variant and covering the required interactions. A matching digest alone
 does not establish functional acceptance.
+
+## Partial repair while a product decision is pending
+
+When only the product owner can supply a missing rule, the supervisor can send
+`request_owner_decision` during diagnosis. MACC records a task clarification in
+**Inbox → Decisions**. A stable topic, task and contract identify the question
+across retries. The recommendation cannot answer it, even under `never_ask`.
+Decision management must be enabled. Existing approval, access and review gates
+retain their native workflows.
+
+For a retained development delivery with `E902` and `error_with_changes`, the
+supervisor may also identify an independent repair and list its exact files.
+With repair and independent AI verification enabled, MACC validates this scope
+in isolation and records `independent-repair.json`. Changes stay in the
+supervisor worktree. Publication, worker handoff and acceptance remain blocked.
+After the answer is reconciled, the watchdog refreshes the diagnosis against
+the current contract. The normal verification and handoff rules still apply.
+
+An older unbound manual packet that merely repeats an acceptance criterion
+can be retired when its exact recorded version still matches the failed delivery
+and the native question has been saved. This never marks the criterion passed.

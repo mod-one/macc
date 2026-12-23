@@ -1,5 +1,7 @@
 //! One task is the atomic unit. Never admit half a prerequisite set.
+use super::super::owner_wait::{IndependentRepair, Wait};
 use super::*;
+use macc_core::coordinator::decisions::OwnerQuestion;
 use macc_core::coordinator::{decisions::SupervisorResponseAction as Action, model::Task};
 use serde_json::Value;
 
@@ -28,24 +30,84 @@ pub(super) fn split(
     Ok(groups)
 }
 
+pub(super) enum Group {
+    Existing,
+    Proposals(Vec<Proposal>),
+    Owner(OwnerQuestion, Option<IndependentRepair>),
+}
+
+#[derive(Debug)]
+pub(super) enum Registered {
+    Checks(Vec<(Proposal, String)>),
+    Owner(Wait),
+}
+
 pub(super) fn register(
     bindings: &DiagnosisSnapshot,
     root: &Path,
     config: Option<&CoordinatorConfig>,
     task: &Task,
     group: Vec<Value>,
-) -> Result<Vec<(Proposal, String)>> {
+) -> Result<Registered> {
     match parse(task, group)? {
-        None => bindings.existing(root, config, task),
-        Some(proposals) => {
+        Group::Existing => bindings
+            .existing(root, config, task)
+            .map(Registered::Checks),
+        Group::Proposals(proposals) => {
             let ids = bindings.register(root, config, &proposals)?;
-            Ok(proposals.into_iter().zip(ids).collect())
+            Ok(Registered::Checks(proposals.into_iter().zip(ids).collect()))
+        }
+        Group::Owner(question, independent_repair) => {
+            let d = bindings.ask_owner(root, config, task, &question)?;
+            if d.status != "pending_human" {
+                return Err(invalid(format!(
+                    "Decision {} is already {}. Refresh the diagnosis using the recorded response.",
+                    d.id, d.status
+                )));
+            }
+            Ok(Registered::Owner(Wait {
+                task_id: task.id.clone(),
+                decision: macc_core::coordinator::decisions::DecisionRef {
+                    id: d.id,
+                    version: d.version,
+                },
+                question: d.request.question,
+                independent_repair,
+            }))
         }
     }
 }
 
 /// Parse the complete group before any registration or replay.
-pub(super) fn parse(task: &Task, group: Vec<Value>) -> Result<Option<Vec<Proposal>>> {
+pub(super) fn parse(task: &Task, group: Vec<Value>) -> Result<Group> {
+    if let [value] = group.as_slice() {
+        if value["action"] == "request_owner_decision" {
+            let mut item = value.clone();
+            let fields = item
+                .as_object_mut()
+                .ok_or_else(|| invalid("Expected a question"))?;
+            fields.remove("action");
+            let scope: Option<IndependentRepair> = fields
+                .remove("independent_repair")
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(invalid)?;
+            let question: OwnerQuestion = serde_json::from_value(item).map_err(invalid)?;
+            question.validate().map_err(invalid)?;
+            if question.task_id != task.id
+                || task.state != "blocked"
+                || task.is_human_approval_gate()
+            {
+                return Err(invalid(
+                    "Expected a stopped incident root without an approval gate",
+                ));
+            }
+            if let Some(scope) = &scope {
+                scope.validate().map_err(invalid)?;
+            }
+            return Ok(Group::Owner(question, scope));
+        }
+    }
     let count = group.len();
     let mut proposals = Vec::new();
     for mut value in group {
@@ -64,9 +126,18 @@ pub(super) fn parse(task: &Task, group: Vec<Value>) -> Result<Option<Vec<Proposa
                     "Replay takes the task ID only, and uses every registered check",
                 ));
             }
-            return Ok(None);
+            return Ok(Group::Existing);
         }
         let proposal: Proposal = serde_json::from_value(value).map_err(invalid)?;
+        if proposal.category == Category::ExternalAction
+            && proposal.decision.is_none()
+            && task.task_runtime.last_error_code.as_deref() == Some("E902")
+            && task.task_runtime.completion_kind.as_deref() == Some("error_with_changes")
+            && task.task_runtime.unmet_preconditions.is_empty()
+            && task.blocked_on_external.is_none()
+        {
+            return Err(invalid("Unfinished acceptance cannot become a manual wait. For a missing owner rule use request_owner_decision with independent_repair if possible. Report genuine inaccessible resources in external_prerequisites."));
+        }
         match action {
             None => (),
             Some(Action::ProposeResumeCheck)
@@ -98,7 +169,7 @@ pub(super) fn parse(task: &Task, group: Vec<Value>) -> Result<Option<Vec<Proposa
         }
         proposals.push(proposal);
     }
-    Ok(Some(proposals))
+    Ok(Group::Proposals(proposals))
 }
 
 #[test]

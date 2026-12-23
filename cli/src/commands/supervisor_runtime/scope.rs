@@ -22,8 +22,10 @@ pub(super) fn waiting(t: &Task) -> bool {
 
 /// Return a narrower scope only when there is something to run. A pure
 /// waiting incident still needs its own diagnosis and observation proposals.
-pub(super) fn separate(incident: &mut Incident) -> Vec<String> {
-    let mut parked = std::collections::BTreeSet::new();
+pub(super) fn separate(
+    incident: &mut Incident,
+    mut parked: std::collections::BTreeSet<String>,
+) -> Vec<String> {
     for task in &incident.tasks {
         if waiting(task) {
             parked.insert(task.id.clone());
@@ -66,7 +68,7 @@ fn separate_independent_work_only() {
         {"id":"B","state":"changes_requested"},
         {"id":"C","state":"blocked","dependencies":["A"]}
     ]})).unwrap();
-    assert_eq!(separate(&mut incident), ["A", "C"]);
+    assert_eq!(separate(&mut incident, Default::default()), ["A", "C"]);
     assert_eq!(incident.tasks.len(), 1);
     assert_eq!(incident.tasks[0].id, "B");
 }

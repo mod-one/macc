@@ -636,3 +636,166 @@ fn historical_scoped_prd_is_recovered_without_ai_with_manual_restart_policy() {
         "ROOT"
     );
 }
+
+#[test]
+fn owner_question_allows_isolated_repair_but_no_publication_or_worker_restart() {
+    use macc_core::coordinator::{decisions as dm, model::TaskWorktree};
+    let temp = fixture(false);
+    let root = temp.path();
+    let paths = ProjectPaths::from_root(root);
+    let mut cfg = macc_core::load_canonical_config(&paths.config_path).unwrap();
+    cfg.automation.supervisor.as_mut().unwrap().auto_restart = false;
+    let c = cfg.automation.coordinator.as_mut().unwrap();
+    c.prd_file = Some("prd.json".into());
+    c.decisions = Some(dm::Policy {
+        enabled: true,
+        human_question_min_risk: dm::Consultation::NeverAsk,
+        ..Default::default()
+    });
+    let c = c.clone();
+    macc_core::save_canonical_config(&paths, &cfg).unwrap();
+    std::fs::write(
+        root.join("prd.json"),
+        r#"{"tasks":[{"id":"ROOT","acceptance_criteria":["Verify all outcomes"]}]}"#,
+    )
+    .unwrap();
+    git(root, &["commit", "-qam", "Record acceptance contract"]);
+    let branch = "ai/fake/worker-01";
+    let worker = root.join(".macc/worktree/worker-01");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            branch,
+            worker.to_str().unwrap(),
+            "master",
+        ],
+    );
+    std::fs::create_dir_all(worker.join(".macc")).unwrap();
+    std::fs::write(
+        worker.join(".macc/worktree.json"),
+        json!({"id":"worker-01","slug":"worker-01","tool":"fake","base":"master","branch":branch})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(worker.join("evidence.txt"), "retained").unwrap();
+    let db = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+    let mut snapshot = db.load_snapshot().unwrap();
+    let task = &mut snapshot.registry.tasks[0];
+    task.worktree = Some(TaskWorktree {
+        worktree_path: Some(worker.display().to_string()),
+        branch: Some(branch.into()),
+        base_branch: Some("master".into()),
+        ..Default::default()
+    });
+    task.task_runtime.unmet_preconditions.clear();
+    task.task_runtime.last_error_code = Some("E902".into());
+    task.task_runtime.completion_kind = Some("error_with_changes".into());
+    task.task_runtime.last_error = Some("Unfinished acceptance".into());
+    db.save_snapshot(&snapshot).unwrap();
+    // A previous binary stored the acceptance criterion as a manual action.
+    let task = &snapshot.registry.tasks[0];
+    let bindings = macc_core::coordinator::resume_check::DiagnosisSnapshot::capture(
+        root,
+        Some(&c),
+        std::slice::from_ref(task),
+    );
+    bindings.register(root,Some(&c),&[serde_json::from_value(json!({
+        "task_id":"ROOT","category":"external_action","phase":"dev","target":"delivery","criterion":"Verify all outcomes"
+    })).unwrap()]).unwrap();
+    let script = root.join(".macc/fake-agent.sh");
+    let fake = std::fs::read_to_string(&script).unwrap();
+    let response = json!({"summary":"Owner rule and separate defect","repairable":true,"requires_human":true,"task_ids":["ROOT"],
+      "resume_checks":[{"action":"request_owner_decision","task_id":"ROOT","topic":"expiry","question":"Who can extend expiry?",
+        "context":"Scope is ambiguous","investigated":["Read both rules"],"recommendation":"Preserve limits",
+        "independent_repair":{"description":"Fix defect.txt","paths":["defect.txt"]}}]});
+    let fake=fake.replace(r#"{"summary":"defect.txt is broken; repair it","repairable":true,"task_ids":["ROOT"],"macc_findings":["Normalized logs masked the precondition"]}"#,&response.to_string());
+    let fake = fake.replace("case \"$1\" in", r#"case "$1" in
+ *"Diagnose first"*"Only the author"*) printf '%s' '{"summary":"Owner answered. Validate retained input fix.","repairable":true,"task_ids":["ROOT"]}' > .macc/supervisor-diagnosis.json ;;"#);
+    std::fs::write(script, fake).unwrap();
+    let _supervisor = start(root);
+    wait_for(|| {
+        report(root).is_some_and(|v| {
+            matches!(
+                v["intervention"]["status"].as_str(),
+                Some("waiting_condition" | "escalated" | "recovered")
+            )
+        })
+    });
+    let first = report(root).unwrap();
+    let i = &first["intervention"];
+    assert_eq!(i["status"], "waiting_condition", "{i}");
+    assert_eq!(i["repair_rounds"], 1);
+    let question = dm::pending_for_task(root, "ROOT").unwrap().unwrap();
+    assert_eq!(question.status, "pending_human");
+    assert!(i["next_action"].as_str().unwrap().contains(&question.id));
+    assert!(i["commit"].is_null() && i["restart_pid"].is_null());
+    let slot = Path::new(i["worktree"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(slot.join("defect.txt")).unwrap(),
+        "fixed\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("defect.txt")).unwrap(),
+        "broken\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worker.join("evidence.txt")).unwrap(),
+        "retained"
+    );
+    assert_eq!(
+        db.load_snapshot().unwrap().registry.tasks[0].state,
+        "blocked"
+    );
+
+    let inbox = dm::poll_snapshot(root).unwrap();
+    assert!(inbox["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["id"] == question.id && d["status"] == "pending_human"));
+    let (mut store, plan) = dm::active_plan(root).unwrap();
+    let answer = store
+        .answer_structured(
+            &question.id,
+            question.version,
+            "Only the author",
+            None,
+            "owner",
+            false,
+            &dm::policy(root).unwrap(),
+        )
+        .unwrap();
+    assert!(answer.current_owner_answer(&plan));
+    wait_for(|| {
+        report(root).is_some_and(|r| {
+            matches!(
+                r["intervention"]["status"].as_str(),
+                Some("repair_integrated" | "escalated" | "resume_pending" | "integration_deferred")
+            )
+        })
+    });
+    let after = report(root).unwrap();
+    let resumed = &after["intervention"];
+    assert_eq!(resumed["status"], "repair_integrated", "{resumed}");
+    assert_eq!(
+        std::fs::read_to_string(worker.join("defect.txt")).unwrap(),
+        "fixed\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worker.join("evidence.txt")).unwrap(),
+        "retained"
+    );
+    let decisions = store.decisions(&plan.id).unwrap();
+    // Publication has its own authority record. It must not duplicate or
+    // replace the clarification supplied by the owner.
+    let questions: Vec<_> = decisions.iter().filter(|d| d.is_owner_question()).collect();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].id, question.id);
+    assert!(questions[0].current_owner_answer(&plan));
+    assert!(decisions
+        .iter()
+        .any(|d| !d.is_owner_question() && d.status == "resolved"));
+}

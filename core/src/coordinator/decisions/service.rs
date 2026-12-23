@@ -689,7 +689,9 @@ impl Store {
         };
         let unresolved =
             !triage.report.missing_sources.is_empty() || !request.missing_facts.is_empty();
-        let automatic = request.kind != "intervention"
+        let owner_only = super::owner_question::owner_only(&request, origin);
+        let automatic = !owner_only
+            && request.kind != "intervention"
             && !unresolved
             && !requires_human_renewal
             && !expired
@@ -767,6 +769,8 @@ impl Store {
             version: 1,
             status: if expired {
                 "expired"
+            } else if owner_only {
+                "pending_human"
             } else if request.kind == "intervention" {
                 if policy.human_question_min_risk == Consultation::NeverAsk {
                     "blocked_external"
