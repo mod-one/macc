@@ -757,9 +757,6 @@ async fn restart(
     } else {
         15
     };
-    let recovery_progress = native
-        .then(|| super::restart_observation::RecoveryProgress::start(paths, &ids))
-        .flatten();
     let pid = macc_core::service::coordinator::coordinator_restart_after_intervention(
         paths,
         canonical.automation.coordinator.as_ref(),
@@ -798,7 +795,6 @@ async fn restart(
         pid,
         &ids,
         Duration::from_secs(wait_seconds),
-        recovery_progress,
     )
     .await?;
     report.status = "recovered".into();

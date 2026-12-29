@@ -763,6 +763,21 @@ fn authorized_contract_does_not_accept_post_checkpoint_worker_edits() {
     assert_eq!(displayed.job_id, response.id);
     assert_eq!(displayed.impact, dm::ResumeImpact::Worker);
     assert!(displayed.needs_review);
+    let impact = |item: &dm::ResponseResume| item.review_impact(&paths.root, &response.id);
+    assert_eq!(impact(progress).unwrap(), dm::ResumeImpact::Worker);
+    let mut stale = progress.clone();
+    stale.review_sha256 = Some("different".into());
+    assert!(impact(&stale).is_err());
+    let mut stale = progress.clone();
+    stale.origin_claim_id = Some("different".into());
+    assert!(impact(&stale).is_err());
+    assert!(progress
+        .review_impact(&paths.root, "other-response")
+        .is_err());
+    let (checkpoint, digest) = progress.review_binding().unwrap();
+    let diff =
+        crate::session_store::checkpoints::review::diff(&paths.root, checkpoint, digest).unwrap();
+    assert!(diff.contains("evidence.txt"));
     let mut other = stopped.registry.clone();
     other
         .extra
@@ -802,6 +817,10 @@ fn authorized_contract_does_not_accept_post_checkpoint_worker_edits() {
         dm::check_applied_response_launch(fixture.root.path()),
         Err(crate::MaccError::CheckpointWorktreeReview { .. })
     ));
+    assert_eq!(impact(progress).unwrap(), dm::ResumeImpact::Coordinator);
+    std::fs::write(fixture.worker.join("evidence.txt"), "changed after preview").unwrap();
+    assert!(reconcile(&paths.root, checkpoint, Some(digest)).is_err());
+    std::fs::write(fixture.worker.join("evidence.txt"), "later operator edit").unwrap();
     assert_eq!(fixture.rows(), rows);
     assert_eq!(
         std::fs::read_to_string(fixture.worker.join("evidence.txt")).unwrap(),

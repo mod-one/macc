@@ -7,8 +7,24 @@ use std::{
     path::Path,
 };
 const RECORD: &str = ".macc/persistent/generated-project-files.json";
+/// Only worktree.prd.json has an interruptible scoped publication protocol.
+/// The old owner and pending intent are persisted in the same inventory.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ScopedWrite {
+    pub task: String,
+    pub worktree: std::path::PathBuf,
+    pub old_sha256: Option<String>,
+    pub new_sha256: String,
+    pub authority_sha256: String,
+    pub reviewed: bool,
+    pub dispatch: bool,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Inventory {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scoped_write: Option<ScopedWrite>,
     #[serde(default)]
     pub files: BTreeMap<String, String>,
     #[serde(default)]
@@ -45,6 +61,16 @@ pub(crate) fn read(paths: &ProjectPaths) -> Result<Inventory> {
 pub(crate) fn save(paths: &ProjectPaths, value: &Inventory) -> Result<()> {
     crate::atomic_write(
         paths,
+        &paths.root.join(RECORD),
+        &serde_json::to_vec_pretty(value).map_err(crate::persistent::error)?,
+    )
+}
+/// The intent must reach disk before replacement. The final inventory update
+/// both advances the authorized digest and retires the intent.
+pub(crate) fn save_scoped(paths: &ProjectPaths, value: &Inventory) -> Result<()> {
+    validate_path(paths, RECORD)?;
+    crate::session_store::write(
+        &paths.root,
         &paths.root.join(RECORD),
         &serde_json::to_vec_pretty(value).map_err(crate::persistent::error)?,
     )

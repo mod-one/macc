@@ -128,16 +128,22 @@ fn contextual(state: &AppState) -> Vec<Command> {
             (k::PAGES, "Scroll details"),
             (k::ESC, "Close details"),
         ]),
-        Layer::Decision => rows(vec![
-            (k::TAB, "Next field or button"),
-            (k::BACKTAB, "Previous field or button"),
-            (k::VERTICAL, "Choose a value / action"),
-            (k::HORIZONTAL, "Choose an option"),
-            (k::ENTER, "Edit text or activate focused button"),
-            (k::HOME, "Evidence / approvals / lifecycle actions"),
-            (k::PAGES, "Scroll request details"),
-            (k::ESC, "Later — keep draft"),
-        ]),
+        Layer::Decision => {
+            let mut keys = vec![
+                (k::TAB, "Next field or button"),
+                (k::BACKTAB, "Previous field or button"),
+                (k::VERTICAL, "Choose a value / action"),
+                (k::HORIZONTAL, "Choose an option"),
+                (k::ENTER, "Edit text or activate focused button"),
+                (k::HOME, "Evidence / approvals / lifecycle actions"),
+                (k::PAGES, "Scroll request details"),
+                (k::ESC, "Later — keep draft"),
+            ];
+            if !state.decision_center.selected_reviews().is_empty() {
+                keys.insert(0, (k::ch('r'), "Review retained diff"));
+            }
+            rows(keys)
+        }
         Layer::Approval => rows(state.approval_window.as_ref().unwrap().command_bindings()),
         Layer::Finished => rows(vec![(k::ENTER, "Dismiss"), (k::ESC, "Close")]),
         Layer::CheckpointReview => rows(state.checkpoint_review.as_ref().unwrap().bindings()),

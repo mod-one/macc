@@ -64,7 +64,7 @@ adapter. Ignored build outputs are outside the implementation digest.
    A tool/configuration change or the invocation limit rotates eligible old
    transcripts, preserving lineage and all Git work. Switching back to a prior
    tool also starts a fresh transcript; transcripts are never portable.
-3. Acquire rechecks the prepared context inside the lease transaction, preventing
+3. Acquire compares the captured context inside the lease transaction, preventing
    a stale context handle from being transplanted to another task or Git state.
 4. The invocation receives the checkpoint plus its normal task/phase prompt.
    A fresh provider session must emit:
@@ -75,6 +75,21 @@ adapter. Ignored build outputs are outside the implementation digest.
 5. After provider exit, a fenced checkpoint write records current Git evidence and
    outcome before lease release. Signal cleanup stops the provider, captures an
    interrupted checkpoint where possible, and retires the transcript.
+
+Preparation, acquisition and finish reserve the task and execution worktree
+before reading file contents. The same reservation protects the source worker
+for a detached merge repair. During hashing, other tasks may publish checkpoints
+and the owner may renew its lease. O2 uses the same captured context for its
+freshness preflight. Publication rechecks the active checkpoint, authority,
+attempt, decision binding, session policy, Git references, index and file
+identities, including ignored specifications. A change discards the pending
+capture. Finish also checks the original lease token and generation again.
+
+Ownership lookups and supervisor evidence revisions use short read-only SQLite
+snapshots. They see committed evidence and cannot authorize execution. If
+checkpoint access is temporarily busy, the response stays applied and reports
+`waiting_resource`. The next launch check retries the observation. Independent
+roots remain eligible under the normal dependency rules.
 
 A decision submitted during execution must not prevent this final capture or
 the recording of the provider session ID. Both use the current lease and fencing
@@ -98,6 +113,37 @@ Device sessions include the validation contracts for the task, dependencies
 and covered tasks, plus the Android flag where applicable. When reconciliation
 writes the revised PRD it also updates the generated-file ownership record
 that dispatch checks before launch.
+
+Before replacing `worktree.prd.json`, MACC persists a `scoped_write` intent in
+the worker's `.macc/persistent/generated-project-files.json`. It binds the
+canonical worker, task, exact old and new SHA-256 digests and source PRD.
+An absent old digest denotes creation. For checkpoint recovery the authority
+also binds the checkpoint, claim, execution fingerprint and applicable approval
+receipt. The old digest stays authoritative until a single inventory update
+records the new digest and retires the intent.
+
+After interruption, preview validates the current authority and reports
+`scoped_publication_pending` without changing the inventory. Apply can finish
+from the exact old bytes or finalize ownership of the exact replacement.
+An unrelated edit, lost provenance, changed claim or withdrawn approval
+requires reconciliation. Even equivalent JSON with different bytes cannot
+establish ownership. A contract written before this protocol and missing
+its matching inventory cannot be automatically adopted.
+
+Concurrent launch and supervisor previews disable optional Git writes with
+`GIT_OPTIONAL_LOCKS=0`. Worktree diffs and tree construction use a private index
+because Git can still refresh cached file metadata during a diff.
+Previews share the handoff guard and check for real Git writers before and
+after inspection. An active writer leaves the affected task in
+`waiting_resource`. MACC leaves Git locks in place.
+
+Before using an observation, the launch gate compares the saved plan, response
+and stopped attempt with the inspected snapshot under the decision writer lock.
+If another observer updated a resume item, MACC reloads and rechecks that item
+outside the lock, even when its own observation did not change. After three
+contested inspections, launch returns `resume_observation_changed` with
+`MACC-PRD-RESOURCE-WAIT`. A changed answer or task identity requires a new
+launch check.
 
 Both preview and apply release the project session lock for content hashing,
 retained-file comparisons and inventory preparation. Apply reserves the task
@@ -200,6 +246,15 @@ session_management:
 These settings are editable in **TUI J → Sessions** and **Web Setup → Sessions**,
 with validation/preview, Apply, defaults, override removal and stale-draft
 protection. Rotation never occurs in the middle of a provider call.
+
+For a retained response marked `needs_review`, press **I** for Inbox, **4** for
+Reviews, select the task and press **Enter**. In the recorded decision, **r**
+opens its review or the task list for a response covering multiple workers.
+The dialog shows the affected scope, checkpoint and SHA-256. Press **d** to
+toggle context and Git evidence. **Esc** or **Enter** defers review. **c**
+keeps the local work and requests resume after MACC rechecks the response
+and digest. A changed or unavailable preview requires a fresh review.
+This confirmation leaves task acceptance and the worker ACK outstanding.
 
 In the TUI, press **h** within Sessions for checkpoint inventory and recovery:
 Up/Down selects, Enter inspects, **p** previews reconciliation, **a** applies the

@@ -71,7 +71,10 @@ fn retry_retained_owner_publication() {
     let target = git(root, &["rev-parse", "HEAD"]);
     let initial = git(&worker, &["write-tree"]);
     // No registry rewind, repair, unlock, or file restoration between processes.
+    let inventory = worker.join(".macc/persistent/generated-project-files.json");
     for boundary in [
+        "contract-intent",
+        "contract-file",
         "contract",
         "receipt",
         "files",
@@ -94,6 +97,25 @@ fn retry_retained_owner_publication() {
             }
             .as_str()
         );
+        let record = fs::read(&inventory).unwrap();
+        let ownership: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        if matches!(boundary, "contract-intent" | "contract-file") {
+            assert_eq!(git(&worker, &["write-tree"]), initial);
+            assert_eq!(ownership["scoped_write"]["task"], "A");
+            assert!(ss::inspect(root)
+                .unwrap()
+                .checkpoints
+                .iter()
+                .all(|c| c.reason != "reviewed_supervisor_contract_reconciliation"));
+            dm::check_applied_response_launch(root).unwrap();
+            assert_eq!(
+                fs::read(&inventory).unwrap(),
+                record,
+                "preview wrote ownership"
+            );
+            continue;
+        }
+        assert!(ownership.get("scoped_write").is_none());
         assert_eq!(
             git(&worker, &["write-tree"]) == initial,
             matches!(boundary, "contract" | "receipt" | "files")
@@ -334,4 +356,66 @@ fn acknowledged(root: &Path, db: &SqliteStorage) {
             format!("evidence {i}")
         );
     }
+}
+
+#[test]
+fn interrupted_scoped_write_needs_exact_bytes_and_live_authority() {
+    use ss::checkpoints::recovery::{ensure_decision_context_ready, preview_decision_context};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let db = fixture::setup(root);
+    let worker = root.join(".macc/worktree/worker-01");
+    let file = worker.join("worktree.prd.json");
+    let inventory = worker.join(".macc/persistent/generated-project-files.json");
+    let before = fs::read(&inventory).unwrap();
+    interrupt(root, "contract-file");
+    let intent = fs::read(&inventory).unwrap();
+    let exact = fs::read(&file).unwrap();
+    let refused = || {
+        let bytes = fs::read(&file).unwrap();
+        let ownership = fs::read(&inventory).unwrap();
+        assert!(preview_decision_context(root, "A").is_err());
+        assert!(ensure_decision_context_ready(root, "A").is_err());
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        assert_eq!(fs::read(&inventory).unwrap(), ownership);
+        assert!(!root.join(".macc/launches").exists());
+    };
+    // Same JSON, different bytes. Neither a reviewed decision nor an
+    // interrupted write can authorize a third local version.
+    fs::write(&file, [exact.as_slice(), b"\n"].concat()).unwrap();
+    refused();
+    fs::write(&file, &exact).unwrap();
+    // Exact approved bytes without a durable intent must not be adopted.
+    fs::write(&inventory, &before).unwrap();
+    refused();
+    fs::write(&inventory, &intent).unwrap();
+    let original = db.load_snapshot().unwrap();
+    let mut other = db.load_snapshot().unwrap();
+    other
+        .registry
+        .find_task_mut("A")
+        .unwrap()
+        .task_runtime
+        .claim_id = Some("different".into());
+    db.save_snapshot(&other).unwrap();
+    refused();
+    db.save_snapshot(&original).unwrap();
+    preview_decision_context(root, "A").unwrap();
+    let mut store = dm::Store::open(root).unwrap();
+    let job = store
+        .supervisor_responses()
+        .unwrap()
+        .into_iter()
+        .find(|j| j.proposal_decision_id.is_some())
+        .unwrap();
+    let owner = store.decision(&job.decision_id).unwrap();
+    store
+        .revoke(
+            &owner.id,
+            owner.version,
+            "Human",
+            "Withdraw publication approval",
+        )
+        .unwrap();
+    refused();
 }

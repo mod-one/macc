@@ -1,5 +1,6 @@
 use super::refresh::{Budget, Stage};
 use super::*;
+use crate::coordinator::tick_progress::recovery::{report, Step};
 use crate::session_store::checkpoints::recovery;
 use crate::{
     coordinator::{model::TaskRegistry, RuntimeStatus, WorkflowState},
@@ -313,6 +314,7 @@ fn apply_decisions(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Resu
                 }) {
                     continue;
                 }
+                report(root, &task.id, Step::Finalized);
                 task.task_runtime.extra.insert(crate::coordinator::repair_handoff::RESUME_KEY.into(),json!({"base":base,"evidence":"Durable decision resolved; resume with current context"}));
             }
             refresh::clear(task);

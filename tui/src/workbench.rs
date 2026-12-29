@@ -5,7 +5,9 @@ pub(super) mod changes;
 pub(super) use changes::edit_change;
 
 pub(super) fn pending(s: &AppState) -> usize {
-    s.decision_center.pending() + s.awaiting_approvals().count()
+    s.decision_center.pending()
+        + s.decision_center.retained_reviews().len()
+        + s.awaiting_approvals().count()
 }
 pub(super) fn rail(f: &mut Frame, s: &AppState, area: Rect, drafts: usize) -> Rect {
     if area.width < 105 || area.height < 14 {

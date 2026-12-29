@@ -4,7 +4,7 @@ use std::process::Output;
 
 const DEFERRED: &str = "retained_checkout_deferred";
 
-fn deferred(reason: &str) -> MaccError {
+pub(crate) fn deferred(reason: &str) -> MaccError {
     MaccError::Coordinator {
         code: DEFERRED,
         message: format!(

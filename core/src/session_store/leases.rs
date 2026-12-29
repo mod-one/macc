@@ -141,10 +141,22 @@ fn blocking_lease(
     Ok(None)
 }
 pub fn acquire(root: &Path, request: &AcquireRequest) -> Result<LeaseGrant> {
+    let process = process_identity(request.owner_pid)
+        .ok_or_else(|| error("Owner process cannot be verified"))?;
+    let scanned = checkpoints::capture::acquisition(root, request)?;
     let _guard = super::authority_lock::checkpoint_lock(root, "session-acquire")?;
     let (mut db, a) = db::active(root)?;
     validate_import_identity(root, &request.identity)?;
-    checkpoints::reservation::check_identity(root, &request.identity)?;
+    let policy = policy::load(root)?;
+    let decision_pin = if let Some(scan) = &scanned {
+        scan.verify(root, &db, &a, &policy)?
+    } else {
+        checkpoints::reservation::check_identity(root, &request.identity)?;
+        crate::coordinator::decisions::checkpoint_binding(
+            root,
+            request.identity["task_id"].as_str().unwrap_or_default(),
+        )?
+    };
     if request.generate_provider_id {
         let create = &request.identity["execution_config"]["performer"]["session"]["create"];
         if create["command"].as_str().is_none_or(|s| s.is_empty()) || !create["args"].is_array() {
@@ -156,13 +168,9 @@ pub fn acquire(root: &Path, request: &AcquireRequest) -> Result<LeaseGrant> {
     if request.request_id.trim().is_empty() {
         return Err(error("Request ID required"));
     }
-    let process = process_identity(request.owner_pid)
-        .ok_or_else(|| error("Owner process cannot be verified"))?;
-    let policy = policy::load(root)?;
-    let decision_pin = crate::coordinator::decisions::checkpoint_binding(
-        root,
-        request.identity["task_id"].as_str().unwrap_or_default(),
-    )?;
+    if process_identity(request.owner_pid).as_ref() != Some(&process) {
+        return Err(error("Owner process changed during acquisition"));
+    }
     let tx = sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
     recover_in(&tx)?;
     // Stable request IDs make a lost response retry idempotent, without sharing
@@ -216,7 +224,7 @@ pub fn acquire(root: &Path, request: &AcquireRequest) -> Result<LeaseGrant> {
             "This invocation request has already completed; use a new request ID",
         ));
     }
-    checkpoints::rotation_guard(&tx, &a, request, &policy)?;
+    checkpoints::rotation_guard(&tx, &a, request, &policy, scanned.as_ref())?;
     let v = &request.identity;
     let identity = v.to_string();
     let resumable = v

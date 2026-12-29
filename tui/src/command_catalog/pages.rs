@@ -61,6 +61,7 @@ pub(crate) enum Action {
     ToolSection(bool),
     SupervisorReport,
     SupervisorInbox,
+    InspectUnlinked,
 }
 pub(super) fn commands(s: &AppState) -> Vec<Command> {
     use Action as A;
@@ -87,6 +88,9 @@ pub(super) fn commands(s: &AppState) -> Vec<Command> {
             }
         }
         Screen::CoordinatorLive => {
+            if crate::coordinator_live::resume::has_unlinked(s) {
+                add(C('b'), "Inspect unlinked responses", A::InspectUnlinked);
+            }
             add(C('r'), "Run coordinator", A::Run);
             add(C('u'), "Resume retained work", A::Resume);
             add(C('e'), "Request a task change", A::RequestTaskChange);
@@ -126,11 +130,20 @@ pub(super) fn commands(s: &AppState) -> Vec<Command> {
         }
         Screen::Inbox => {
             use crate::inbox::Section::*;
-            add(Enter, "Open selected request", A::OpenInboxRow);
+            add(
+                Enter,
+                if s.inbox_section == Reviews {
+                    "Review retained diff"
+                } else {
+                    "Open selected request"
+                },
+                A::OpenInboxRow,
+            );
             for (key, section, label) in [
                 (C('1'), Decisions, "Decisions"),
                 (C('2'), Approvals, "Approvals"),
                 (C('3'), History, "History"),
+                (C('4'), Reviews, "Retained reviews"),
                 (Tab, s.inbox_section.next(false), "Next section"),
                 (BackTab, s.inbox_section.next(true), "Previous section"),
             ] {

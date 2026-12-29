@@ -7,11 +7,17 @@ pub(crate) enum Section {
     Decisions,
     Approvals,
     History,
+    Reviews,
 }
 impl Section {
     pub fn next(self, reverse: bool) -> Self {
-        let all = [Self::Decisions, Self::Approvals, Self::History];
-        all[(self as usize + if reverse { 2 } else { 1 }) % all.len()]
+        let all = [
+            Self::Decisions,
+            Self::Approvals,
+            Self::History,
+            Self::Reviews,
+        ];
+        all[(self as usize + if reverse { all.len() - 1 } else { 1 }) % all.len()]
     }
 }
 fn decisions(state: &AppState) -> Vec<Decision> {
@@ -32,12 +38,22 @@ pub(super) fn supervisor_decision_index(s: &AppState) -> Option<usize> {
 pub(super) fn count(s: &AppState) -> usize {
     match s.inbox_section {
         Section::Approvals => s.awaiting_approvals().count(),
+        Section::Reviews => s.decision_center.retained_reviews().len(),
         _ => decisions(s).len(),
     }
 }
 pub(super) fn open(s: &mut AppState) {
     if s.inbox_section == Section::Approvals {
         s.open_approval_at(s.inspector_index);
+    } else if s.inbox_section == Section::Reviews {
+        if let Some(target) = s
+            .decision_center
+            .retained_reviews()
+            .into_iter()
+            .nth(s.inspector_index)
+        {
+            crate::checkpoint_review::CheckpointReview::open_response(s, target);
+        }
     } else if let Some(decision) = decisions(s).get(s.inspector_index) {
         s.decision_center.show_exact(decision.clone());
     } else {
@@ -49,10 +65,12 @@ pub(super) fn draw(f: &mut Frame, s: &AppState, area: Rect) {
         .constraints([Constraint::Length(1), Constraint::Min(1)])
         .split(area);
     let approvals = format!("Approvals ({})", s.awaiting_approvals().count());
+    let reviews = s.decision_center.retained_reviews();
+    let review_tab = format!("Reviews ({})", reviews.len());
     workspace_ui::tab_line(
         f,
         layout[0],
-        &["Decisions", &approvals, "History"],
+        &["Decisions", &approvals, "History", &review_tab],
         s.inbox_section as usize,
         theme().accent,
     );
@@ -87,6 +105,23 @@ pub(super) fn draw(f: &mut Frame, s: &AppState, area: Rect) {
                 .iter()
                 .map(|g| vec![g.task_id.clone(), g.status.clone()])
                 .collect::<Vec<_>>(),
+            detail,
+        )
+    } else if s.inbox_section == Section::Reviews {
+        let detail = reviews.get(index).map(|target| {
+            let item = &target.item;
+            if s.inbox_raw {
+                return serde_json::to_string_pretty(item).unwrap_or_default();
+            }
+            let (id,sha) = item.review_binding().unwrap_or_default();
+            format!("{} · [Enter] Review retained diff\nPlan {} · v{}\nResponse {}\nCheckpoint {}\nSHA-256 {}\n{}",
+                item.task_id,item.plan_id,item.graph_version,target.job,id,sha,item.reason.as_deref().unwrap_or_default())
+        });
+        (
+            reviews
+                .iter()
+                .map(|t| vec![t.item.task_id.clone(), "needs_review".into()])
+                .collect(),
             detail,
         )
     } else {
@@ -140,6 +175,7 @@ pub(super) fn draw(f: &mut Frame, s: &AppState, area: Rect) {
             Section::Decisions => "No decisions awaiting a response.",
             Section::Approvals => "No approval gates awaiting a decision.",
             Section::History => "No recorded decisions.",
+            Section::Reviews => "No retained work awaiting review.",
         };
         f.render_widget(wrapped_paragraph(empty, "Inbox"), list);
     } else {

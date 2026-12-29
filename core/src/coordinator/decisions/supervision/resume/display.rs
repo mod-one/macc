@@ -21,9 +21,48 @@ pub struct ResumeBlocker {
     pub needs_review: bool,
 }
 
+/// A current refusal for this plan and task without a recorded incident.
+/// Deliberately carries no run identity and cannot replace stop-specific advice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlinkedResume {
+    pub job_id: String,
+    pub plan_id: String,
+    pub task_id: String,
+    pub impact: ResumeImpact,
+    pub status: String,
+    pub reason: String,
+    pub checked_at: Option<String>,
+    pub checkpoint_id: Option<String>,
+}
+
 impl ResponseResume {
+    pub fn review_binding(&self) -> Option<(&str, &str)> {
+        let id = self.checkpoint_id.as_deref()?;
+        let sha = self.review_sha256.as_deref()?;
+        (self.status == "needs_review" && !id.is_empty() && !sha.is_empty()).then_some((id, sha))
+    }
+
+    /// Check the exact saved observation independently of whether it vetoes
+    /// the entire launch. The checkpoint service still validates the digest.
+    pub fn review_impact(&self, root: &Path, job_id: &str) -> crate::Result<ResumeImpact> {
+        let stale =
+            || error("Retained review changed. Refresh the Inbox and review the current response.");
+        let (store, plan) = read_active_plan(root)?;
+        if self.plan_id != plan.id || self.review_binding().is_none() {
+            return Err(stale());
+        }
+        let job = store.supervised_response(job_id)?;
+        if job.id != job_id || !job.resume.contains(self) {
+            return Err(stale());
+        }
+        store.resume_impact(&job, self)?.ok_or_else(stale)
+    }
+
     pub fn blocked(&self) -> bool {
-        matches!(self.status.as_str(), "blocked" | "needs_review")
+        matches!(
+            self.status.as_str(),
+            "blocked" | "needs_review" | "waiting_resource"
+        )
     }
 }
 
@@ -101,63 +140,114 @@ fn matching<'a>(
         .filter(|(_, item)| item.blocked())
 }
 
-pub(crate) fn stop_blocker(
+pub(crate) fn stop_responses(
     root: &Path,
-    registry: &TaskRegistry,
+    plan_id: Option<&str>,
     task: &Task,
     run_id: &str,
     epoch: i64,
-) -> crate::Result<Option<ResumeBlocker>> {
-    let Some(plan_id) = registry
-        .extra
-        .get("decision_plan_id")
-        .and_then(Value::as_str)
-    else {
-        return Ok(None);
+) -> crate::Result<(Option<ResumeBlocker>, Vec<UnlinkedResume>)> {
+    let Some(plan_id) = plan_id.filter(|id| !id.is_empty()) else {
+        return Ok(Default::default());
     };
     let Some(store) = Store::inspect_registered(root)? else {
-        return Ok(None);
+        return Ok(Default::default());
     };
     let jobs = store.response_jobs(Some(plan_id), false)?;
-    let Some((job, item)) = matching(&jobs, plan_id, task, run_id, epoch) else {
-        return Ok(None);
-    };
-    Ok(store.resume_impact(job, item)?.map(|impact| ResumeBlocker {
-        job_id: job.id.clone(),
-        plan_id: plan_id.into(),
-        task_id: task.id.clone(),
-        run_id: run_id.into(),
-        epoch,
-        impact,
-        reason: item
-            .reason
-            .clone()
-            .unwrap_or_else(|| "Retained work needs inspection".into()),
-        needs_review: item.status == "needs_review",
-    }))
+    let mut linked = None;
+    if let Some((job, item)) = matching(&jobs, plan_id, task, run_id, epoch) {
+        linked = store.resume_impact(job, item)?.map(|impact| ResumeBlocker {
+            job_id: job.id.clone(),
+            plan_id: plan_id.into(),
+            task_id: task.id.clone(),
+            run_id: run_id.into(),
+            epoch,
+            impact,
+            reason: refusal_reason(item),
+            needs_review: item.status == "needs_review",
+        });
+    }
+
+    // A job can cover several tasks. Never infer an origin from the current
+    // registry, a matching task name alone, or a partial/conflicting receipt.
+    let mut unlinked = Vec::new();
+    for job in &jobs {
+        for item in &job.resume {
+            if item.task_id != task.id
+                || item.plan_id != plan_id
+                || item.origin_run_id.is_some()
+                || item.origin_epoch.is_some()
+                || item.origin_claim_id.is_some()
+                || !item.blocked()
+            {
+                continue;
+            }
+            if let Some(impact) = store.resume_impact(job, item)? {
+                unlinked.push(UnlinkedResume {
+                    job_id: job.id.clone(),
+                    plan_id: item.plan_id.clone(),
+                    task_id: item.task_id.clone(),
+                    impact,
+                    status: item.status.clone(),
+                    reason: refusal_reason(item),
+                    checked_at: item.checked_at.clone(),
+                    checkpoint_id: item.checkpoint_id.clone(),
+                });
+            }
+        }
+    }
+    // Surface plan-wide refusals first, without hiding other pending checks.
+    unlinked.sort_by(|a, b| {
+        (b.impact == ResumeImpact::Coordinator, &b.checked_at)
+            .cmp(&(a.impact == ResumeImpact::Coordinator, &a.checked_at))
+    });
+    Ok((linked, unlinked))
 }
 
-#[test]
-fn matching_is_per_attempt_even_in_multi_task_responses() {
-    let (_tmp, mut store, plan, _, policy) = crate::coordinator::decisions::tests::fixture();
+fn refusal_reason(item: &ResponseResume) -> String {
+    item.reason
+        .clone()
+        .unwrap_or_else(|| "Retained work needs inspection".into())
+}
+
+#[cfg(test)]
+fn applied_job() -> (tempfile::TempDir, Store, Plan, SupervisedResponse) {
+    let (tmp, mut store, plan, _, policy) = crate::coordinator::decisions::tests::fixture();
+    let job = answer(&mut store, &plan, &policy);
+    (tmp, store, plan, job)
+}
+
+#[cfg(test)]
+fn answer(store: &mut Store, plan: &Plan, policy: &Policy) -> SupervisedResponse {
     let request = serde_json::from_value(json!({
-        "idempotency_key":"stop","task_id":"A","kind":"decision","risk":"high",
+        "idempotency_key":format!("stop-{}",plan.id),"task_id":"A","kind":"decision","risk":"high",
         "question":"Which environment?", "investigated":["Read test contract"],
         "recommendation":"Use the existing test environment"
     }))
     .unwrap();
     let d = store
-        .submit(&plan, request, "worker", "agent", &policy)
+        .submit(plan, request, "worker", "agent", policy)
         .unwrap();
     let input = AnswerInput {
         text: "Use the existing environment.".into(),
         ..Default::default()
     };
     store
-        .answer_details(&d.id, d.version, &input, "Human", &policy)
+        .answer_details(&d.id, d.version, &input, "Human", policy)
         .unwrap();
-    let mut job = store.supervisor_responses().unwrap().pop().unwrap();
+    let mut job = store
+        .supervisor_responses()
+        .unwrap()
+        .into_iter()
+        .find(|job| job.decision_id == d.id)
+        .unwrap();
     job.status = "applied".into();
+    job
+}
+
+#[test]
+fn matching_is_per_attempt_even_in_multi_task_responses() {
+    let (_tmp, _store, plan, mut job) = applied_job();
     let mut task = Task {
         id: "A".into(),
         ..Default::default()
@@ -194,4 +284,94 @@ fn matching_is_per_attempt_even_in_multi_task_responses() {
     jobs[1].plan_id = plan.id.clone();
     jobs[1].resume[1].status = "context_acknowledged".into();
     assert!(select(&jobs).is_none());
+}
+
+#[test]
+fn pre_upgrade_refusal_stays_unlinked_with_overlapping_task_ids() {
+    let (tmp, mut store, plan, job) = applied_job();
+    let mut task = Task {
+        id: "A".into(),
+        ..Default::default()
+    };
+    task.task_runtime.run_id = Some("stopped".into());
+    task.task_runtime.coordinator_epoch = Some(7);
+    task.task_runtime.claim_id = Some("current-claim".into());
+    let mut legacy = json!(job);
+    legacy["resume"] = json!([
+        {"plan_id": plan.id, "task_id":"B", "graph_version":plan.graph_version,
+         "status":"blocked","reason":"another task"},
+        {"plan_id": plan.id, "task_id":"A", "graph_version":plan.graph_version,
+         "status":"blocked","blocks_launch":true,"checked_at":"2026-12-28T13:43:27Z",
+         "reason":"source_hashes changed","checkpoint_id":"old-checkpoint"}
+    ]);
+    let save = |store: &mut Store, value: &Value| {
+        let response = serde_json::from_value(value.clone()).unwrap();
+        store.save_supervised_response(&response).unwrap();
+    };
+    save(&mut store, &legacy);
+    let root = tmp.path();
+    std::fs::copy(root.join("prd.json"), root.join("other.json")).unwrap();
+    let mut registry = TaskRegistry::from_value(&plan.graph).unwrap();
+    let other_plan = store
+        .ensure_plan(root, Path::new("other.json"), "main", &registry)
+        .unwrap();
+    let mut other = json!(answer(&mut store, &other_plan, &policy(root).unwrap()));
+    other["resume"] = json!([legacy["resume"][1]]);
+    other["resume"][0]["plan_id"] = json!(other_plan.id);
+    other["resume"][0]["reason"] = json!("foreign refusal");
+    save(&mut store, &other);
+    let read = || stop_responses(tmp.path(), Some(&plan.id), &task, "stopped", 7).unwrap();
+    let (linked, notices) = read();
+    assert!(linked.is_none());
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].job_id, job.id);
+    assert_eq!(notices[0].reason, "source_hashes changed");
+    assert_eq!(notices[0].checkpoint_id.as_deref(), Some("old-checkpoint"));
+    let saved = store.supervised_response(&job.id).unwrap();
+    assert_eq!(saved, serde_json::from_value(legacy.clone()).unwrap());
+    assert!(json!(saved)["resume"][1].get("origin_run_id").is_none());
+
+    use crate::coordinator_storage::{CoordinatorRun, CoordinatorStoragePaths, SqliteStorage};
+    let paths = crate::ProjectPaths::from_root(root);
+    let db = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+    db.upsert_coordinator_run(&CoordinatorRun {
+        run_id: "stopped".into(),
+        epoch: 7,
+        pid: 1,
+        hostname: "test".into(),
+        started_at: "2026-12-22T10:00:00Z".into(),
+        last_tick_at: None,
+        stopped_at: Some("2026-12-22T11:00:00Z".into()),
+        status: "blocked".into(),
+        version: "test".into(),
+        stop_reason: Some("Original stop".into()),
+    })
+    .unwrap();
+    registry
+        .extra
+        .insert("decision_plan_id".into(), json!(plan.id));
+    registry.tasks[0] = task.clone();
+    registry.tasks[0].state = "blocked".into();
+    let summary = crate::service::run_summary::load_project_run_summary(&paths, &db, &registry)
+        .unwrap()
+        .unwrap();
+    assert!(summary.resume_blocker.is_none());
+    assert_eq!(summary.unlinked_responses, notices);
+    assert_eq!(summary.cause, "Original stop");
+    assert!(stop_responses(tmp.path(), None, &task, "stopped", 7)
+        .unwrap()
+        .1
+        .is_empty());
+    for (field, value) in [
+        ("origin_run_id", json!("other")),
+        ("origin_epoch", json!(5)),
+        ("origin_claim_id", json!("other-claim")),
+        ("status", json!("superseded")),
+        ("plan_id", json!("other-plan")),
+    ] {
+        let mut changed = legacy.clone();
+        changed["resume"][1][field] = value;
+        save(&mut store, &changed);
+        assert_eq!(read(), Default::default(), "{field}");
+    }
 }

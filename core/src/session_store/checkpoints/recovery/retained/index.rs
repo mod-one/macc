@@ -4,7 +4,7 @@ use std::process::Command;
 
 pub(super) fn prepare(source: &Path, target: &Path, name: &str) -> Result<tempfile::NamedTempFile> {
     let patch = tempfile::NamedTempFile::new().map_err(|e| error(e.to_string()))?;
-    let out = Command::new("git")
+    let out = crate::session_store::checkpoints::git_state::evidence_command()
         .current_dir(source)
         .arg("--literal-pathspecs")
         .args([
@@ -36,7 +36,7 @@ pub(super) fn apply(target: &Path, patch: &tempfile::NamedTempFile, check: bool)
     cmd.current_dir(target)
         .args(["apply", "--cached", "--binary", "--whitespace=nowarn"]);
     if check {
-        cmd.arg("--check");
+        cmd.arg("--check").env("GIT_OPTIONAL_LOCKS", "0");
     }
     let out = cmd
         .arg(patch.path())

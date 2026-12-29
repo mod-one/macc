@@ -4,16 +4,64 @@ use serde_json::json;
 
 #[test]
 fn only_new_recovery_milestones_extend_observation_and_extensions_are_bounded() {
-    let mut progress = RecoveryProgress {
-        seen: ["old".into()].into(),
-        remaining: 3,
+    use tick_progress::recovery::{Milestone, STARTUP};
+    let run = run();
+    let mut tick = tick_progress::TickProgress {
+        run_id: run.run_id.clone(),
+        pid: run.pid as u32,
+        epoch: run.epoch,
+        stage: STARTUP.into(),
+        since_ms: 0,
+        process_identity: None,
+        activity: None,
+        recovery: Default::default(),
     };
-    assert!(!progress.advance(["old".into()].into()));
-    assert!(progress.advance(["contract".into()].into()));
-    assert!(progress.advance(["new-head".into()].into()));
-    assert!(!progress.advance(["old".into(), "contract".into()].into()));
-    assert!(progress.advance(["integrated".into()].into()));
-    assert!(!progress.advance(["another".into()].into()));
+    let mut progress = RecoveryProgress::new(Duration::from_secs(300));
+    let mut observe =
+        |tick: &mut tick_progress::TickProgress, task: &str, step, when: i64, now: i64| {
+            tick.recovery.insert(
+                task.into(),
+                Milestone {
+                    step,
+                    at_ms: when * 1000,
+                },
+            );
+            progress.observe(
+                Duration::from_secs(now as u64),
+                now * 1000,
+                &run,
+                tick,
+                &["A".into()],
+            );
+            progress.deadline.as_secs()
+        };
+    tick.epoch -= 1;
+    assert_eq!(observe(&mut tick, "A", Step::Finalized, 100, 100), 300);
+    tick.epoch += 1;
+    tick.recovery.clear();
+    assert_eq!(observe(&mut tick, "B", Step::Finalized, 150, 150), 300);
+    assert_eq!(
+        observe(&mut tick, "A", Step::RetainedSnapshot, 210, 250),
+        510
+    );
+    assert_eq!(
+        observe(&mut tick, "A", Step::RetainedSnapshot, 310, 310),
+        510
+    );
+    assert_eq!(observe(&mut tick, "A", Step::MergeValidated, 450, 480), 750);
+    assert_eq!(observe(&mut tick, "A", Step::SnapshotPinned, 550, 550), 750);
+    assert_eq!(
+        observe(&mut tick, "A", Step::CheckoutPublished, 700, 700),
+        1000
+    );
+    assert_eq!(
+        observe(&mut tick, "A", Step::CheckpointPublished, 950, 950),
+        1200
+    );
+    assert_eq!(
+        observe(&mut tick, "A", Step::RegistryPublished, 1150, 1150),
+        1200
+    );
 }
 
 fn run() -> CoordinatorRun {
@@ -196,7 +244,7 @@ async fn successful_run_must_belong_to_the_managed_child() {
     let ready = results.join("run-42.ready");
     let policy = super::super::StopPolicy::default();
     let ids = ["A".into()];
-    let check = || wait(&paths, &policy, "old", 42, &ids, Duration::ZERO, None);
+    let check = || wait(&paths, &policy, "old", 42, &ids, Duration::ZERO);
     std::fs::write(&ready, "456").unwrap();
     assert!(check()
         .await

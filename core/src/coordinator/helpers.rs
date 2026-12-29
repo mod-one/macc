@@ -1278,6 +1278,17 @@ pub fn validation_contract(prd: &serde_json::Value, id: &str) -> serde_json::Val
 
 /// The exact scoped execution contract, shared by dispatch and recovery previews.
 pub fn scoped_prd_for_task(prd_file: &Path, task_id: &str) -> Result<serde_json::Value> {
+    scoped_prd_with_source(prd_file, task_id).map(|(payload, _)| payload)
+}
+
+/// Bind the projection to the very bytes that produced it, even if the PRD
+/// is replaced while a recovery scan is running.
+pub(crate) fn scoped_prd_with_source(
+    prd_file: &Path,
+    task_id: &str,
+) -> Result<(serde_json::Value, serde_json::Value)> {
+    let source = prd_file.canonicalize().map_err(crate::persistent::error)?;
+    let prd_file = source.as_path();
     let prd_raw = std::fs::read_to_string(prd_file).map_err(|e| MaccError::Io {
         path: prd_file.to_string_lossy().into(),
         action: "read prd for worktree".into(),
@@ -1290,12 +1301,16 @@ pub fn scoped_prd_for_task(prd_file: &Path, task_id: &str) -> Result<serde_json:
             e
         ))
     })?;
-    project_task_contract(&prd, task_id).map_err(|e| {
+    let payload = project_task_contract(&prd, task_id).map_err(|e| {
         MaccError::Validation(format!(
             "Invalid task contract in {}: {e}",
             prd_file.display()
         ))
-    })
+    })?;
+    Ok((
+        payload,
+        serde_json::json!({"path":source, "sha256":crate::session_store::digest(prd_raw.as_bytes())}),
+    ))
 }
 
 /// Project published and historical graphs with the same device and dependency rules.
@@ -1336,37 +1351,8 @@ pub fn write_worktree_prd_for_task(
     task_id: &str,
     worktree_path: &Path,
 ) -> Result<()> {
-    let payload = scoped_prd_for_task(prd_file, task_id)?;
-    write_scoped_contract(&payload, task_id, worktree_path)
-}
-
-/// Dispatch and reconciliation must advance the generated-file ownership
-/// record together with the exact contract they verified.
-pub(crate) fn write_scoped_contract(
-    payload: &serde_json::Value,
-    task_id: &str,
-    worktree_path: &Path,
-) -> Result<()> {
-    let name = "worktree.prd.json";
-    let out_path = worktree_path.join(name);
-    let paths = crate::ProjectPaths::from_root(worktree_path);
-    let bytes = serde_json::to_vec_pretty(payload)
-        .map_err(|e| MaccError::Validation(format!("Failed to serialize scoped PRD: {e}")))?;
-    crate::project_ownership::validate_path(&paths, name)?;
-    let existing = crate::plan::read_existing(&out_path);
-    if (out_path.try_exists().map_err(crate::persistent::error)?
-        && !crate::project_ownership::owned_unchanged(&paths, name)?)
-        || (worktree_path.join(".git").exists() && super::scoped_prd::tracked(worktree_path)?)
-    {
-        return Err(MaccError::ScopedPrd(Box::new(
-            super::scoped_prd::Incident::unverified(worktree_path, task_id),
-        )));
-    }
-    let status =
-        crate::write_if_changed_with_existing(&paths, name, &out_path, &bytes, &existing, |_| {
-            Ok(())
-        })?;
-    crate::local_exclusions::after_runtime_write(&paths, name, status)
+    super::scoped_prd::publication::Publication::dispatch(prd_file, task_id, worktree_path)?
+        .publish()
 }
 
 pub fn is_pid_running(pid: i64) -> bool {

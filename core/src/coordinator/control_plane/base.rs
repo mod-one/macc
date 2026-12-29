@@ -567,6 +567,7 @@ pub fn sync_registry_from_prd_native(
             &BTreeMap::new(),
             &registry.to_value()?,
         )?;
+        crate::coordinator::tick_progress::recovery::registry_published(repo_root);
     }
 
     if let Some(log) = logger {

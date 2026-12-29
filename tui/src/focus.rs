@@ -123,7 +123,9 @@ pub(super) fn widget_input(state: &mut AppState, key: KeyCode) {
             _ => {}
         },
         Layer::Decision => {
-            if let Some(action) = state.decision_center.key_event(key) {
+            if key == KeyCode::Char('r') && !state.decision_center.selected_reviews().is_empty() {
+                crate::decision_center::open_selected(state);
+            } else if let Some(action) = state.decision_center.key_event(key) {
                 if let Some(paths) = &state.project_paths {
                     state.decision_center.submit(
                         paths.root.clone(),

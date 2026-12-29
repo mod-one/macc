@@ -1,4 +1,5 @@
 //! Retained-work confirmation with bounded, scrollable Git evidence.
+mod response;
 use crate::{state::AppState, ui};
 use crossterm::event::KeyCode;
 use ratatui::{
@@ -10,6 +11,8 @@ use std::cell::Cell;
 pub(crate) struct CheckpointReview {
     pub id: String,
     pub sha: String,
+    pub(crate) response: Option<crate::decision_center::ReviewTarget>,
+    pending: Option<response::Preview>,
     body: String,
     diff: String,
     ready: bool,
@@ -33,6 +36,8 @@ impl CheckpointReview {
         Self {
             id,
             sha,
+            response: None,
+            pending: None,
             body: format!("{message}\n\n{diff}"),
             diff,
             ready,
@@ -66,7 +71,9 @@ impl CheckpointReview {
 
     pub fn draw(&self, frame: &mut Frame) {
         let area = ui::centered_rect(90, 85, ui::content_area(frame.size()));
-        let title = if self.ready {
+        let title = if self.pending.is_some() {
+            "Loading retained diff… [Esc/Enter] Later"
+        } else if self.ready {
             "Keep local work? [c] Keep and resume [Esc/Enter] Later"
         } else {
             "Keep local work? Diff unavailable [Esc/Enter] Later"

@@ -1,12 +1,11 @@
 //! Retire checkpoints that hold no retained work, so an unassigned task restarts
 //! on its current contract instead of refreshing a stale, empty invocation.
 use super::*;
-use std::process::Command;
 
 /// `revision` is already part of the reference branch: it adds no task work.
 fn integrated(root: &Path, revision: &str, reference: &str) -> bool {
     !revision.is_empty()
-        && Command::new("git")
+        && crate::session_store::checkpoints::git_state::evidence_command()
             .arg("-C")
             .arg(root)
             .args(["merge-base", "--is-ancestor", revision, reference])

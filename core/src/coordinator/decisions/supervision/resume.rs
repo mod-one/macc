@@ -74,7 +74,17 @@ pub fn refresh_supervised_resume(root: &Path) -> crate::Result<()> {
         return Ok(());
     }
     let mut store = Store::open(root)?;
-    store.refresh_supervisor_resumes(None)
+    let plans: std::collections::BTreeSet<_> = store
+        .supervisor_responses()?
+        .into_iter()
+        .filter(tracks_execution)
+        .map(|job| job.plan_id)
+        .collect();
+    for id in plans {
+        let plan = store.plan(&id)?;
+        store.refresh_plan_resumes(&plan, false)?;
+    }
+    Ok(())
 }
 
 /// Shared by CLI/TUI/Web launches, before creating a coordinator subprocess.
@@ -91,9 +101,9 @@ pub fn check_supervised_resume(root: &Path, plan_id: &str) -> crate::Result<()> 
         return Ok(());
     }
     let mut store = Store::open(root)?;
-    store.refresh_supervisor_resumes(Some(plan_id))?;
     let plan = store.plan(plan_id)?;
-    let failed = store.resume_failures(&plan)?;
+    // Use the observations validated at publication, never an unfenced second read.
+    let failed = store.refresh_plan_resumes(&plan, true)?;
     if let Some(item) = failed.first() {
         // The registry owner revalidates and parks unsafe roots before selection.
         // Keep the actionable diagnostic if the entire remaining plan is affected.
@@ -104,6 +114,9 @@ pub fn check_supervised_resume(root: &Path, plan_id: &str) -> crate::Result<()> 
             .reason
             .clone()
             .unwrap_or_else(|| "Retained work is not ready to resume".into());
+        if item.status == "waiting_resource" {
+            return Err(crate::MaccError::Validation(message));
+        }
         if let (Some(id), Some(sha)) = (&item.checkpoint_id, &item.review_sha256) {
             return Err(crate::MaccError::CheckpointWorktreeReview {
                 id: id.clone(),
@@ -155,6 +168,31 @@ fn tracks_execution(job: &SupervisedResponse) -> bool {
         })
 }
 
+impl ResponseResume {
+    fn wait_for_resource(&mut self, cause: &crate::MaccError) -> bool {
+        let checkout = crate::coordinator::repair_handoff::checkout::temporary(cause);
+        let busy = match cause {
+            crate::MaccError::Io { source, .. } => {
+                source.kind() == std::io::ErrorKind::TimedOut
+                    && source
+                        .to_string()
+                        .starts_with("MACC_SESSION_AUTHORITY_BUSY:")
+            }
+            crate::MaccError::Validation(message) => {
+                message.starts_with("Session store: MACC_SESSION_AUTHORITY_BUSY:")
+            }
+            _ => false,
+        };
+        if busy || checkout {
+            self.blocks_launch = true;
+            self.status = "waiting_resource".into();
+            self.reason = Some(format!("{} Task {} is waiting for checkpoint access. Retry the check without resubmitting the decision. {cause}",
+                crate::prd_queue::reporting::RESOURCE_WAIT, self.task_id));
+        }
+        busy || checkout
+    }
+}
+
 impl Store {
     fn response_current(&self, plan: &Plan, job: &SupervisedResponse) -> crate::Result<bool> {
         if !job.original.is_owner_question() {
@@ -199,84 +237,6 @@ impl Store {
             }
         }
         Ok(failures)
-    }
-
-    fn refresh_supervisor_resumes(&mut self, only_plan: Option<&str>) -> crate::Result<()> {
-        for mut job in self
-            .response_jobs(only_plan, false)?
-            .into_iter()
-            .filter(tracks_execution)
-        {
-            let observed = encode(&job)?;
-            let plan = self.plan(&job.plan_id)?;
-            let before = job.resume.clone();
-            if job.resume.is_empty() {
-                job.resume = targets(self, &plan, &job)?;
-            }
-            let registry =
-                crate::prd_queue::plan_registry::validate_source(&self.root, &plan, false)
-                    .and_then(|()| {
-                        crate::prd_queue::plan_registry::for_graph(
-                            &self.root,
-                            &plan,
-                            &Default::default(),
-                        )
-                    });
-            // Projection and ownership errors invalidate the whole selected plan.
-            if only_plan.is_some() {
-                if let Err(cause) = registry {
-                    return Err(cause);
-                }
-            }
-            let current = self.response_current(&plan, &job)?;
-            for item in &mut job.resume {
-                let old = item.clone();
-                item.blocks_launch = false;
-                item.checkpoint_id = None;
-                item.review_sha256 = None;
-                if !current
-                    || !super::checkpoints::unchanged_since(
-                        self,
-                        &plan,
-                        item.graph_version,
-                        &item.task_id,
-                    )?
-                {
-                    item.status = "superseded".into();
-                    item.reason =
-                        Some("The plan or its decision authority changed. A current execution receipt is required.".into());
-                } else if let Ok(registry) = &registry {
-                    self.observe_resume(
-                        &plan,
-                        job.applied_at.as_deref().unwrap_or(&job.recorded_at),
-                        registry,
-                        item,
-                    )?;
-                } else if let Err(cause) = &registry {
-                    item.status = "blocked".into();
-                    item.blocks_launch = true;
-                    item.reason = Some(cause.to_string());
-                }
-                if *item != old {
-                    item.checked_at = Some(now());
-                }
-            }
-            if job.resume != before {
-                // Checkpoint inspection may enter native plan reconciliation. Do
-                // not hold the decision writer fence while acquiring its locks.
-                let _lock = self.mutation_lock()?;
-                let saved = self.supervised_response(&job.id)?;
-                let same_graph = self.plan(&plan.id)?.graph_version == plan.graph_version;
-                if same_graph && encode(&saved)? == observed {
-                    self.save_supervised_response(&job)?;
-                } else if only_plan.is_some() && (!same_graph || saved.status != job.status) {
-                    return Err(error(
-                        "Supervised plan changed during restart checks; retry launch",
-                    ));
-                }
-            }
-        }
-        Ok(())
     }
 
     fn observe_resume(
@@ -376,7 +336,12 @@ impl Store {
             item.reason = task.task_runtime.last_error_message.clone();
             return Ok(());
         }
-        if recovery::has_task_checkpoint(&self.root, &item.task_id)? {
+        let owns_checkpoint = match recovery::has_task_checkpoint(&self.root, &item.task_id) {
+            Ok(owns) => owns,
+            Err(cause) if item.wait_for_resource(&cause) => return Ok(()),
+            Err(cause) => return Err(cause),
+        };
+        if owns_checkpoint {
             // Recovery resolves only the active plan's worker. Never inspect a same-ID
             // checkpoint from another queued plan as authority for this one.
             let active = read_active_plan(&self.root)?;
@@ -387,6 +352,9 @@ impl Store {
                 return Ok(());
             }
             if let Err(cause) = recovery::preview_decision_context(&self.root, &item.task_id) {
+                if item.wait_for_resource(&cause) {
+                    return Ok(());
+                }
                 item.reason = Some(cause.to_string());
                 item.blocks_launch = true;
                 if let crate::MaccError::CheckpointWorktreeReview { id, sha, .. } = cause {
@@ -406,12 +374,40 @@ impl Store {
 }
 
 mod display;
-pub(crate) use display::stop_blocker;
-pub use display::{ResumeBlocker, ResumeImpact};
+mod refresh;
+pub(crate) use display::stop_responses;
+pub use display::{ResumeBlocker, ResumeImpact, UnlinkedResume};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn temporary_lookup_contention_is_a_resource_wait_not_a_decision_refusal() {
+        let mut item = ResponseResume {
+            task_id: "A".into(),
+            ..Default::default()
+        };
+        let busy = crate::session_store::sql::<()>(Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        )))
+        .unwrap_err();
+        assert!(item.wait_for_resource(&busy));
+        assert_eq!(item.status, "waiting_resource");
+        assert!(item.blocked());
+        assert!(item.blocks_launch);
+        assert!(item
+            .reason
+            .unwrap()
+            .contains(crate::prd_queue::reporting::RESOURCE_WAIT));
+        let mut item = ResponseResume::default();
+        assert!(!item.wait_for_resource(&error("DM_PENDING")));
+        assert!(!item.wait_for_resource(&crate::session_store::error(
+            "Database and authority project IDs differ"
+        )));
+        assert_eq!(item, ResponseResume::default());
+    }
+
     #[test]
     fn failures_cover_only_their_dependency_closure() {
         let (_, _, _, mut registry, _) = crate::coordinator::decisions::tests::fixture();

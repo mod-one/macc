@@ -16,7 +16,7 @@ pub(super) fn pending(job: &SupervisedResponse) -> Option<&ResponseResume> {
         })
         .max_by_key(|item| match item.status.as_str() {
             "needs_review" => 6,
-            "blocked" => 5,
+            "blocked" | "waiting_resource" => 5,
             "pending" => 4,
             "ready" => 3,
             "worker_started" => 2,

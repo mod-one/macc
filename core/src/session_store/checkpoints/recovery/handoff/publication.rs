@@ -99,7 +99,7 @@ pub(super) fn verify_published(checkpoint: &Checkpoint, task: &Task) -> Result<(
     if !claim_matches
         || task.worktree_path() != Some(&checkpoint.worktree)
         || task.branch() != Some(&checkpoint.branch)
-        || git(path, &["write-tree"])? != proof.index
+        || crate::git::worktree_index_tree(path)? != proof.index
         || crate::git::worktree_content_tree(path)? != proof.tree
     {
         return Err(error(format!(

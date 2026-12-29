@@ -1,11 +1,7 @@
 //! Bounded, read-only operator evidence. Display is never reconciliation authority.
 use super::{error, reconcile};
 use crate::{MaccError, Result};
-use std::{
-    io::Read,
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::{io::Read, path::Path, process::Stdio};
 
 const BYTE_LIMIT: usize = 16 * 1024;
 const LINE_LIMIT: usize = 240;
@@ -53,6 +49,7 @@ fn worktree_diff(worker: &Path, revision: &str) -> Result<String> {
          Keeping work refreshes the checkpoint only; qualification remains open.\n",
         safe_text(&worker.to_string_lossy())
     );
+    let index = crate::git::EvidenceIndex::copy(worker)?;
     for (title, revisions) in [
         (
             "Committed changes: saved revision -> HEAD",
@@ -76,14 +73,19 @@ fn worktree_diff(worker: &Path, revision: &str) -> Result<String> {
         ];
         args.extend(revisions);
         args.extend_from_slice(PATHS);
-        section(&mut display, title, capture(worker, &args)?, false);
+        section(
+            &mut display,
+            title,
+            capture(worker, index.path(), &args)?,
+            false,
+        );
     }
     let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z"];
     args.extend_from_slice(PATHS);
     section(
         &mut display,
         "Untracked paths (contents not shown)",
-        capture(worker, &args)?,
+        capture(worker, index.path(), &args)?,
         true,
     );
     Ok(display)
@@ -94,13 +96,13 @@ struct Capture {
     truncated: bool,
 }
 
-fn capture(worker: &Path, args: &[&str]) -> Result<Capture> {
+fn capture(worker: &Path, index: &Path, args: &[&str]) -> Result<Capture> {
     let io_error = |source| MaccError::Io {
         path: worker.display().to_string(),
         action: "read checkpoint Git diff".into(),
         source,
     };
-    let mut child = Command::new("git")
+    let mut child = crate::session_store::checkpoints::git_state::evidence_command()
         .current_dir(worker)
         .args([
             "--no-pager",
@@ -110,7 +112,7 @@ fn capture(worker: &Path, args: &[&str]) -> Result<Capture> {
             "core.untrackedCache=false",
         ])
         .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_INDEX_FILE", index)
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())

@@ -5,20 +5,26 @@ pub(super) fn idle(db: &rusqlite::Connection, worktree: &str) -> Result<()> {
     super::super::leases::checkpoint_idle(db, worktree)
 }
 pub fn prepare(root: &Path, request: &ContextRequest) -> Result<PreparedContext> {
-    let freshness = super::memory_context::preflight(root, request)?;
-    let _guard = super::super::authority_lock::checkpoint_lock(root, "checkpoint-prepare")?;
+    let reserved = {
+        let _guard = authority_lock::checkpoint_lock(root, "checkpoint-prepare-reserve")?;
+        let (db, a) = db::active(root)?;
+        if !ready(&db)? {
+            return Ok(PreparedContext {
+                enabled: false,
+                checkpoint_id: None,
+                prompt: String::new(),
+                acknowledgement: None,
+            });
+        }
+        capture::Reserved::begin(root, &db, a, request.clone(), None)?
+    };
+    let scanned = reserved.scan(root, "invocation_started")?;
+    let freshness = memory_context::preflight(root, &scanned.checkpoint)?;
+    let _guard = authority_lock::checkpoint_lock(root, "checkpoint-prepare")?;
     let (mut db, a) = db::active(root)?;
-    if !ready(&db)? {
-        return Ok(PreparedContext {
-            enabled: false,
-            checkpoint_id: None,
-            prompt: String::new(),
-            acknowledgement: None,
-        });
-    }
-    reservation::check_identity(root, &request.identity)?;
     let policy = policy::load(root)?;
-    let mut c = make(root, &a, request, "invocation_started")?;
+    scanned.verify(root, &db, &a, &policy)?;
+    let mut c = scanned.checkpoint;
     c.validation["max_content_bytes"] = json!(policy.checkpoints.max_content_bytes);
     c.validation["max_finish_content_bytes"] = json!(policy.checkpoints.max_finish_content_bytes);
     let tx = sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
@@ -114,11 +120,12 @@ pub fn prepare(root: &Path, request: &ContextRequest) -> Result<PreparedContext>
 }
 /// Invoked within the acquisition transaction. A context handle cannot be
 /// transplanted to another identity or reused after the working tree changes.
-pub fn rotation_guard(
+pub(in crate::session_store) fn rotation_guard(
     db: &rusqlite::Connection,
     a: &Authority,
     request: &AcquireRequest,
     policy: &SessionPolicy,
+    scanned: Option<&capture::Scanned>,
 ) -> Result<()> {
     let Some(id) = request.checkpoint_id.as_deref() else {
         return Ok(());
@@ -127,19 +134,12 @@ pub fn rotation_guard(
         return Err(error("Checkpoint schema upgrade required"));
     }
     let c = load(db, id)?;
-    let phase = c.phase.clone();
-    let current = make(
-        Path::new(&a.project_root),
-        a,
-        &ContextRequest {
-            identity: request.identity.clone(),
-            phase,
-        },
-        "acquire",
-    )?;
+    let current = &scanned
+        .ok_or_else(|| error("Missing checkpoint acquisition reservation"))?
+        .checkpoint;
     if c.role != current.role
         || c.tool_id != current.tool_id
-        || fingerprint(&c) != fingerprint(&current)
+        || fingerprint(&c) != fingerprint(current)
     {
         return Err(error(
             "Checkpoint changed before acquisition; reconcile and prepare again",
@@ -194,32 +194,19 @@ pub fn rotation_guard(
     Ok(())
 }
 pub fn finish(root: &Path, request: &FinishRequest) -> Result<Checkpoint> {
-    let _guard = super::super::leases::lease_lock(root, &request.key)?;
-    let (mut db, a) = db::active(root)?;
-    let tx = sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
-    super::super::leases::verify(&tx, &request.key)?;
-    let raw: String = sql(tx.query_row(
-        "SELECT identity_json FROM logical_sessions WHERE id=?1",
-        [&request.key.session_id],
-        |r| r.get(0),
-    ))?;
     let result = match request.result.as_str() {
         "success" | "failure" | "interrupted" | "quota" | "precondition_unmet"
         | "changes_requested" => request.result.as_str(),
         _ => return Err(error("Unknown checkpoint result")),
     };
-    let executed_binding =
-        super::super::leases::decision_pin(&tx, &request.key.session_id, request.key.generation)?;
-    let mut c = make_with_binding(
-        root,
-        &a,
-        &ContextRequest {
-            identity: json(raw.as_bytes())?,
-            phase: request.phase.clone(),
-        },
-        "invocation_finished",
-        executed_binding,
-    )?;
+    let scanned = capture::Reserved::finish(root, request)?.scan(root, "invocation_finished")?;
+    let _guard = super::super::leases::lease_lock(root, &request.key)?;
+    let (mut db, a) = db::active(root)?;
+    let policy = policy::load(root)?;
+    scanned.verify(root, &db, &a, &policy)?;
+    let mut c = scanned.checkpoint;
+    let tx = sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
+    super::super::leases::verify(&tx, &request.key)?;
     let current_binding = crate::coordinator::decisions::checkpoint_binding(root, &c.task_id);
     let resume_reason = match &current_binding {
         Ok(binding) if crate::coordinator::decisions::compatible_checkpoint_binding(&c.decision_context, binding) => None,
@@ -242,7 +229,7 @@ pub fn finish(root: &Path, request: &FinishRequest) -> Result<Checkpoint> {
     }
     let mut sources_changed = false;
     let mut drift_reasons = Vec::new();
-    let mut content_limit = policy::load(root)?.checkpoints.max_finish_content_bytes;
+    let mut content_limit = policy.checkpoints.max_finish_content_bytes;
     // Preserve all unresolved evidence, including failed attempts across retries.
     if let Some(previous) = latest(&tx, &a.project_id, &c.task_id, &c.role)? {
         sources_changed = !same_source(&previous, &c);

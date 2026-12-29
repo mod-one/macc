@@ -477,6 +477,20 @@ fn resume_scope_and_action_fit_small_terminals() {
                 "{screen}"
             );
         }
+        s.coordinator_run_summary
+            .as_mut()
+            .unwrap()
+            .resume_blocker
+            .as_mut()
+            .unwrap()
+            .needs_review = true;
+        for (width, height) in [(80, 24), (180, 55)] {
+            let screen = text(&render(&s, width, height));
+            assert!(
+                screen.contains(label) && screen.contains("[I] Inbox > [4] Reviews > Enter"),
+                "{screen}"
+            );
+        }
     }
 }
 
@@ -503,4 +517,76 @@ fn mismatched_stop_scope_preserves_advice() {
             "{screen}"
         );
     }
+}
+
+#[test]
+fn unlinked_response_has_its_own_details_without_replacing_stop_advice() {
+    use macc_core::coordinator::decisions::{ResumeImpact, UnlinkedResume};
+    let (_project, mut state) = state_with_worker_and_intervention();
+    let notice = UnlinkedResume {
+        job_id: "job-from-old-version".into(),
+        task_id: "BOOT-VERIFY".into(),
+        plan_id: "plan-a".into(),
+        status: "blocked".into(),
+        impact: ResumeImpact::Coordinator,
+        reason: "source_hashes changed".into(),
+        checked_at: Some("2026-12-28T13:43:27Z".into()),
+        checkpoint_id: Some("original-checkpoint".into()),
+    };
+    let summary = state.coordinator_run_summary.as_mut().unwrap();
+    summary.plan_id = Some("plan-a".into());
+    summary.unlinked_responses = vec![
+        UnlinkedResume {
+            plan_id: "other-plan".into(),
+            reason: "foreign plan".into(),
+            ..notice.clone()
+        },
+        UnlinkedResume {
+            task_id: "BOOT-DOC".into(),
+            reason: "foreign task".into(),
+            ..notice.clone()
+        },
+        notice,
+    ];
+    for (width, height) in [(80, 24), (180, 55)] {
+        let screen = text(&render(&state, width, height));
+        let result = screen.split("LAST RESULT").nth(1).unwrap();
+        assert!(
+            result.contains("[b] Unlinked response · Coordinator start blocked"),
+            "{screen}"
+        );
+        if height > 24 {
+            assert!(
+                result.contains("source_hashes changed")
+                    && result.contains("historical advice")
+                    && result.contains("Review the verification request"),
+                "{result}"
+            );
+        }
+        crate::handle_key(&mut state, KeyCode::Char('b'));
+        let detail = state.coordinator_task_explain_popup.as_deref().unwrap();
+        assert!(
+            detail.contains("job-from-old-version")
+                && detail.contains("original-checkpoint")
+                && detail.contains("source_hashes changed")
+                && !detail.contains("foreign"),
+            "{detail}"
+        );
+        assert!(text(&render(&state, width, height)).contains("No recorded origin"));
+        crate::handle_key(&mut state, KeyCode::Esc);
+        assert!(state.coordinator_task_explain_popup.is_none());
+    }
+    with_stop_response(&mut state, ResumeImpact::Worker);
+    let screen = text(&render(&state, 180, 55));
+    assert!(
+        screen.contains("LAST RESULT · Worker only")
+            && screen.contains("[b] Unlinked response")
+            && screen.contains("checkpoint context changed")
+            && !screen.contains("Review the verification request"),
+        "{screen}"
+    );
+    state.coordinator_run_summary.as_mut().unwrap().plan_id = None;
+    assert!(!text(&render(&state, 180, 55)).contains("Unlinked response"));
+    crate::handle_key(&mut state, KeyCode::Char('b'));
+    assert!(state.coordinator_task_explain_popup.is_none());
 }

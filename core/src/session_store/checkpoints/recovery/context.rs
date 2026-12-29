@@ -118,12 +118,10 @@ pub(super) fn inputs(root: &Path, previous: &Checkpoint) -> Result<Inputs> {
                         .get("checkpoint_prd_file")
                         .and_then(Value::as_str),
                 )?;
-                let raw = std::fs::read(&prd).map_err(|e| error(e.to_string()))?;
-                prd_binding = json!({"path":prd,"sha256":digest(&raw)});
-                payload = Some(crate::coordinator::helpers::scoped_prd_for_task(
-                    &prd,
-                    &previous.task_id,
-                )?);
+                let (contract, source) =
+                    crate::coordinator::helpers::scoped_prd_with_source(&prd, &previous.task_id)?;
+                prd_binding = source;
+                payload = Some(contract);
             } else {
                 // Unassigned: the worker's worktree.prd.json may predate a
                 // published replan. Compare against the published contract so
@@ -166,7 +164,17 @@ pub(super) fn inputs(root: &Path, previous: &Checkpoint) -> Result<Inputs> {
         .as_deref()
         .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
     let local_prd = raw.as_deref().map(digest);
-    let references = reference_stamp(source, previous, local.as_ref(), payload.as_ref())?;
+    let references = git_state::reference_stamp(
+        source,
+        &previous.task_id,
+        [
+            local.as_ref(),
+            payload.as_ref(),
+            Some(&previous.mandatory_task),
+        ]
+        .into_iter()
+        .flatten(),
+    )?;
     Ok(Inputs {
         target,
         repair,
@@ -182,46 +190,6 @@ pub(super) fn inputs(root: &Path, previous: &Checkpoint) -> Result<Inputs> {
         )?,
         references,
     })
-}
-
-/// Explicit sources (including the worker PRD) can be ignored by Git. Track
-/// both sides of a contract transition even when their reference lists differ.
-/// Only the full scan decides which projections are mandatory: a superseded
-/// contract can legitimately refer to a file removed by the new plan.
-fn reference_stamp(
-    source: &Path,
-    previous: &Checkpoint,
-    local: Option<&Value>,
-    payload: Option<&Value>,
-) -> Result<String> {
-    let mut identities = Vec::new();
-    git_state::file_identity(&source.join("worktree.prd.json"), &mut identities)?;
-    let mut names = std::collections::BTreeSet::new();
-    for contract in [local, payload, Some(&previous.mandatory_task)]
-        .into_iter()
-        .flatten()
-    {
-        if let Some(task) = contract["tasks"]
-            .as_array()
-            .and_then(|tasks| tasks.iter().find(|t| t["id"] == previous.task_id))
-        {
-            names.extend(git_state::reference_names(task));
-        }
-    }
-    for name in names {
-        identities.extend(name.as_bytes());
-        identities.push(0);
-        match git_state::reference_path(source, name) {
-            Ok(path) => {
-                identities.extend(path.as_os_str().as_encoded_bytes());
-                identities.push(0);
-                git_state::file_identity(&path, &mut identities)?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => identities.push(0),
-            Err(e) => return Err(error(format!("Checkpoint source {name}: {e}"))),
-        }
-    }
-    Ok(digest(&identities))
 }
 
 pub(super) fn resolve(

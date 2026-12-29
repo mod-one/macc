@@ -2,15 +2,28 @@
 use super::*;
 
 impl Center {
+    pub(super) fn matches_delivery(record: &Value, decision: &dm::Decision) -> bool {
+        let Some(resolution) = &decision.resolution else {
+            return false;
+        };
+        record["decision_id"] == decision.id
+            && if record.get("original").is_some() {
+                record["original"]["resolution"]
+                    == serde_json::to_value(resolution).unwrap_or(Value::Null)
+            } else {
+                record["answer_version"]
+                    == resolution
+                        .answered_version
+                        .map(|v| v.saturating_add(1))
+                        .unwrap_or(decision.version)
+            }
+    }
+
     pub(super) fn supervisor_delivery(&self, decision: &dm::Decision) -> Vec<String> {
         let Some(resolution) = &decision.resolution else {
             return Vec::new();
         };
         let original = serde_json::to_value(resolution).unwrap_or(Value::Null);
-        let version = resolution
-            .answered_version
-            .map(|v| v.saturating_add(1))
-            .unwrap_or(decision.version);
         let records = self
             .snapshot
             .as_ref()
@@ -49,14 +62,11 @@ impl Center {
                 ));
             }
         }
-        for record in records.into_iter().flatten().filter(|r| {
-            r["decision_id"] == decision.id
-                && if r.get("original").is_some() {
-                    r["original"]["resolution"] == original
-                } else {
-                    r["answer_version"] == version
-                }
-        }) {
+        for record in records
+            .into_iter()
+            .flatten()
+            .filter(|r| Self::matches_delivery(r, decision))
+        {
             let status = record["status"].as_str().unwrap_or("unknown");
             if record["original"]["status"] == "blocked_external" {
                 lines.push(format!("Resume check diagnosis | {status}"));
@@ -101,6 +111,18 @@ impl Center {
                     resume["graph_version"],
                     resume["status"].as_str().unwrap_or("pending")
                 ));
+                if resume["status"] == "needs_review" {
+                    if let (Some(id), Some(sha)) = (
+                        resume["checkpoint_id"].as_str(),
+                        resume["review_sha256"].as_str(),
+                    ) {
+                        lines.push(format!("Checkpoint {id} · SHA-256 {sha}"));
+                    } else {
+                        lines.push(
+                            "Missing review token. Refresh the response before confirming.".into(),
+                        );
+                    }
+                }
                 if let Some(reason) = resume["reason"].as_str() {
                     lines.push(reason.into());
                 }

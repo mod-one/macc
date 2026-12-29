@@ -220,6 +220,18 @@ no commands loads with tests disabled; supervisor startup and configuration
 readiness explain that commands are missing, so missing test
 configuration does not block repairs. Other supervisor checks remain enabled.
 `log_analysis_window_seconds` also sets the stalled-tick threshold (minimum 30s).
+During startup recovery and PRD synchronization the engine records the latest
+completed recovery step per task in `.macc/state/coordinator-tick.json`. Both
+the watchdog and restart observer use this record. A validated snapshot, a
+checkout or a checkpoint or registry publication can extend the wait by up to
+one window from completion. Repeating a step does not extend the wait.
+The watchdog allows at most four windows per stage (20 minutes with a
+300-second window). Restart observation has its own four-window limit from
+the start of observation and only counts the selected tasks in the new run.
+Milestones never establish performer startup or task acceptance. After a
+confirmed stall, `.macc/log/supervisor/stall.json` distinguishes the recovery
+time limit from an inactive stage.
+
 Legacy `events_log_path` and `crash_debounce_checks` do not control the new
 canonical incident loop; JSON-only registry compatibility remains supported.
 
@@ -553,9 +565,17 @@ All acceptance tests, independent verification and handoff rules still apply.
 
 Coordinator Live shows the supervisor’s current activity separately from the
 last coordinator stop. A response replaces the stop’s advice only when the
-plan, task, run, coordinator epoch and retained claim match. Older responses
-without a verifiable incident remain available in the Inbox. The original
+plan, task, run, coordinator epoch and retained claim match. The original
 stop stays below the current cause and action.
+
+For responses recorded before MACC stored the origin run, epoch and claim,
+the last result shows **Unlinked response** when a current check still
+blocks the same plan and task. Press `b` in Coordinator Live to inspect the
+response IDs, checkpoints, reasons and launch impact. Use Page Up and Page
+Down to scroll and Esc to return. MACC preserves the original stop’s advice
+as historical context. It never infers a missing origin from a task name or
+a later run. Responses with partial or conflicting origins stay outside
+this notice.
 
 `start_blocked` means the response prevents this plan from starting.
 `worker_blocked` means the affected worker cannot resume and independent

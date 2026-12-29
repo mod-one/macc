@@ -2025,11 +2025,18 @@ impl ControlPlaneBackend for NativeControlPlaneBackend<'_> {
             self.last_sqlite_heartbeat_at = Some(std::time::Instant::now());
         }
 
-        self.enter_stage("synchronize PRD")?;
-        crate::coordinator::control_plane::sync_registry_from_prd_native(
+        self.enter_stage(crate::coordinator::tick_progress::recovery::SYNC)?;
+        crate::coordinator::tick_progress::recovery::scoped(
             self.repo_root,
-            &self.prd_file,
-            self.logger,
+            self.run_id,
+            self.epoch,
+            || {
+                crate::coordinator::control_plane::sync_registry_from_prd_native(
+                    self.repo_root,
+                    &self.prd_file,
+                    self.logger,
+                )
+            },
         )?;
         let logger = self.logger;
         self.enter_stage("clean integrated branches")?;
@@ -2530,7 +2537,7 @@ pub(crate) async fn run_single_prd_control_plane(
         repo_root,
         &run_id,
         next_epoch,
-        "startup recovery",
+        crate::coordinator::tick_progress::recovery::STARTUP,
         None,
     )?;
 
@@ -2638,13 +2645,15 @@ pub(crate) async fn run_single_prd_control_plane(
     let storage_mode = resolve_storage_mode(env_cfg, coordinator)?;
     let storage_paths = crate::ProjectPaths::from_root(repo_root);
     sync_storage_with_startup_reconcile(&storage_paths, storage_mode, json_compat, logger)?;
-    crate::coordinator::delivery_evidence::reconcile_before_dispatch(
-        repo_root,
-        &prd_file,
-        coordinator,
-        env_cfg,
-        logger,
-    )?;
+    crate::coordinator::tick_progress::recovery::scoped(repo_root, &run_id, next_epoch, || {
+        crate::coordinator::delivery_evidence::reconcile_before_dispatch(
+            repo_root,
+            &prd_file,
+            coordinator,
+            env_cfg,
+            logger,
+        )
+    })?;
     crate::coordinator_storage::performer_outbox::drain(repo_root)?;
     let startup_cleaned = if let Some(log) = logger {
         let note = |line: String| {

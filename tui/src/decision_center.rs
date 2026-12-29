@@ -4,6 +4,10 @@ mod drafts;
 use drafts::Drafts;
 mod custom_response;
 mod delivery;
+#[cfg(all(test, unix))]
+mod review_tests;
+mod reviews;
+pub(crate) use reviews::{open_selected, ReviewTarget};
 #[cfg(test)]
 mod form_tests;
 mod interaction;

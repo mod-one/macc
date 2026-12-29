@@ -82,9 +82,14 @@ impl Capture {
         db: &rusqlite::Connection,
         worker: &Path,
     ) -> Result<()> {
+        lifecycle::idle(db, &worker.to_string_lossy())?;
+        self.reserve_owned(root, worker)
+    }
+
+    /// The finish path verifies its own live lease before and after the scan.
+    pub(super) fn reserve_owned(&mut self, root: &Path, worker: &Path) -> Result<()> {
         let key = worker_key(root, worker);
         if let std::collections::btree_map::Entry::Vacant(slot) = self.workers.entry(key) {
-            lifecycle::idle(db, &worker.to_string_lossy())?;
             let guard = claim(slot.key())?;
             slot.insert(guard);
         }

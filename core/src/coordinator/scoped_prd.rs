@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) mod publication;
 mod recovery;
 pub(crate) use recovery::recover_dispatch;
 pub use recovery::{is_dispatch_failure, requeued};
@@ -205,7 +206,23 @@ pub(crate) fn worker_busy(registry: &TaskRegistry, path: &Path) -> bool {
 pub(super) fn prepare(worktree: &Path, incoming: &str) -> Result<Option<Incident>> {
     let paths = ProjectPaths::from_root(worktree);
     let _lock = project_ownership::lock(&paths)?;
+    if project_ownership::read(&paths)?.scoped_write.is_some() {
+        return Err(Incident::unverified(worktree, incoming).refused());
+    }
     inspect(&paths, incoming, true)
+}
+
+// A legacy marker repair or pool reassignment cannot establish authority
+// for an interrupted dispatch. Check against the incoming source first.
+fn prepare_with_source(path: &Path, id: &str, prd: &Path) -> Result<Option<Incident>> {
+    if project_ownership::read(&ProjectPaths::from_root(path))?
+        .scoped_write
+        .is_some()
+    {
+        publication::Publication::dispatch(prd, id, path)?.preview()?;
+        return Ok(None);
+    }
+    prepare(path, id)
 }
 
 fn inspect(paths: &ProjectPaths, incoming: &str, restore: bool) -> Result<Option<Incident>> {
@@ -341,7 +358,7 @@ pub(super) fn prepare_dispatch(
             path.display()
         )));
     }
-    if let Some(incident) = prepare(path, id)? {
+    if let Some(incident) = prepare_with_source(path, id, prd)? {
         record_event(root, &incident, "scoped_prd_restored")?;
     }
     super::helpers::write_worktree_prd_for_task(prd, id, path)

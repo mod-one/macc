@@ -37,6 +37,9 @@ pub struct CoordinatorRunSummary {
     /// Independently scoped to the displayed stop, irrespective of live supervisor activity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_blocker: Option<crate::coordinator::decisions::ResumeBlocker>,
+    /// Same plan and task, but no proof of which run the response addressed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlinked_responses: Vec<crate::coordinator::decisions::UnlinkedResume>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scoped_prd: Option<crate::coordinator::scoped_prd::Incident>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,16 +116,16 @@ pub fn load_project_run_summary(
         .as_deref()
         .and_then(|id| registry.find_task(id))
     {
-        summary.resume_blocker = crate::coordinator::decisions::stop_blocker(
+        (summary.resume_blocker, summary.unlinked_responses) = crate::coordinator::decisions::stop_responses(
             &paths.root,
-            registry,
+            summary.plan_id.as_deref(),
             task,
             &summary.run_id,
             summary.epoch,
         )
         .unwrap_or_else(|error| {
             tracing::warn!(%error, "Cannot verify response scope for the last coordinator stop");
-            None
+            Default::default()
         });
         refresh_resolved_decision(paths, task, &mut summary)?;
         refresh_provider_error(sqlite, task, &mut summary)?;
@@ -387,6 +390,7 @@ pub fn load_latest_run_summary(
         scoped_prd: None,
         checkpoint_prelaunch,
         resume_blocker: None,
+        unlinked_responses: Vec::new(),
         supervisor: None,
         status: latest.status.clone(),
         severity: severity.to_string(),

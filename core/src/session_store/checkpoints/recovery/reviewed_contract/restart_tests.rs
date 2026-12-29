@@ -3,6 +3,8 @@ use crate::coordinator::control_plane::sync_registry_from_prd_native;
 
 #[path = "checkout_tests.rs"]
 mod checkout_tests;
+#[path = "preview_tests.rs"]
+mod preview_tests;
 
 fn restart_process() -> std::process::Command {
     // Cargo may relink the test executable during another test run.
@@ -37,7 +39,16 @@ fn changed_admin_config_and_approved_prd_survive_restart_before_worker_ack() {
     if let Some(path) = std::env::var_os(ROOT) {
         let path = Path::new(&path);
         dm::check_applied_response_launch(path).unwrap();
-        sync_registry_from_prd_native(path, &path.join("prd.json"), None).unwrap();
+        use crate::coordinator::tick_progress::{self, recovery};
+        tick_progress::enter(path, "restart", 2, recovery::STARTUP, None).unwrap();
+        recovery::scoped(path, "restart", 2, || {
+            sync_registry_from_prd_native(path, &path.join("prd.json"), None).unwrap();
+        });
+        let progress = tick_progress::read(path).unwrap().unwrap();
+        assert_eq!(
+            progress.recovery["A"].step,
+            recovery::Step::RegistryPublished
+        );
         return;
     }
     let mut f = Fixture::with_candidate(
@@ -587,4 +598,41 @@ fn mixed_roots_restart_dispatches_only_the_independent_task() {
     // A changed project projection is a plan failure even with B available.
     std::fs::write(prd, r#"{"tasks":[]}"#).unwrap();
     assert!(dm::check_applied_response_launch(root).is_err());
+}
+
+#[test]
+fn slow_worker_prepare_allows_another_owner_lookup_and_applied_response_launch() {
+    use std::{sync::mpsc, time::Duration};
+    let f = approved();
+    let root = f.root.path();
+    sync_registry_from_prd_native(root, &root.join("prd.json"), None).unwrap();
+    let request = super::super::super::tests::request_for(root, &f.worker);
+    let other = crate::session_store::checkpoints::tests::context(root, "B", "performer", "fake-b");
+    prepare(root, &other).unwrap();
+    dm::check_applied_response_launch(root).unwrap();
+    let (started, ready) = mpsc::channel();
+    let (release, stalled) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let req = &request;
+        let worker = scope.spawn(move || {
+            git_state::ON_SCAN.set(Some(Box::new(move || {
+                started.send(()).unwrap();
+                stalled.recv_timeout(Duration::from_secs(30)).unwrap();
+            })));
+            prepare(root, req)
+        });
+        ready.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert!(has_task_checkpoint(root, "B").unwrap());
+        // Require an actual retained preview in the launch gate.
+        git_state::ON_SCAN.set(Some(Box::new(|| {})));
+        dm::check_applied_response_launch(root).unwrap();
+        assert!(git_state::ON_SCAN.take().is_none());
+        assert!(prepare(root, &request)
+            .unwrap_err()
+            .to_string()
+            .contains(crate::prd_queue::reporting::RESOURCE_WAIT));
+        prepare(root, &other).unwrap();
+        release.send(()).unwrap();
+        assert!(worker.join().unwrap().unwrap().checkpoint_id.is_some());
+    });
 }

@@ -11,12 +11,12 @@
 //!
 //! This module uses a kernel-backed lock instead:
 //!
-//! * **unix** — `flock(2)` with `LOCK_EX | LOCK_NB`. The lock lives on the open
+//! * **unix** — Nonblocking `flock(2)` uses `LOCK_EX` for writers and
+//!   `LOCK_SH` for observers. The lock lives on the open
 //!   file description, so the kernel releases it when the process dies, however
 //!   it dies.
-//! * **windows** — `CreateFile` with a share mode of 0 (via
-//!   [`OpenOptionsExt::share_mode`]), which denies other openers until the
-//!   handle is closed. Handles are closed by the OS on process exit, giving the
+//! * **windows** — Writers use share mode 0. Shared observers permit other
+//!   observers to open write handles. The OS closes handles on exit, giving the
 //!   same self-healing property.
 //!
 //! # The lock file is never deleted
@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 /// Default delay between acquisition attempts.
 pub const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(10);
 
-/// An exclusive advisory lock held on a file, released by the kernel when this
+/// An advisory lock held on a file, released by the kernel when this
 /// process exits — including on `SIGKILL`.
 #[derive(Debug)]
 pub struct AdvisoryLock {
@@ -93,14 +93,24 @@ impl AdvisoryLock {
         }
     }
 
+    pub fn try_acquire(path: &Path, what: &str) -> Result<Option<Self>> {
+        Self::try_mode(path, what, false)
+    }
+
+    /// Share a marker between observers while excluding an existing or new writer.
+    pub(crate) fn try_acquire_shared(path: &Path, what: &str) -> Result<Option<Self>> {
+        Self::try_mode(path, what, true)
+    }
+
     /// Try to take the lock once. `Ok(None)` means another process holds it.
     #[cfg(unix)]
-    pub fn try_acquire(path: &Path, what: &str) -> Result<Option<Self>> {
+    fn try_mode(path: &Path, what: &str, shared: bool) -> Result<Option<Self>> {
         use std::os::unix::io::AsRawFd;
 
         let file = Self::open_lock_file(path, what)?;
+        let operation = if shared { libc::LOCK_SH } else { libc::LOCK_EX };
         // SAFETY: `file` owns a valid descriptor for the duration of the call.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        let rc = unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) };
         if rc == 0 {
             return Ok(Some(Self {
                 file,
@@ -121,15 +131,17 @@ impl AdvisoryLock {
 
     /// Try to take the lock once. `Ok(None)` means another process holds it.
     #[cfg(windows)]
-    pub fn try_acquire(path: &Path, what: &str) -> Result<Option<Self>> {
+    fn try_mode(path: &Path, what: &str, shared: bool) -> Result<Option<Self>> {
         use std::os::windows::fs::OpenOptionsExt;
 
-        // share_mode(0) denies all other openers until this handle closes.
+        // Shared observers open the same write-capable marker. A writer's
+        // share_mode(0) is incompatible with all such handles in both directions.
+        const FILE_SHARE_WRITE: u32 = 2;
         match OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .share_mode(0)
+            .share_mode(if shared { FILE_SHARE_WRITE } else { 0 })
             .open(path)
         {
             Ok(file) => Ok(Some(Self {
@@ -152,7 +164,7 @@ impl AdvisoryLock {
     /// Platforms without a supported locking primitive get an unlocked handle.
     /// Correctness then relies on in-process serialisation only.
     #[cfg(not(any(unix, windows)))]
-    pub fn try_acquire(path: &Path, what: &str) -> Result<Option<Self>> {
+    fn try_mode(path: &Path, what: &str, _shared: bool) -> Result<Option<Self>> {
         let file = Self::open_lock_file(path, what)?;
         Ok(Some(Self {
             file,
@@ -197,6 +209,25 @@ impl Drop for AdvisoryLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn concurrent_observers_exclude_writers_in_both_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("handoff.lock");
+        let read = || AdvisoryLock::try_acquire_shared(&path, "preview").unwrap();
+        let write = || AdvisoryLock::try_acquire(&path, "checkout").unwrap();
+        let first = read().unwrap();
+        let second = read().unwrap();
+        assert!(write().is_none());
+        drop(first);
+        assert!(write().is_none());
+        drop(second);
+        let writer = write().unwrap();
+        assert!(read().is_none());
+        drop(writer);
+        assert!(read().is_some());
+    }
 
     #[test]
     fn lock_is_exclusive_while_held() {

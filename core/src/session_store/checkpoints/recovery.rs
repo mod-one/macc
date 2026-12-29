@@ -10,6 +10,8 @@ pub(crate) use assignment::retry_worker;
 pub use assignment::{guard_fresh_retry, prelaunch_block, queued_prelaunch, recover_prelaunch};
 mod context;
 mod maintenance;
+mod publication;
+pub(super) use maintenance::registry;
 mod restart;
 mod retained;
 mod reviewed_contract;
@@ -20,6 +22,7 @@ pub(super) use reviewed_contract::fresh_review;
 #[cfg(test)]
 pub(crate) mod tests;
 use super::*;
+use crate::coordinator::tick_progress::recovery::{report, Step};
 use rusqlite::TransactionBehavior;
 
 /// Stable diagnostic identifier under the existing E903 precondition contract.
@@ -93,6 +96,21 @@ fn reconcile_mode(
         materialization_required,
         published_task,
     } = context;
+    let publication = payload
+        .as_ref()
+        .map(|payload| {
+            publication::prepare(
+                root,
+                &previous,
+                &current,
+                payload,
+                &binding,
+                reviewed.as_ref(),
+                expected.is_none(),
+            )
+        })
+        .transpose()?;
+    let interrupted = publication.as_ref().is_some_and(|(_, pending)| *pending);
     let automatic = matches!(
         mode,
         ReconcileMode::Automatic | ReconcileMode::Integrated(_)
@@ -181,14 +199,15 @@ fn reconcile_mode(
     ))?;
     let needs_context_update = validation_state == "needs_reconciliation"
         || fingerprint(&previous) != fingerprint(&current)
-        || materialization_required;
+        || materialization_required
+        || interrupted;
     let requires_review = previous.source_hashes != current.source_hashes;
     if automatic && requires_review {
         return Err(error(format!(
             "{CODE}: automatic recovery cannot accept changed task requirements"
         )));
     }
-    let diagnostic = json!({"detached_worker":detached_worker,"code":CODE,"task_id":previous.task_id,"checkpoint_id":id,"previous_worktree":previous.worktree,"execution_worktree":current.worktree,"previous_source_hashes":previous.source_hashes,"current_source_hashes":current.source_hashes,"requires_contract_review":requires_review,"needs_context_update":needs_context_update,"materialization_required":materialization_required,"changed_fields":super::dispatch::changed_fields(&previous,&current),"changed_task_fields":changed_fields(&previous.mandatory_task,&current.mandatory_task),
+    let diagnostic = json!({"detached_worker":detached_worker,"code":CODE,"task_id":previous.task_id,"checkpoint_id":id,"previous_worktree":previous.worktree,"execution_worktree":current.worktree,"previous_source_hashes":previous.source_hashes,"current_source_hashes":current.source_hashes,"requires_contract_review":requires_review,"needs_context_update":needs_context_update,"materialization_required":materialization_required,"scoped_publication_pending":interrupted,"changed_fields":super::dispatch::changed_fields(&previous,&current),"changed_task_fields":changed_fields(&previous.mandatory_task,&current.mandatory_task),
         "published_contract":published_task.as_ref().map(|published| json!({"worker_assigned":false,"differs_from_worker_prd":published["tasks"][0]!=current.mandatory_task["tasks"][0],"changed_task_fields":changed_fields(&current.mandatory_task,published),"notice":"The task has no worker assignment, so the worker's worktree.prd.json was compared; it is not updated from the published contract"}))});
     if expected.is_none() {
         drop(guard);
@@ -210,12 +229,8 @@ fn reconcile_mode(
     let tx = sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
     super::lifecycle::idle(&tx, &previous.worktree)?;
     super::lifecycle::idle(&tx, &current.worktree)?;
-    if let Some(payload) = payload {
-        crate::coordinator::helpers::write_scoped_contract(
-            &payload,
-            &current.task_id,
-            Path::new(&current.worktree),
-        )?;
+    if let Some((publication, _)) = publication {
+        publication.publish()?;
     }
     schema::insert(
         &tx,
@@ -238,6 +253,15 @@ fn reconcile_mode(
     sql(tx.commit())?;
     drop(pending);
     drop(guard);
+    report(
+        root,
+        &current.task_id,
+        if handoff_sha.is_some() {
+            Step::CheckpointPublished
+        } else {
+            Step::ContractPublished
+        },
+    );
     tracing::info!(code=CODE,task_id=%current.task_id,checkpoint=%current.id,worktree=%current.worktree,"Checkpoint execution context reconciled");
     Ok(json!({"current_sha256":sha,"checkpoint":current.id,"applied":true,"diagnostic":diagnostic}))
 }
@@ -342,13 +366,11 @@ pub fn has_task_checkpoint(root: &Path, task: &str) -> Result<bool> {
     {
         return Ok(false);
     }
-    let _guard = lock(root)?;
-    let (db, a) = db::active(root)?;
+    let (db, a) = db::ownership_snapshot(root)?;
     if !ready(&db)? {
         return Ok(false);
     }
-    let count:i64 = sql(db.query_row("SELECT count(*) FROM task_checkpoints WHERE project_id=?1 AND task_id=?2 AND role!='merge_fix' AND validation_state!='retired'",params![a.project_id,task],|r|r.get(0)))?;
-    Ok(count > 0)
+    Ok(!task_checkpoint_ids(&db, &a.project_id, task)?.is_empty())
 }
 
 /// Stable evidence revision for supervisor wakeups; no Git scan or provider call.
@@ -358,8 +380,7 @@ pub fn revision(root: &Path, task_ids: &[String]) -> Result<Value> {
     {
         return Ok(Value::Null);
     }
-    let _guard = lock(root)?;
-    let (db, a) = db::active(root)?;
+    let (db, a) = db::ownership_snapshot(root)?;
     if !ready(&db)? {
         return Ok(Value::Null);
     }
@@ -575,13 +596,18 @@ fn decision_context_ready(
         }
         active::ids(root, &db, &a.project_id, task, true)?
     };
-    if !apply && !ids.is_empty() {
+    let check_writer = || -> Result<()> {
         if let Some(cause) = maintenance::registry(root)?
             .find_task(task)
             .and_then(crate::coordinator::repair_handoff::checkout::busy)
         {
             return Err(cause);
         }
+        Ok(())
+    };
+    let check_preview = !apply && !ids.is_empty();
+    if check_preview {
+        check_writer()?;
     }
     let mut plans = Vec::new();
     let mut historical_reviews = Vec::new();
@@ -703,9 +729,23 @@ fn decision_context_ready(
             }
             assignment = Some(candidate);
         }
+        if apply {
+            report(
+                root,
+                task,
+                if handoff.is_some() {
+                    Step::IntegratedSnapshot
+                } else {
+                    Step::RetainedSnapshot
+                },
+            );
+        }
         plans.push((id, preview, reviewed, handoff));
     }
     if !apply {
+        if check_preview {
+            check_writer()?;
+        }
         return Ok(None);
     }
     // Keep historical review payloads intact. A new review must recapture the

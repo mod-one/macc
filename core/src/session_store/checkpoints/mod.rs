@@ -1,6 +1,7 @@
 //! Durable task context, independent of provider conversations and task delivery.
 #[cfg(test)]
 mod budget_tests;
+pub(super) mod capture;
 mod dispatch;
 pub(crate) use dispatch::verify_launch;
 mod git_state;
@@ -20,7 +21,8 @@ mod slot_reassignment;
 mod tests;
 pub(crate) mod worker_merge;
 use super::*;
-pub use lifecycle::{finish, prepare, rotation_guard};
+pub(super) use lifecycle::rotation_guard;
+pub use lifecycle::{finish, prepare};
 pub use model::*;
 pub use recovery::reconcile;
 use rusqlite::{params, OptionalExtension};
@@ -28,17 +30,6 @@ pub(super) use schema::ready;
 pub use schema::upgrade;
 use serde_json::{json, Value};
 use std::path::Path;
-pub(super) fn make(
-    root: &Path,
-    a: &Authority,
-    request: &ContextRequest,
-    reason: &str,
-) -> Result<Checkpoint> {
-    let task = request.identity["task_id"].as_str().unwrap_or_default();
-    let binding = crate::coordinator::decisions::checkpoint_binding(root, task)?;
-    make_with_binding(root, a, request, reason, binding)
-}
-
 /// Capture evidence under an already authenticated invocation, not a new execution grant.
 pub(super) fn make_with_binding(
     root: &Path,

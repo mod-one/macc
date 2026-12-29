@@ -1,5 +1,6 @@
 //! Reconcile a stopped task's full content with repaired source without certifying delivery.
 use crate::coordinator::model::Task;
+use crate::coordinator::tick_progress::recovery::{report, Step};
 use crate::{MaccError, Result};
 use std::path::Path;
 
@@ -141,6 +142,7 @@ fn reconcile_inner(
     let tree = crate::git::worktree_content_tree(path)?;
     let index_tree = git(path, &["write-tree"])?;
     let (snapshot, index, backup) = pin_original(path, &head, &tree, &index_tree, false)?;
+    report(root, &task.id, Step::SnapshotPinned);
     let log = root.join(".macc/log/repair-handoff");
     std::fs::create_dir_all(&log).map_err(|source| MaccError::Io {
         path: log.display().to_string(),
@@ -236,6 +238,7 @@ fn reconcile_inner(
     };
     // Keep staging independent of unfinished worker edits, including partial staging.
     let merged_index = merge_tree(path, &index, &target, &backup)?;
+    report(root, &task.id, Step::MergeValidated);
     let mut _checkpoint_guard = None;
     checkout_content(path, &tree, &merged, &head, &backup, || {
         if git(path, &["write-tree"])? != index_tree {
@@ -258,6 +261,7 @@ fn reconcile_inner(
         }
         before_checkout(&base)
     })?;
+    report(root, &task.id, Step::CheckoutWritten);
     // Once the new HEAD is visible to replay, its checkout and index must be ready.
     if git(path, &["write-tree"])? != index_tree
         || git(path, &["branch", "--show-current"])? != branch
@@ -277,6 +281,7 @@ fn reconcile_inner(
         path,
         &["update-ref", &format!("refs/heads/{branch}"), &base, &head],
     )?;
+    report(root, &task.id, Step::CheckoutPublished);
     Ok(base)
 }
 
@@ -348,7 +353,7 @@ pub(crate) fn reconcile_inputs(root: &Path, task: &Task, reference: &str) -> Opt
     .ok()?;
     let head = git(path, &["rev-parse", "HEAD"]).ok()?;
     let content = crate::git::worktree_content_tree(path).ok()?;
-    let index = git(path, &["write-tree"]).ok()?;
+    let index = crate::git::worktree_index_tree(path).ok()?;
     Some(format!("{target}:{head}:{content}:{index}"))
 }
 

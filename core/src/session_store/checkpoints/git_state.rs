@@ -11,8 +11,22 @@ pub(super) struct GitState {
     pub content_digest: String,
     pub changed: Vec<String>,
 }
+/// A cold stat cache must never turn a diff or status probe into an index writer.
+pub(super) fn evidence_command() -> Command {
+    let mut command = Command::new("git");
+    command.env("GIT_OPTIONAL_LOCKS", "0");
+    command
+}
 pub(super) fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let out = Command::new("git")
+    let mut command = evidence_command();
+    let _index = if args.first() == Some(&"diff") && !args.contains(&"--cached") {
+        let copy = crate::git::EvidenceIndex::copy(root)?;
+        command.env("GIT_INDEX_FILE", copy.path());
+        Some(copy)
+    } else {
+        None
+    };
+    let out = command
         .arg("-C")
         .arg(root)
         .args(args)
@@ -250,14 +264,53 @@ pub(super) fn changed_paths(root: &Path) -> Result<Vec<String>> {
     Ok(changed)
 }
 pub(super) fn task_sources(root: &Path, task: &str) -> Result<(Value, BTreeMap<String, String>)> {
+    task_sources_from(root, task, worker_prd(root)?)
+}
+
+/// Explicit sources (including the worker PRD) can be ignored by Git. Track
+/// both sides of a contract transition even when their reference lists differ.
+/// Only the full scan decides which projections are mandatory: a superseded
+/// contract can legitimately refer to a file removed by the new plan.
+pub(super) fn reference_stamp<'a>(
+    source: &Path,
+    task_id: &str,
+    contracts: impl IntoIterator<Item = &'a Value>,
+) -> Result<String> {
+    let mut identities = Vec::new();
+    file_identity(&source.join("worktree.prd.json"), &mut identities)?;
+    let mut names = std::collections::BTreeSet::new();
+    for contract in contracts {
+        if let Some(task) = contract["tasks"]
+            .as_array()
+            .and_then(|tasks| tasks.iter().find(|t| t["id"] == task_id))
+        {
+            names.extend(reference_names(task));
+        }
+    }
+    for name in names {
+        identities.extend(name.as_bytes());
+        identities.push(0);
+        match reference_path(source, name) {
+            Ok(path) => {
+                identities.extend(path.as_os_str().as_encoded_bytes());
+                identities.push(0);
+                file_identity(&path, &mut identities)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => identities.push(0),
+            Err(e) => return Err(error(format!("Checkpoint source {name}: {e}"))),
+        }
+    }
+    Ok(digest(&identities))
+}
+
+pub(super) fn worker_prd(root: &Path) -> Result<Value> {
     let path = root.join("worktree.prd.json");
     let raw = std::fs::read(path)
         .map_err(|e| error(format!("Mandatory worktree.prd.json unavailable: {e}")))?;
     if raw.len() > 1024 * 1024 {
         return Err(error("Task PRD exceeds checkpoint input bound"));
     }
-    let prd: Value = serde_json::from_slice(&raw).map_err(|e| error(e.to_string()))?;
-    task_sources_from(root, task, prd)
+    serde_json::from_slice(&raw).map_err(|e| error(e.to_string()))
 }
 
 /// Normalize and hash the projected contract without writing the worker.
@@ -359,7 +412,7 @@ pub(super) fn verify_repository(root: &Path, worktree: &Path) -> Result<()> {
     Ok(())
 }
 pub(super) fn descends_from(root: &Path, revision: &str) -> bool {
-    Command::new("git")
+    evidence_command()
         .arg("-C")
         .arg(root)
         .args(["merge-base", "--is-ancestor", revision, "HEAD"])

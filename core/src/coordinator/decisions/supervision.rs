@@ -14,10 +14,10 @@ mod processing;
 mod proposals;
 mod recovery;
 mod resume;
-pub(crate) use resume::stop_blocker;
+pub(crate) use resume::stop_responses;
 pub use resume::{
     check_applied_response_launch, check_supervised_resume, refresh_supervised_resume,
-    ResponseResume, ResumeBlocker, ResumeImpact,
+    ResponseResume, ResumeBlocker, ResumeImpact, UnlinkedResume,
 };
 #[cfg(test)]
 mod tests;

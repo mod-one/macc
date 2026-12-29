@@ -4,7 +4,9 @@ use crate::coordinator_storage::{
     CoordinatorStorage, CoordinatorStoragePaths, JsonStorage, SqliteStorage,
 };
 
-pub(super) fn registry(root: &Path) -> Result<crate::coordinator::model::TaskRegistry> {
+pub(in crate::session_store::checkpoints) fn registry(
+    root: &Path,
+) -> Result<crate::coordinator::model::TaskRegistry> {
     let paths = crate::ProjectPaths::from_root(root);
     let config = if paths.config_path.exists() {
         crate::load_canonical_config(&paths.config_path)?

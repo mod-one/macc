@@ -1,6 +1,6 @@
 use super::*;
 mod live_table;
-mod resume;
+pub(crate) mod resume;
 pub(super) fn draw(f: &mut Frame, state: &AppState, body_area: Rect) {
     let theme = theme();
     let snapshot = state.observations.latest.as_ref();

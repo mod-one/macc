@@ -30,7 +30,12 @@ pub(crate) fn error(message: impl Into<String>) -> MaccError {
     MaccError::Validation(format!("Session store: {}", message.into()))
 }
 pub(crate) fn sql<T>(value: rusqlite::Result<T>) -> Result<T> {
-    value.map_err(|e| error(e.to_string()))
+    value.map_err(|e| match e.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+            error(format!("MACC_SESSION_AUTHORITY_BUSY: {e}"))
+        }
+        _ => error(e.to_string()),
+    })
 }
 pub(crate) fn json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes).map_err(|e| error(e.to_string()))

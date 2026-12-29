@@ -6,6 +6,23 @@ if [[ $PPID != "$SYNC_PID" || ( $PWD != "$WORKER" && $PWD != "$ROOT" ) ]]; then 
 git "$@"
 case "$BOUNDARY:$*" in
     "registry:log --format="*" main") [[ $PWD == "$ROOT" ]] || exit 0 ;;
+    "contract-intent:ls-files -z -- worktree.prd.json"|"contract-file:ls-files -z -- worktree.prd.json")
+        [[ $PWD == "$WORKER" ]] || exit 0
+        # The ownership recheck runs on both sides of replacement. Interrupt
+        # only when the durable intent and exact file prove this boundary.
+        python3 - "$BOUNDARY" <<'PYTHON' || exit 0
+import hashlib, json, pathlib, sys
+record = json.loads(pathlib.Path(".macc/persistent/generated-project-files.json").read_bytes())
+intent = record.get("scoped_write")
+if not intent or intent["task"] != "A" or not intent["reviewed"]:
+    sys.exit(1)
+old = record["files"]["worktree.prd.json"]
+new = intent["new_sha256"]
+actual = hashlib.sha256(pathlib.Path("worktree.prd.json").read_bytes()).hexdigest()
+if old != intent["old_sha256"] or old == new or actual != (old if sys.argv[1] == "contract-intent" else new):
+    sys.exit(1)
+PYTHON
+        ;;
     "contract:merge-tree --write-tree "*) ;;
     "receipt:read-tree "*)
         [[ ${GIT_INDEX_FILE:-} == */macc-repair-checkout-*/index && $# == 2 ]] || exit 0 ;;

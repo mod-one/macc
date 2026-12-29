@@ -1847,18 +1847,18 @@ impl AppState {
                 .project_paths
                 .as_ref()
                 .ok_or_else(|| macc_core::MaccError::Validation("No project loaded.".into()))?;
-            macc_core::session_store::checkpoints::reconcile(
-                &paths.root,
-                &review.id,
-                Some(&review.sha),
-            )?;
-            Ok(())
+            review.reconcile(&paths.root)
         });
         match result {
-            Ok(()) => self.start_coordinator_command(command),
+            Ok(()) => {
+                if review.response.is_some() {
+                    self.decision_center.open = false;
+                }
+                self.start_coordinator_command(command)
+            }
             Err(error) => self.set_status(
                 UiStatusLevel::Error,
-                format!("{error}. Run Resume to refresh the preview."),
+                format!("{error}. Refresh the review in the Inbox or run Resume."),
                 None,
             ),
         }
@@ -3011,6 +3011,9 @@ impl AppState {
         self.poll_observations();
         self.poll_doctor();
         self.task_instruction.poll();
+        if let Some(review) = self.checkpoint_review.as_mut() {
+            review.poll();
+        }
         let decisions_busy =
             self.approval_input_busy() || self.approval_window.is_some() || self.help_open;
         self.decision_center.tick(

@@ -100,7 +100,7 @@ pub(crate) fn recover_dispatch(
             "Worker ownership or activity changed; scoped PRD recovery deferred",
         ));
     }
-    match prepare(path, &task.id) {
+    match prepare_with_source(path, &task.id, prd) {
         Ok(info) => {
             if let Some(incident) = info {
                 record_event(root, &incident, "scoped_prd_restored")?;

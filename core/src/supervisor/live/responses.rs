@@ -141,6 +141,7 @@ fn from_job(
         "resume_pending" => "Plan effects applied; resume checks not yet complete",
         "resume_ready" => "Plan effects applied; resume checks passed, worker start not observed",
         "worker_started" => "Worker started; revised context acknowledgement not yet observed",
+        "waiting_resource" => "Plan effects applied. Checkpoint access is temporarily busy",
         "waiting_external" | "waiting_dependency" | "waiting_turn" => {
             "Plan effects applied; affected work is waiting, not completed"
         }
@@ -175,6 +176,7 @@ fn from_job(
             "queued" | "processing" | "analyzing" | "validating" | "applying" => "Follow the response activity; do not resend the same instruction",
             "awaiting_approval" => "Open Inbox and review the proposed effects",
             "resume_needs_review" => "Open the response delivery details and review the retained-work diff; the plan decision does not need to be repeated",
+            "waiting_resource" => "Retry the resume check when checkpoint access is available. The decision is recorded.",
             "resume_blocked" => "Inspect response delivery details and resolve the restart blocker. The answer is recorded. Do not resend it.",
             "resume_pending" | "resume_ready" | "worker_started" => "Follow the response delivery details; applied effects are not proof of worker completion",
             "interrupted" | "waiting_observation" if running => "Inspect the retained response logs; a new supervisor has not yet verified or reclaimed this invocation",

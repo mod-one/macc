@@ -168,6 +168,9 @@ impl Center {
         } else {
             if let Some(d) = &self.current {
                 let pending = self.can_respond(d);
+                if !self.selected_reviews().is_empty() {
+                    summary.push_str("[r] Review retained diff\n");
+                }
                 if d.status == "blocked_external" {
                     summary.push_str("BLOCKED: external intervention or supervisor recovery required. Work is preserved.\n\n");
                 }

@@ -4,6 +4,8 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::{path::Path, time::Duration};
 
+pub mod recovery;
+
 const FILE: &str = ".macc/state/coordinator-tick.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +19,8 @@ pub struct TickProgress {
     pub process_identity: Option<String>,
     pub stage: String,
     pub since_ms: i64,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub recovery: std::collections::BTreeMap<String, recovery::Milestone>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,9 +76,14 @@ pub(crate) fn enter(
             .get_or_init(|| crate::process_ownership::process_identity(std::process::id().into()))
             .clone(),
         stage: stage.into(),
+        recovery: Default::default(),
         since_ms: Utc::now().timestamp_millis(),
     };
-    let data = serde_json::to_vec(&progress).map_err(|e| MaccError::Validation(e.to_string()))?;
+    write(root, &progress)
+}
+
+fn write(root: &Path, progress: &TickProgress) -> Result<()> {
+    let data = serde_json::to_vec(progress).map_err(|e| MaccError::Validation(e.to_string()))?;
     crate::atomic_write(&ProjectPaths::from_root(root), &root.join(FILE), &data)
 }
 

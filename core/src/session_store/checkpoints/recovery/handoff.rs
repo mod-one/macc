@@ -140,6 +140,8 @@ pub(crate) fn prepare(
         )));
     }
     db::event(&db, &checkpoint.id, EVENT, json!(receipt))?;
+    drop(_guard);
+    report(root, &task.id, Step::CheckoutAuthorized);
     Ok(Some(CheckoutGuard { _capture: capture }))
 }
 
@@ -218,17 +220,23 @@ pub(super) fn verify(
             "{CODE}: worker contract changed during Git handoff for checkpoint {id}"
         )));
     }
-    let _reservation = crate::fs_lock::AdvisoryLock::acquire(
-        &path.join(".macc/repair-handoff.lock"),
-        std::time::Duration::ZERO,
-        "verify retained handoff",
-    )?;
+    let marker = path.join(".macc/repair-handoff.lock");
+    let _reservation = if apply {
+        crate::fs_lock::AdvisoryLock::acquire(
+            &marker,
+            std::time::Duration::ZERO,
+            "verify retained handoff",
+        )?
+    } else {
+        crate::fs_lock::AdvisoryLock::try_acquire_shared(&marker, "preview retained handoff")?
+            .ok_or_else(|| checkout::deferred("retained handoff is being updated"))?
+    };
     checkout::available(path, &old.branch)?;
     let head = crate::git::head_commit(path)?;
     if (head != receipt.from && head != receipt.to) || after["source_revision"] != head {
         return Ok(Progress::Unchanged);
     }
-    let index = git(path, &["write-tree"])?;
+    let index = crate::git::worktree_index_tree(path)?;
     let mut tree = crate::git::worktree_content_tree(path)?;
     if head == receipt.to {
         return Ok(if index == receipt.index && tree == receipt.tree {
@@ -294,6 +302,7 @@ pub(super) fn verify(
     if checkout::observed(path, &receipt.tree)? != receipt.tree {
         return Err(error("Git handoff content changed before publication"));
     }
+    report(root, &old.task_id, Step::CheckoutWritten);
     let _guard = lock(root)?;
     inspection::idle_checkpoint(root, id)?;
     check()?;
@@ -309,6 +318,8 @@ pub(super) fn verify(
             &head,
         ],
     )?;
+    drop(_guard);
+    report(root, &old.task_id, Step::CheckoutPublished);
     Ok(Progress::Pending)
 }
 

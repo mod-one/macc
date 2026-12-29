@@ -61,6 +61,7 @@ pub(crate) fn execute(s: &mut AppState, action: Action) {
         }
         LogPane => s.toggle_log_pane(),
         Doctor => s.run_home_doctor_check(),
+        InspectUnlinked => crate::coordinator_live::resume::inspect_unlinked(s),
         SupervisorInbox => {
             if let Some(index) = crate::inbox::supervisor_decision_index(s) {
                 Destination::Inbox.open(s);

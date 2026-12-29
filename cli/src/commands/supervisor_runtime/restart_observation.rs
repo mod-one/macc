@@ -1,5 +1,5 @@
 //! Recovery means observed coordinator progress, not successful launcher creation.
-use macc_core::coordinator::model::TaskRegistry;
+use macc_core::coordinator::{model::TaskRegistry, tick_progress};
 use macc_core::coordinator_storage::{
     CoordinatorRun, CoordinatorStoragePaths, EventQuery, SqliteStorage,
 };
@@ -7,6 +7,7 @@ use macc_core::service::coordinator_readiness::{performer_started, ready_child};
 use macc_core::{MaccError, ProjectPaths, Result};
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
+use tick_progress::recovery::{Step, MAX_WINDOWS};
 
 /// A native phase can reuse the previous dev claim. Read the actual launch
 /// receipt rather than changing the owner of the retained worktree.
@@ -125,50 +126,52 @@ fn resumed(
     Ok(false)
 }
 
-/// A slow restore can publish the new contract, advance the worker branch
-/// and then finalize the checkpoint in separate observation windows. These
-/// milestones only extend observation. They never establish worker startup.
-pub(super) struct RecoveryProgress {
-    seen: std::collections::BTreeSet<String>,
-    remaining: u8,
+/// Extend only for new work on selected tasks. Preserve a monotonic hard
+/// deadline even if the wall clock changes or the engine enters another stage.
+/// Milestones cannot satisfy the dispatch checks in `resumed`.
+struct RecoveryProgress {
+    seen: std::collections::BTreeMap<String, Step>,
+    window: Duration,
+    deadline: Duration,
 }
 
 impl RecoveryProgress {
-    fn snapshot(
-        paths: &ProjectPaths,
+    fn new(window: Duration) -> Self {
+        Self {
+            seen: Default::default(),
+            window,
+            deadline: window,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        elapsed: Duration,
+        now_ms: i64,
+        run: &CoordinatorRun,
+        tick: &tick_progress::TickProgress,
         ids: &[String],
-    ) -> Option<std::collections::BTreeSet<String>> {
-        let revision =
-            macc_core::session_store::checkpoints::recovery::revision(&paths.root, ids).ok()?;
-        // Exclude lease heartbeats and timestamps, which change even on a stalled run.
-        let mut seen: std::collections::BTreeSet<_> = revision
-            .as_array()?
-            .iter()
-            .filter_map(|row| row["id"].as_str().map(str::to_owned))
-            .collect();
-        let registry = macc_core::coordinator::decisions::registry(&paths.root).ok()?;
-        for task in ids.iter().filter_map(|id| registry.find_task(id)) {
-            if let Some(path) = task.worktree_path() {
-                if let Ok(head) = macc_core::git::head_commit(std::path::Path::new(path)) {
-                    seen.insert(format!("{}:{head}", task.id));
-                }
+    ) {
+        if !tick.matches_run(run) || !matches!(run.status.as_str(), "running" | "draining") {
+            return;
+        }
+        for (id, m) in tick.milestones(now_ms) {
+            if !ids.iter().any(|target| target == id)
+                || self.seen.get(id).is_some_and(|seen| *seen >= m.step)
+            {
+                continue;
             }
+            self.seen.insert(id.into(), m.step);
+            // Credit the time of publication, never the time of discovery.
+            let age = Duration::from_millis(now_ms.saturating_sub(m.at_ms) as u64);
+            if age >= self.window || elapsed.saturating_sub(age) > self.deadline {
+                continue;
+            }
+            let extended = elapsed.saturating_add(self.window - age);
+            self.deadline = self
+                .deadline
+                .max(extended.min(self.window.saturating_mul(MAX_WINDOWS)));
         }
-        Some(seen)
-    }
-    pub(super) fn start(paths: &ProjectPaths, ids: &[String]) -> Option<Self> {
-        Some(Self {
-            seen: Self::snapshot(paths, ids)?,
-            remaining: 3,
-        })
-    }
-    fn advance(&mut self, current: std::collections::BTreeSet<String>) -> bool {
-        if self.remaining == 0 || current.is_subset(&self.seen) {
-            return false;
-        }
-        self.remaining -= 1;
-        self.seen.extend(current);
-        true
     }
 }
 
@@ -179,7 +182,6 @@ pub async fn wait(
     launcher: i32,
     ids: &[String],
     timeout: Duration,
-    mut progress: Option<RecoveryProgress>,
 ) -> Result<()> {
     let storage = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(paths));
     let child = ready_child(paths, launcher).ok_or_else(|| {
@@ -187,7 +189,8 @@ pub async fn wait(
             "Cannot verify coordinator restart for launcher {launcher}: missing child identity"
         ))
     })?;
-    let mut deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let mut progress = RecoveryProgress::new(timeout);
     let mut observed_since = None;
     loop {
         if policy.requested(paths)? {
@@ -214,17 +217,22 @@ pub async fn wait(
                 }
             } else {
                 observed_since = None;
+                if run.run_id != old_run {
+                    if let Some(tick) = tick_progress::read(&paths.root)? {
+                        progress.observe(
+                            started.elapsed(),
+                            chrono::Utc::now().timestamp_millis(),
+                            &run,
+                            &tick,
+                            ids,
+                        );
+                    }
+                }
             }
         } else {
             observed_since = None;
         }
-        if Instant::now() >= deadline {
-            if progress.as_mut().is_some_and(|p| {
-                RecoveryProgress::snapshot(paths, ids).is_some_and(|current| p.advance(current))
-            }) {
-                deadline = Instant::now() + timeout;
-                continue;
-            }
+        if started.elapsed() >= progress.deadline {
             return Err(MaccError::Validation("Coordinator restart requested, but task resumption was not observed; inspect the new run and retained worktrees before retrying".into()));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;

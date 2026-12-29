@@ -163,6 +163,16 @@ pub(crate) fn snapshot(db: &Connection, path: &Path) -> Result<()> {
 
 /// Query-only connection: no migration, permission changes, lease recovery or WAL writes.
 pub(crate) fn readonly(root: &Path) -> Result<(Connection, Authority)> {
+    open_reader(root, false)
+}
+
+/// A short, consistent WAL snapshot for multi-query ownership observations.
+/// Dropping the connection ends the transaction. Never use it to grant a lease.
+pub(super) fn ownership_snapshot(root: &Path) -> Result<(Connection, Authority)> {
+    open_reader(root, true)
+}
+
+fn open_reader(root: &Path, snapshot: bool) -> Result<(Connection, Authority)> {
     let a = authority(root)?
         .filter(|a| a.mode == "sqlite")
         .ok_or_else(|| error("SQLite authority is not active"))?;
@@ -172,6 +182,9 @@ pub(crate) fn readonly(root: &Path) -> Result<(Connection, Authority)> {
     ))?;
     sql(db.busy_timeout(std::time::Duration::from_secs(5)))?;
     sql(db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA query_only=ON;"))?;
+    if snapshot {
+        sql(db.execute_batch("BEGIN DEFERRED"))?;
+    }
     let project: String = sql(db.query_row(
         "SELECT value FROM session_meta WHERE key='project_id'",
         [],
@@ -182,6 +195,12 @@ pub(crate) fn readonly(root: &Path) -> Result<(Connection, Authority)> {
         [],
         |r| r.get(0),
     ))?;
+    if snapshot
+        && !authority(root)?
+            .is_some_and(|current| current.mode == a.mode && current.project_id == a.project_id)
+    {
+        return Err(error("Session authority changed during ownership lookup"));
+    }
     if project != a.project_id || version != "1" {
         return Err(error("Database/authority identity or version mismatch"));
     }

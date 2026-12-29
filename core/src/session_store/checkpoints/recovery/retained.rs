@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 const LIMIT: u64 = 64 * 1024 * 1024;
@@ -24,7 +24,11 @@ pub(super) fn matches(source: &Path, target: &Path, changed: &[String]) -> Resul
 
 // Limit and redact operator-visible diffs, including staged-only conflicts.
 fn diff(root: &Path, args: &[&str]) -> String {
-    let Ok(mut child) = Command::new("git")
+    let Ok(index) = crate::git::EvidenceIndex::copy(root) else {
+        return String::new();
+    };
+    let Ok(mut child) = crate::session_store::checkpoints::git_state::evidence_command()
+        .env("GIT_INDEX_FILE", index.path())
         .current_dir(root)
         .arg("--literal-pathspecs")
         .args([
