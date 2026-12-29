@@ -29,7 +29,7 @@ pub enum FailureCommands {
         /// ID of the task to salvage
         task_id: String,
     },
-    /// Restore files from backup or last known safe state
+    /// Restore the failed worker from the latest Git backup bound to this task and claim
     Restore {
         /// ID of the task to restore
         task_id: String,
@@ -44,32 +44,6 @@ pub enum FailureCommands {
         /// ID of the task to abandon
         task_id: String,
     },
-}
-
-struct CliBackupsUi;
-
-impl macc_core::service::interaction::InteractionHandler for CliBackupsUi {
-    fn info(&self, message: &str) {
-        println!("{}", message);
-    }
-
-    fn warn(&self, message: &str) {
-        eprintln!("{}", message);
-    }
-
-    fn error(&self, message: &str) {
-        eprintln!("{}", message);
-    }
-
-    fn confirm_yes_no(&self, prompt: &str) -> Result<bool> {
-        crate::confirm_yes_no(prompt)
-    }
-}
-
-impl macc_core::service::backups::BackupsUi for CliBackupsUi {
-    fn open_in_editor(&self, path: &std::path::Path, command: &str) -> Result<()> {
-        macc_core::service::task_runner::open_in_editor(path, command)
-    }
 }
 
 impl FailureCommand {
@@ -198,36 +172,35 @@ impl Command for FailureCommand {
                 println!("State preserved. Task marked as manual-review.");
             }
             FailureCommands::Restore { task_id } => {
-                println!(
-                    "WARNING: Restoring files will overwrite any local changes in the worktree."
-                );
-                if !crate::confirm_yes_no("Are you sure you want to proceed with restore [y/N]? ")?
-                {
-                    println!("Restore cancelled.");
-                    return Ok(());
-                }
-                if !crate::confirm_yes_no(
-                    "CONFIRM AGAIN: This action is destructive. Proceed [y/N]? ",
-                )? {
-                    println!("Restore cancelled.");
-                    return Ok(());
-                }
+                use crate::services::interaction::CliInteraction;
+                use macc_core::service::interaction::InteractionHandler;
 
-                println!(
-                    "Restoring changes to last safe state for task {}...",
-                    task_id
-                );
-                self._app.engine.backups_restore(
+                crate::commands::gate_cli_mutation(&paths.root)?;
+                let restored = macc_core::coordinator::repair_handoff::restore::restore_task(
                     &paths,
-                    false, // user
-                    None,  // backup
-                    true,  // latest
-                    false, // dry_run
-                    true,  // yes
-                    &CliBackupsUi,
+                    task_id,
+                    |preview| {
+                        println!("{preview}");
+                        if !CliInteraction
+                            .confirm_yes_no("Restore this worker's files and index [y/N]? ")?
+                        {
+                            return Ok(false);
+                        }
+                        let yes = CliInteraction.confirm_yes_no(
+                            "Confirm replacement of the displayed changes [y/N]? ",
+                        )?;
+                        if yes {
+                            crate::commands::gate_cli_mutation(&paths.root)?;
+                        }
+                        Ok(yes)
+                    },
                 )?;
-                macc_core::ops_motif::log_ops_action(&paths, "restore", task_id)?;
-                println!("Worktree files reverted cleanly.");
+                if let Some(undo) = restored {
+                    println!("Restored worker files and index for {task_id}. Previous work preserved at {undo} and {undo}-index.");
+                    macc_core::ops_motif::log_ops_action(&paths, "restore", task_id)?;
+                } else {
+                    println!("Restore cancelled.");
+                }
             }
             FailureCommands::InspectDiff { task_id } => {
                 let registry = macc_core::ops_motif::load_task_registry(&paths, &config)?;

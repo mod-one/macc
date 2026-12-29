@@ -10,6 +10,8 @@ mod execution;
 mod fixture;
 #[path = "support/handoff/ownership.rs"]
 mod ownership;
+#[path = "support/handoff/restore.rs"]
+mod restore;
 #[path = "../src/test_support/skills.rs"]
 mod skills;
 #[path = "support/handoff/startup_wait.rs"]

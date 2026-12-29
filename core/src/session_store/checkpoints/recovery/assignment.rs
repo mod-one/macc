@@ -44,7 +44,7 @@ pub fn guard_fresh_retry(task: &Task) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_worker(
+pub(crate) fn check_worker(
     root: &Path,
     registry: &TaskRegistry,
     task: &str,

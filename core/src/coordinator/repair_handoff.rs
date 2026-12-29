@@ -9,6 +9,7 @@ pub(crate) mod checkout;
 use checkout::checkout_content;
 mod merge;
 mod overlay;
+pub mod restore;
 pub use advance::Advance;
 pub use merge::ConflictResolver;
 pub use overlay::Overlay;
@@ -164,6 +165,7 @@ fn reconcile_inner(
         action: "archive retained task recovery".into(),
         source,
     })?;
+    restore::record(root, task, path, &head, &snapshot, &index)?;
     super::recovery_refs::retain_for_task(root, &task.id, &backup);
     if let Some(overlay) = overlay {
         return overlay.install(path, reference);

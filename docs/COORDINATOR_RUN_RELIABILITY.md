@@ -253,6 +253,24 @@ See [supervisor handoff](SUPERVISOR.md#retained-task-handoff-and-repair-traceabi
 for recovery artifacts, retry semantics and the distinction between
 `repair_integrated`, `restart_requested` and verified `recovered` execution.
 
+## Restoring a failed worker
+
+`macc failure restore <TASK_ID>` previews the worker, claim, branch, revision,
+Git backup and affected paths. It requires an idle blocked task and two explicit
+confirmations. Closing stdin or declining either prompt cancels the operation.
+Only the files and index of that worker are restored. The command keeps HEAD
+and the task state unchanged and prints the recovery refs for the previous work.
+
+During retained repair handoff MACC records the latest pinned content and index
+in `macc-retained-backup.json` in the linked checkout's Git administrative
+directory. Restore requires that receipt to match the current assignment and
+HEAD, with both Git objects still pinned. A missing receipt (including an
+older backup), a different claim, an advanced HEAD or an active worker stops
+the restore. Changes during confirmation require a new preview.
+
+Project safety backups are separate. Use `macc restore --backup <name> --dry-run`
+to inspect the project target before requesting a project restore.
+
 ## Revision-checked unblock commands
 
 `macc coordinator unblock-task --task <id> --evidence <proof>` uses a control

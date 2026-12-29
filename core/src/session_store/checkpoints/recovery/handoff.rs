@@ -64,6 +64,18 @@ pub(crate) struct CheckoutGuard {
     _capture: reservation::Capture,
 }
 
+/// Reserve a stopped worker without issuing a new checkpoint or changing its authority.
+pub(crate) fn reserve_restore(root: &Path, task: &str, path: &Path) -> Result<CheckoutGuard> {
+    let _guard = lock(root)?;
+    let mut capture = reservation::Capture::start(root, task)?;
+    if crate::session_store::is_sqlite(root)? {
+        let (db, _) = db::readonly(root)?;
+        crate::session_store::leases::capture_idle(&db, &path.to_string_lossy(), Some(task))?;
+    }
+    capture.reserve_owned(root, path)?;
+    Ok(CheckoutGuard { _capture: capture })
+}
+
 pub(crate) fn prepare(
     root: &Path,
     task: &Task,
