@@ -43,8 +43,7 @@ if [[ ! "$EVENT_COORDINATOR_EPOCH" =~ ^[0-9]+$ ]]; then
 fi
 EVENT_CLAIM_ID="${MACC_CLAIM_ID:-}"
 EVENT_SEQ=0
-EVENT_SEQ_FILE=""
-LAST_IPC_ERROR=""
+LAST_EVENT_ERROR=""
 HEARTBEAT_PID=""
 CURRENT_PHASE="dev"
 LAST_ERROR_CODE=""
@@ -170,21 +169,12 @@ if [[ -z "$current_branch" || "$current_branch" != "$expected_branch" ]]; then
   exit 1
 fi
 
-if [[ -n "$EVENT_FILE" ]]; then
-  EVENT_SEQ_FILE="${worktree}/.macc/tmp/event-seq-${EVENT_RUN_ID}.txt"
-  mkdir -p "$(dirname "$EVENT_SEQ_FILE")"
-  printf '0\n' >"$EVENT_SEQ_FILE"
-fi
-
 on_exit() {
   local rc=$?
   heartbeat_stop
   if [[ "$rc" -ne 0 && "$TERMINAL_EVENT_EMITTED" != "true" ]]; then
-    emit_performer_event "failed" "$CURRENT_PHASE" "failed" "$(build_error_payload "$rc")"
+    must_emit_performer_event "failed" "$CURRENT_PHASE" "failed" "$(build_error_payload "$rc")" || true
     TERMINAL_EVENT_EMITTED="true"
-  fi
-  if [[ -n "${EVENT_SEQ_FILE:-}" ]]; then
-    rm -f "$EVENT_SEQ_FILE" "${EVENT_SEQ_FILE}.lock" >/dev/null 2>&1 || true
   fi
 }
 trap on_exit EXIT
@@ -236,28 +226,6 @@ log_debug_line() {
   fi
 }
 
-next_event_seq() {
-  if [[ -z "${EVENT_SEQ_FILE:-}" ]]; then
-    EVENT_SEQ=$((EVENT_SEQ + 1))
-    echo "$EVENT_SEQ"
-    return 0
-  fi
-
-  local lock_file="${EVENT_SEQ_FILE}.lock"
-  local current=0
-  while ! mkdir "$lock_file" 2>/dev/null; do
-    sleep 0.01
-  done
-  if [[ -f "$EVENT_SEQ_FILE" ]]; then
-    current="$(cat "$EVENT_SEQ_FILE" 2>/dev/null || echo 0)"
-  fi
-  [[ "$current" =~ ^[0-9]+$ ]] || current=0
-  current=$((current + 1))
-  printf '%s\n' "$current" >"$EVENT_SEQ_FILE"
-  rmdir "$lock_file" >/dev/null 2>&1 || true
-  echo "$current"
-}
-
 ipc_addr_display() {
   local addr="${EVENT_IPC_ADDR:-}"
   if [[ -n "$addr" ]]; then
@@ -295,7 +263,10 @@ emit_performer_event() {
     # This replaceable observation has no replay cursor or shared sequence lock.
     seq="$(date +%s%N)"
   else
-    seq="$(next_event_seq)"
+    # Only the parent emits replayable events. Both transports use its local
+    # sequence, while SQLite assigns the durable cross-producer ingest_cursor.
+    EVENT_SEQ=$((EVENT_SEQ + 1))
+    seq="$EVENT_SEQ"
   fi
   if [[ -z "$payload_json" ]]; then payload_json="{}"; elif ! jq -e 'type == "object"' <<<"$payload_json" >/dev/null 2>&1; then
     payload_json="$(jq -nc --arg value "$payload_json" '{value:$value}')"
@@ -306,7 +277,7 @@ emit_performer_event() {
   jq_err_file="$(mktemp)"
   if ! event_line="$(jq -nc \
     --arg schema_version "1" \
-    --arg event_id "${EVENT_TASK_ID}-${seq}-$(date +%s%N)" \
+    --arg event_id "${EVENT_TASK_ID}-${seq}-$$-$(date +%s%N)" \
     --arg run_id "$EVENT_RUN_ID" \
     --argjson coordinator_epoch "$EVENT_COORDINATOR_EPOCH" \
     --arg claim_id "$EVENT_CLAIM_ID" \
@@ -337,12 +308,12 @@ emit_performer_event() {
     + (if $phase    != "" then {phase:$phase}       else {} end))' 2>"$jq_err_file")"; then
     jq_err="$(tr '\n' ' ' <"$jq_err_file" | sed 's/[[:space:]]\\+/ /g')"
     rm -f "$jq_err_file"
-    LAST_IPC_ERROR="event json build failed: addr=$(ipc_addr_display) type=${event_type} status=${status} phase=${phase:-<empty>} jq_stderr=${jq_err:-<empty>}"
+    LAST_EVENT_ERROR="event json build failed: addr=$(ipc_addr_display) type=${event_type} status=${status} phase=${phase:-<empty>} jq_stderr=${jq_err:-<empty>}"
     return 1
   fi
   rm -f "$jq_err_file"
   if [[ -z "$event_line" ]]; then
-    LAST_IPC_ERROR="empty event json: addr=$(ipc_addr_display) type=${event_type} status=${status} phase=${phase:-<empty>}"
+    LAST_EVENT_ERROR="empty event json: addr=$(ipc_addr_display) type=${event_type} status=${status} phase=${phase:-<empty>}"
     return 1
   fi
   if [[ -n "$EVENT_IPC_ADDR" ]]; then
@@ -362,8 +333,13 @@ emit_performer_event() {
       printf '%s\n' "$event_line" >"${snapshot}.tmp" && mv -- "${snapshot}.tmp" "$snapshot"
       return $?
     fi
-    printf '%s\n' "$event_line" >>"$EVENT_FILE"
-    return $?
+    # Capture both redirection and write errors for stderr and the task log.
+    local write_error
+    if write_error="$(printf '%s\n' "$event_line" 2>&1 >>"$EVENT_FILE")"; then
+      return 0
+    fi
+    LAST_EVENT_ERROR="cannot append to $EVENT_FILE: $write_error"
+    return 1
   fi
   if [[ -n "$EVENT_IPC_ADDR" && ( "$event_type" == phase_result || "$event_type" == failed ) ]]; then
     local dir="$repo/.macc/state/performer-outbox" pending
@@ -388,16 +364,16 @@ send_event_via_ipc() {
   local ack_line=""
   local ack_ok=""
   local ack_event_id=""
-  LAST_IPC_ERROR=""
+  LAST_EVENT_ERROR=""
   addr_display="$(ipc_addr_display)"
   preview="$(ipc_event_preview "$event_line")"
   if [[ -z "$host" || -z "$port" || "$host" == "$port" ]]; then
-    LAST_IPC_ERROR="invalid ipc addr: addr=${addr_display} event_id_extracted=false preview=\"${preview}\""
+    LAST_EVENT_ERROR="invalid ipc addr: addr=${addr_display} event_id_extracted=false preview=\"${preview}\""
     return 1
   fi
   event_id="$(jq -r '.event_id // empty' <<<"$event_line" 2>/dev/null)"
   if [[ -z "$event_id" ]]; then
-    LAST_IPC_ERROR="missing event_id: addr=${addr_display} event_id_extracted=false preview=\"${preview}\""
+    LAST_EVENT_ERROR="missing event_id: addr=${addr_display} event_id_extracted=false preview=\"${preview}\""
     return 1
   fi
   (
@@ -419,7 +395,7 @@ send_event_via_ipc() {
     return 0
   fi
   if [[ $rc -eq 2 ]]; then
-    LAST_IPC_ERROR="coordinator rejected performer event $event_id"
+    LAST_EVENT_ERROR="coordinator rejected performer event $event_id"
     return 2
   fi
   if command -v python3 >/dev/null 2>&1; then
@@ -456,11 +432,11 @@ PY
 )"
     local py_rc=$?
     if [[ $py_rc -ne 0 ]]; then
-      LAST_IPC_ERROR="python ipc failed: addr=${addr_display} event_id_extracted=true preview=\"${preview}\" detail=${py_err//$'\n'/ }"
+      LAST_EVENT_ERROR="python ipc failed: addr=${addr_display} event_id_extracted=true preview=\"${preview}\" detail=${py_err//$'\n'/ }"
     fi
     return $py_rc
   fi
-  LAST_IPC_ERROR="tcp ipc failed: addr=${addr_display} event_id_extracted=true preview=\"${preview}\""
+  LAST_EVENT_ERROR="tcp ipc failed: addr=${addr_display} event_id_extracted=true preview=\"${preview}\""
   return $rc
 }
 
@@ -475,9 +451,9 @@ must_emit_performer_event() {
   fi
   if [[ -n "$EVENT_IPC_ADDR" || -n "$EVENT_FILE" ]]; then
     local source="${EVENT_SOURCE:-performer:${tool:-unknown}:${EVENT_RUN_ID}}"
-    local detail="Error: failed to persist performer event via coordinator IPC: type=${event_type} task=${EVENT_TASK_ID:-$task_id} source=${source}"
-    if [[ -n "$LAST_IPC_ERROR" ]]; then
-      detail="${detail} error=${LAST_IPC_ERROR}"
+    local detail="Error: failed to persist performer event: type=${event_type} task=${EVENT_TASK_ID:-$task_id} source=${source}"
+    if [[ -n "$LAST_EVENT_ERROR" ]]; then
+      detail="${detail} error=${LAST_EVENT_ERROR}"
     fi
     echo "$detail" >&2
     log_task_line "- ${detail}"
@@ -496,8 +472,8 @@ soft_emit_performer_event() {
   fi
   local source="${EVENT_SOURCE:-performer:${tool:-unknown}:${EVENT_RUN_ID}}"
   local detail="failed to persist non-terminal performer event: type=${event_type} task=${EVENT_TASK_ID:-$task_id} source=${source}"
-  if [[ -n "$LAST_IPC_ERROR" ]]; then
-    detail="${detail} error=${LAST_IPC_ERROR}"
+  if [[ -n "$LAST_EVENT_ERROR" ]]; then
+    detail="${detail} error=${LAST_EVENT_ERROR}"
   fi
   echo "Warning: ${detail}" >&2
   log_task_line "- Warning: ${detail}"
@@ -920,7 +896,7 @@ run_tool() {
   log_debug_line "- Started: $(date -u +"%Y-%m-%dT%H:%M:%SZ")"
   log_debug_line ""
   set +e
-  emit_performer_event "progress" "$CURRENT_PHASE" "running" "$(jq -nc --arg attempt "$attempt" --arg max "$max_attempts" '{attempt:($attempt|tonumber?), max_attempts:($max|tonumber?)}')"
+  soft_emit_performer_event "progress" "$CURRENT_PHASE" "running" "$(jq -nc --arg attempt "$attempt" --arg max "$max_attempts" '{attempt:($attempt|tonumber?), max_attempts:($max|tonumber?)}')"
   spinner_start "Running ${tool} (attempt ${attempt}/${max_attempts})"
 
   # Run the tool runner in background so we can capture its PID and let the
@@ -1092,7 +1068,7 @@ run_tool() {
       fi
     fi
     if ! validate_terminal_result_contract "$output_capture" "$result_kind"; then
-      emit_performer_event "contract_violation" "$CURRENT_PHASE" "warning" "$(jq -nc \
+      soft_emit_performer_event "contract_violation" "$CURRENT_PHASE" "warning" "$(jq -nc \
         --arg kind "$result_kind" \
         '{violation:"missing_result_explanation", result_kind:$kind}')" || true
     fi

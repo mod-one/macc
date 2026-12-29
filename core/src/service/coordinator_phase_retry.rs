@@ -1,6 +1,7 @@
 //! Retry a retained phase using the same review budget as the control plane.
 use super::{apply_storage_mode_args, parse_retry_phase_args};
 use crate::config::CoordinatorConfig;
+use crate::coordinator::EventKind;
 use crate::coordinator::{
     control_plane::CoordinatorLog, engine as coordinator_engine, types::CoordinatorEnvConfig,
     WorkflowState,
@@ -54,7 +55,7 @@ fn review_not_started(
     let message = format!("Review retry for {task_id} did not start: {reason}. Original diagnostic and retry budget preserved.");
     if let Err(error) = crate::coordinator::helpers::append_coordinator_event_with_severity(
         &paths.root,
-        "retry_preflight_failed",
+        EventKind::RetryPreflightFailed,
         task_id,
         "review",
         "not_started",
@@ -144,15 +145,16 @@ pub fn coordinator_retry_phase<E: crate::engine::Engine + ?Sized>(
         .max(1);
     let before_retry = task.clone();
     let mut assignment = task.clone();
+    let limit = env_cfg
+        .max_review_cycles
+        .or_else(|| coordinator_cfg.and_then(|c| c.max_review_cycles));
     let review_path = if phase == "review" {
         let path =
             review_worktree(paths, task).map_err(|err| review_not_started(paths, &task_id, err))?;
-        let limit = env_cfg
-            .max_review_cycles
-            .or_else(|| coordinator_cfg.and_then(|c| c.max_review_cycles));
         crate::coordinator::review_budget::reserve(&mut assignment, limit, attempts)?;
         Some(path)
     } else {
+        crate::coordinator::review_budget::prepare_fix(&mut assignment, limit)?;
         None
     };
     assignment.task_runtime.retries = Some(

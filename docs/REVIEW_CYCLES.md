@@ -11,7 +11,7 @@ outstanding reservations remain charged across restarts to enforce the limit.
 | Setting | Behavior |
 | --- | --- |
 | Unset | Unlimited reviewer attempts |
-| 0 | No new reviews |
+| 0 | No new reviews. A pending reviewer-requested fix stays on hold. |
 | 1 | One review and its correction if requested |
 | 2 | Up to two reviews, each with its requested correction |
 
@@ -24,8 +24,16 @@ verdict. Pending decisions, failed checks, and Git publication errors can still
 block delivery. Existing stops caused solely by the review limit in the review
 phase are reconsidered on the next coordinator advance.
 
+Lowering the limit below the number of charged slots (including outstanding
+reservations) puts a pending reviewer-requested correction on hold. MACC keeps
+the work and blocks both automatic and manual starts of that fix. For example,
+after two reviews, lowering the limit to one blocks the second requested fix.
+Restoring it to two lets the next coordinator advance resume the fix without
+granting a third review. Removing the limit also releases the budget hold.
+Neither change clears unrelated blockers or refunds earlier attempts.
+
 `task_runtime.review_cycles` counts completed verdicts. `task_runtime.review_usage`
-records slots used, the limit at reservation, corrections completed, and the
+records slots used, the last evaluated limit, corrections completed, and the
 review state. Older tasks retain their recorded review count. MACC omits the
 correction total when its history is unknown. Automatic runner retries, explicit
 retries and mandatory reviews all share the same slots.

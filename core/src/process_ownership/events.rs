@@ -2,6 +2,7 @@ use crate::coordinator::helpers::{
     append_coordinator_event_with_severity, ensure_coordinator_run_id, now_iso_coordinator,
     write_structured_event_jsonl,
 };
+use crate::coordinator::EventKind;
 use crate::process_ownership::{ClientIdentity, ProcessHandle};
 use serde_json::{Map, Value};
 use std::fs::{self, OpenOptions};
@@ -13,7 +14,7 @@ pub struct OwnershipEventBroadcaster;
 impl OwnershipEventBroadcaster {
     pub fn emit(
         repo_root: &Path,
-        event_type: &str,
+        event_type: EventKind,
         handle: &ProcessHandle,
         payload_fields: Map<String, Value>,
     ) {
@@ -27,7 +28,7 @@ impl OwnershipEventBroadcaster {
                 if reader.mode == crate::coordinator_storage::CoordinatorStorageMode::Json {
                     write_structured_event_jsonl(
                         repo_root,
-                        event_type,
+                        event_type.as_str(),
                         "-",
                         "ownership",
                         &message,
@@ -47,7 +48,7 @@ impl OwnershipEventBroadcaster {
             });
         if let Err(err) = result {
             tracing::warn!(
-                event_type = event_type,
+                event_type = event_type.as_str(),
                 process_kind = ?handle.kind,
                 pid = handle.pid,
                 "failed to append ownership event: {}",
@@ -56,7 +57,7 @@ impl OwnershipEventBroadcaster {
         }
         if let Err(err) = append_event_jsonl(repo_root, &raw_event) {
             tracing::warn!(
-                event_type = event_type,
+                event_type = event_type.as_str(),
                 process_kind = ?handle.kind,
                 pid = handle.pid,
                 "failed to append ownership event jsonl: {}",
@@ -69,7 +70,7 @@ impl OwnershipEventBroadcaster {
 pub fn emit_ownership_claimed(repo_root: &Path, handle: &ProcessHandle, client: &ClientIdentity) {
     OwnershipEventBroadcaster::emit(
         repo_root,
-        "ownership_claimed",
+        EventKind::OwnershipClaimed,
         handle,
         client_payload(client),
     );
@@ -78,18 +79,28 @@ pub fn emit_ownership_claimed(repo_root: &Path, handle: &ProcessHandle, client: 
 pub fn emit_ownership_released(repo_root: &Path, handle: &ProcessHandle, client: &ClientIdentity) {
     OwnershipEventBroadcaster::emit(
         repo_root,
-        "ownership_released",
+        EventKind::OwnershipReleased,
         handle,
         client_payload(client),
     );
 }
 
 pub fn emit_viewer_joined(repo_root: &Path, handle: &ProcessHandle, client: &ClientIdentity) {
-    OwnershipEventBroadcaster::emit(repo_root, "viewer_joined", handle, client_payload(client));
+    OwnershipEventBroadcaster::emit(
+        repo_root,
+        EventKind::ViewerJoined,
+        handle,
+        client_payload(client),
+    );
 }
 
 pub fn emit_viewer_left(repo_root: &Path, handle: &ProcessHandle, client: &ClientIdentity) {
-    OwnershipEventBroadcaster::emit(repo_root, "viewer_left", handle, client_payload(client));
+    OwnershipEventBroadcaster::emit(
+        repo_root,
+        EventKind::ViewerLeft,
+        handle,
+        client_payload(client),
+    );
 }
 
 pub fn emit_takeover_requested(
@@ -103,7 +114,7 @@ pub fn emit_takeover_requested(
         "request_id".to_string(),
         Value::String(request_id.to_string()),
     );
-    OwnershipEventBroadcaster::emit(repo_root, "takeover_requested", handle, payload);
+    OwnershipEventBroadcaster::emit(repo_root, EventKind::TakeoverRequested, handle, payload);
 }
 
 pub fn emit_takeover_accepted(
@@ -117,7 +128,7 @@ pub fn emit_takeover_accepted(
         "request_id".to_string(),
         Value::String(request_id.to_string()),
     );
-    OwnershipEventBroadcaster::emit(repo_root, "takeover_accepted", handle, payload);
+    OwnershipEventBroadcaster::emit(repo_root, EventKind::TakeoverAccepted, handle, payload);
 }
 
 pub fn emit_takeover_rejected(
@@ -131,11 +142,16 @@ pub fn emit_takeover_rejected(
         "request_id".to_string(),
         Value::String(request_id.to_string()),
     );
-    OwnershipEventBroadcaster::emit(repo_root, "takeover_rejected", handle, payload);
+    OwnershipEventBroadcaster::emit(repo_root, EventKind::TakeoverRejected, handle, payload);
 }
 
 pub fn emit_owner_stale(repo_root: &Path, handle: &ProcessHandle, client: &ClientIdentity) {
-    OwnershipEventBroadcaster::emit(repo_root, "owner_stale", handle, client_payload(client));
+    OwnershipEventBroadcaster::emit(
+        repo_root,
+        EventKind::OwnerStale,
+        handle,
+        client_payload(client),
+    );
 }
 
 pub fn emit_takeover_timeout(
@@ -151,7 +167,7 @@ pub fn emit_takeover_timeout(
         Value::String(request_id.to_string()),
     );
     payload.insert("policy".to_string(), Value::String(policy.to_string()));
-    OwnershipEventBroadcaster::emit(repo_root, "takeover_timeout", handle, payload);
+    OwnershipEventBroadcaster::emit(repo_root, EventKind::TakeoverTimeout, handle, payload);
 }
 
 pub fn emit_ownership_heartbeat(
@@ -167,7 +183,7 @@ pub fn emit_ownership_heartbeat(
             Value::String(request_id.to_string()),
         );
     }
-    OwnershipEventBroadcaster::emit(repo_root, "ownership_heartbeat", handle, payload);
+    OwnershipEventBroadcaster::emit(repo_root, EventKind::OwnershipHeartbeat, handle, payload);
 }
 
 fn client_payload(client: &ClientIdentity) -> Map<String, Value> {
@@ -183,10 +199,14 @@ fn serialize_message(handle: &ProcessHandle, payload_fields: Map<String, Value>)
     Value::Object(message).to_string()
 }
 
-fn build_raw_event(event_type: &str, message: &str, payload_fields: &Map<String, Value>) -> Value {
+fn build_raw_event(
+    event_type: EventKind,
+    message: &str,
+    payload_fields: &Map<String, Value>,
+) -> Value {
     let seq = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
     let mut obj = serde_json::json!({
-        "schema_version": "1",
+        "schema_version": crate::coordinator::COORDINATOR_EVENT_SCHEMA_VERSION,
         "event_id": format!("evt-{}---{}", event_type, seq),
         "run_id": ensure_coordinator_run_id(),
         "seq": seq,
@@ -194,7 +214,7 @@ fn build_raw_event(event_type: &str, message: &str, payload_fields: &Map<String,
         "source": "coordinator:native",
         "task_id": "-",
         "type": event_type,
-        "phase": "ownership",
+        "phase": crate::coordinator::EventPhase::Ownership,
         "status": "info",
         "severity": "info",
         "payload": {

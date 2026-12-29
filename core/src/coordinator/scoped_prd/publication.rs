@@ -4,6 +4,44 @@ use super::*;
 use crate::plan::ActionStatus;
 use project_ownership::{Inventory, ScopedWrite};
 
+/// Retry evidence only. Keep this projection in sync with Publication::check.
+/// A missing entry and an invalid inventory both fence an existing contract,
+/// but repairing either must allow the normal authority checks to run again.
+pub(crate) fn ownership_revision(worker: &Path) -> String {
+    let Ok(inventory) = project_ownership::read(&ProjectPaths::from_root(worker)) else {
+        return "invalid".into();
+    };
+    crate::coordinator::decisions::digest(&(
+        inventory.files.get(NAME),
+        inventory.protected.contains(NAME),
+        inventory.scoped_write,
+    ))
+}
+
+/// Before ownership was fingerprinted the only evidence of this refusal was
+/// the saved diagnostic. It may prompt a recheck, never authorize a write.
+pub(crate) fn legacy_ownership_refusal(task: &Task) -> bool {
+    let rt = &task.task_runtime;
+    if rt.last_error_origin.as_deref() != Some("decision_context_refresh") {
+        return false;
+    }
+    let Some(cause) = rt.last_error_message.as_deref().and_then(|message| {
+        message.strip_prefix("DM_STALE: native context reconciliation blocked: ")
+    }) else {
+        return false;
+    };
+    cause.starts_with("Validation error: Invalid generated-file provenance:")
+        || task
+            .worktree_path()
+            .or(rt.last_worktree_path.as_deref())
+            .is_some_and(|worker| {
+                cause
+                    == Incident::unverified(Path::new(worker), &task.id)
+                        .refused()
+                        .to_string()
+            })
+}
+
 pub(crate) struct Publication {
     paths: ProjectPaths,
     bytes: Vec<u8>,

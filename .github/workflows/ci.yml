@@ -58,7 +58,14 @@ jobs:
       - name: Lint
         run: make lint
 
+      - name: Install event schema validator
+        run: |
+          python3 -m venv "$RUNNER_TEMP/event-schema"
+          "$RUNNER_TEMP/event-schema/bin/python" -m pip install jsonschema==4.26.0 rfc3339-validator==0.1.4
+
       - name: Test
+        env:
+          MACC_EVENT_SCHEMA_PYTHON: ${{ runner.temp }}/event-schema/bin/python
         run: make test
 
       - name: Installer smoke tests

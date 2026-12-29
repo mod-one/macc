@@ -1,6 +1,7 @@
 //! The same validated unblock/repair operation for offline and owner-loop execution.
 use super::*;
 use crate::coordinator::control::Request;
+use crate::coordinator::EventKind;
 #[path = "coordinator_unblock_intent.rs"]
 mod intent;
 #[path = "coordinator_protocol_recovery.rs"]
@@ -334,7 +335,7 @@ fn apply_inner(
     );
     crate::coordinator::helpers::append_coordinator_event_with_severity(
         &paths.root,
-        "task_unblocked",
+        EventKind::TaskUnblocked,
         task_id,
         "dispatch",
         next_state.as_str(),

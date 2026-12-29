@@ -2,6 +2,7 @@
 use super::{
     decisions::PublishedPrd, model::Task, repair_handoff::checkout, RuntimeStatus, WorkflowState,
 };
+use crate::coordinator::EventKind;
 use std::path::Path;
 
 const ERROR_KEY: &str = "retained_reconciliation_error";
@@ -184,7 +185,7 @@ pub(crate) fn reconcile(
                             clear_failure(task);
                             let _ = super::helpers::append_coordinator_event_with_severity(
                                 root,
-                                "conflict_repair",
+                                EventKind::ConflictRepair,
                                 &task.id,
                                 "fix",
                                 "started",
@@ -224,7 +225,7 @@ pub(crate) fn reconcile(
                 tracing::warn!(task_id=%task.id,phase=?task.task_runtime.current_phase,error=%error,"Retained task reconciliation blocked; unrelated tasks remain eligible");
                 let _ = super::helpers::append_coordinator_event_with_severity(
                     root,
-                    "task_blocked",
+                    EventKind::TaskBlocked,
                     &task.id,
                     task.task_runtime.current_phase.as_deref().unwrap_or("run"),
                     super::worktree_roles::OWNERSHIP_CODE,

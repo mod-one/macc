@@ -1,3 +1,4 @@
+mod event_log;
 mod heartbeats;
 pub(crate) mod performer_outbox;
 mod reader;
@@ -20,7 +21,7 @@ use std::str::FromStr;
 /// Stored in SQLite's `user_version` once `init_schema` has run. Bump it
 /// whenever `init_schema` gains a table or an index, so existing databases
 /// pick the change up.
-const SQLITE_SCHEMA_VERSION: i64 = 3;
+const SQLITE_SCHEMA_VERSION: i64 = 4;
 
 /// Event types emitted on every performer or coordinator heartbeat. They are
 /// most of the event log and never carry a result, an error or a decision.
@@ -656,8 +657,8 @@ impl SqliteStorage {
                 backend: "sqlite",
                 message: format!("Failed to serialize event payload: {}", e),
             })?;
-        let raw_json = serde_json::to_string(&json!({
-            "schema_version":"1",
+        let record = CoordinatorEventRecord::from_value(json!({
+            "schema_version":crate::coordinator::COORDINATOR_EVENT_SCHEMA_VERSION,
             "event_id": event_id,
             "run_id": run_id,
             "seq": seq,
@@ -665,11 +666,13 @@ impl SqliteStorage {
             "source": event.source,
             "task_id": event.task_id,
             "type": event.event_type,
-            "phase": event.phase,
+            "phase": (!event.phase.is_empty()).then_some(&event.phase),
             "status": event.status,
             "payload": event.payload.as_value()
         }))
-        .map_err(|e| MaccError::Storage {
+        .map_err(MaccError::Validation)?;
+        record.validate_v1()?;
+        let raw_json = serde_json::to_string(&record).map_err(|e| MaccError::Storage {
             backend: "sqlite",
             message: format!("Failed to serialize event json: {}", e),
         })?;
@@ -889,32 +892,6 @@ impl SqliteStorage {
               last_seen_at TEXT,
               status TEXT
             );
-            CREATE TABLE IF NOT EXISTS events (
-              event_id TEXT PRIMARY KEY,
-              seq INTEGER,
-              ts TEXT,
-              source TEXT,
-              task_id TEXT,
-              event_type TEXT,
-              phase TEXT,
-              status TEXT,
-              payload_json TEXT NOT NULL,
-              raw_json TEXT NOT NULL
-            );
-            -- Ghost cleanup looks up whether a task already reported a result,
-            -- once per dead-PID candidate. Without this the lookup scans the
-            -- whole event log, which is dominated by heartbeats and grows all
-            -- run long.
-            CREATE INDEX IF NOT EXISTS idx_events_task_type
-              ON events (task_id, event_type);
-            -- Event readers walk the log in `seq` order, usually from the newest
-            -- end and only for the last few rows. Without this, every read sorts
-            -- the whole table first.
-            CREATE INDEX IF NOT EXISTS idx_events_seq
-              ON events (seq, event_id);
-            -- Latest-event-of-a-type lookups (concurrency, cleanup markers).
-            CREATE INDEX IF NOT EXISTS idx_events_type_seq
-              ON events (event_type, seq);
             CREATE TABLE IF NOT EXISTS cursors (
               name TEXT PRIMARY KEY,
               path TEXT,
@@ -981,6 +958,7 @@ impl SqliteStorage {
             [],
         )
         .map_err(sql_err)?;
+        event_log::migrate(conn)?;
         if version < 2 {
             // Logs written before heartbeats were pruned on append: keep the
             // last heartbeat of each task and give the space back.
@@ -2153,36 +2131,6 @@ impl SqliteStorage {
         Ok(events)
     }
 
-    /// Up to `limit` events with a `seq` above `after_seq`, oldest first: what
-    /// a live stream has not delivered yet.
-    pub fn load_events_after(
-        &self,
-        after_seq: i64,
-        limit: usize,
-    ) -> Result<Vec<CoordinatorEventRecord>> {
-        let conn = self.open()?;
-        self.init_schema(&conn)?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT raw_json FROM events WHERE seq > ?1 ORDER BY seq ASC, event_id ASC LIMIT ?2",
-            )
-            .map_err(sql_err)?;
-        let rows = stmt
-            .query_map(params![after_seq, limit as i64], |row| {
-                row.get::<_, String>(0)
-            })
-            .map_err(sql_err)?;
-        let mut events = Vec::new();
-        for row in rows {
-            if let Ok(event) =
-                serde_json::from_str::<CoordinatorEventRecord>(&row.map_err(sql_err)?)
-            {
-                events.push(event);
-            }
-        }
-        Ok(events)
-    }
-
     /// The `seq` of a stored event.
     pub fn event_seq(&self, event_id: &str) -> Result<Option<i64>> {
         let conn = self.open()?;
@@ -2232,15 +2180,14 @@ impl SqliteStorage {
         };
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT raw_json FROM events {filter} ORDER BY seq DESC, event_id DESC"
+                "SELECT rowid,raw_json FROM events {filter} ORDER BY rowid DESC"
             ))
             .map_err(sql_err)?;
         let mut rows = stmt
             .query(rusqlite::params_from_iter(values))
             .map_err(sql_err)?;
         while let Some(row) = rows.next().map_err(sql_err)? {
-            let raw: String = row.get(0).map_err(sql_err)?;
-            let Ok(event) = serde_json::from_str::<CoordinatorEventRecord>(&raw) else {
+            let Some(event) = event_log::decode(row).map_err(sql_err)? else {
                 continue;
             };
             if visit(event).is_break() {
@@ -2249,26 +2196,45 @@ impl SqliteStorage {
         }
         Ok(())
     }
-}
 
-impl CoordinatorStorage for SqliteStorage {
-    fn load_snapshot(&self) -> Result<CoordinatorSnapshot> {
+    // Only the explicit public export requires every row to be v1. Recovery
+    // and storage migration must still be able to inspect historical data.
+    fn snapshot_for_export(&self, require_v1: bool) -> Result<CoordinatorSnapshot> {
         let conn = self.open()?;
         self.init_schema(&conn)?;
         let tx = conn.unchecked_transaction().map_err(sql_err)?;
         let registry = self.load_registry_with_conn(&tx)?;
 
+        // A portable snapshot carries producer data only. Cursor-bearing
+        // readers use event_log::decode for live delivery and pagination.
         let mut events = Vec::new();
         let mut stmt = tx
-            .prepare("SELECT raw_json FROM events ORDER BY seq ASC, event_id ASC")
+            .prepare("SELECT raw_json FROM events ORDER BY rowid")
             .map_err(sql_err)?;
         let rows = stmt
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(sql_err)?;
-        for row in rows {
+        for (index, row) in rows.enumerate() {
             let raw = row.map_err(sql_err)?;
-            if let Ok(v) = serde_json::from_str::<CoordinatorEventRecord>(&raw) {
-                events.push(v);
+            let parsed = serde_json::from_str::<CoordinatorEventRecord>(&raw);
+            if require_v1 {
+                let invalid = |reason: String| {
+                    MaccError::Validation(format!(
+                        "Cannot export coordinator v1 event at line {}: {reason}",
+                        index + 1
+                    ))
+                };
+                let mut record = parsed.map_err(|e| invalid(e.to_string()))?;
+                // Never export an ingestion position supplied in flattened producer data.
+                record.extra.remove("ingest_cursor");
+                // Older state mutations used placeholders for an absent phase.
+                if matches!(record.phase.as_deref(), Some("" | "-")) {
+                    record.phase = None;
+                }
+                record.validate_v1().map_err(|e| invalid(e.to_string()))?;
+                events.push(record);
+            } else if let Ok(record) = parsed {
+                events.push(record);
             }
         }
 
@@ -2281,6 +2247,12 @@ impl CoordinatorStorage for SqliteStorage {
             events,
             cursor,
         })
+    }
+}
+
+impl CoordinatorStorage for SqliteStorage {
+    fn load_snapshot(&self) -> Result<CoordinatorSnapshot> {
+        self.snapshot_for_export(false)
     }
 
     fn save_snapshot(&self, snapshot: &CoordinatorSnapshot) -> Result<()> {
@@ -2653,11 +2625,19 @@ pub fn coordinator_storage_import_json_to_sqlite(project_paths: &ProjectPaths) -
 }
 
 pub fn coordinator_storage_export_sqlite_to_json(project_paths: &ProjectPaths) -> Result<()> {
+    export_snapshot(project_paths, false)
+}
+
+pub(crate) fn coordinator_events_export_v1(project_paths: &ProjectPaths) -> Result<()> {
+    export_snapshot(project_paths, true)
+}
+
+fn export_snapshot(project_paths: &ProjectPaths, require_v1: bool) -> Result<()> {
     let paths = CoordinatorStoragePaths::from_project_paths(project_paths);
     let json_store = JsonStorage::new(paths.clone());
     let sqlite_store = SqliteStorage::new(paths);
     let _guard = lock_json_registry(&json_store.paths.registry_json_path)?;
-    let sqlite_snapshot = sqlite_store.load_snapshot()?;
+    let sqlite_snapshot = sqlite_store.snapshot_for_export(require_v1)?;
     json_store.write_locked_snapshot(&sqlite_snapshot)
 }
 
@@ -2677,9 +2657,10 @@ pub fn coordinator_storage_verify_parity(project_paths: &ProjectPaths) -> Result
 }
 
 pub fn append_event_sqlite(project_paths: &ProjectPaths, event: &Value) -> Result<bool> {
-    let paths = CoordinatorStoragePaths::from_project_paths(project_paths);
-    let sqlite = SqliteStorage::new(paths);
-    sqlite.append_event(event)
+    let record =
+        CoordinatorEventRecord::from_value(event.clone()).map_err(MaccError::Validation)?;
+    record.validate_v1()?;
+    append_event_record_sqlite(project_paths, &record)
 }
 
 pub fn append_event_record_sqlite(
@@ -3701,7 +3682,7 @@ mod tests {
     }
 
     #[test]
-    fn events_after_a_seq_come_in_log_order() {
+    fn events_after_a_cursor_come_in_log_order() {
         let (root, sqlite) = event_log_storage("macc_events_after");
         let ids: Vec<String> = sqlite
             .load_events_after(3, 10)

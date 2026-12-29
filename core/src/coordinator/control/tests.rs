@@ -149,6 +149,7 @@ fn historical_unblocks_are_informational_and_do_not_erase_later_failures() {
     for state in ["in_progress", "merged", "blocked"] {
         let (root, before) = fixture(state);
         let record = crate::coordinator::CoordinatorEventRecord {
+            ingest_cursor: None,
             schema_version: "1".into(),
             event_id: "old-unblock".into(),
             seq: 1,
@@ -279,6 +280,7 @@ fn ordered_failure_events_remain_effective_around_old_unblock_notifications() {
     for replay_first in [true, false] {
         let (root, _) = fixture("in_progress");
         let old = crate::coordinator::CoordinatorEventRecord {
+            ingest_cursor: None,
             schema_version: "1".into(),
             event_id: "old-unblock".into(),
             seq: 1,

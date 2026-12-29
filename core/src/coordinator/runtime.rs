@@ -3,6 +3,7 @@ use crate::coordinator::engine::{MergeTaskContext, ReviewVerdict};
 use crate::coordinator::integration::{IntegrationWorktree, PublishOutcome};
 use crate::coordinator::model::Task;
 use crate::coordinator::rate_limit::ToolThrottleRegistry;
+use crate::coordinator::EventKind;
 use crate::coordinator::{CoordinatorEventRecord, PerformerCompletionKind};
 use crate::git;
 pub use crate::process_ownership::launched_group::{LaunchedGroup, Scope};
@@ -1833,7 +1834,7 @@ pub fn merge_task_with_policy_native<FE>(
     mut emit_event: FE,
 ) -> Result<std::result::Result<(), String>>
 where
-    FE: FnMut(&str, &str, &str, &str, &str, &str),
+    FE: FnMut(EventKind, &str, &str, &str, &str, &str),
 {
     let review_skipped_at_limit = merge_context.review_skipped_at_limit;
     if let Err(error) = crate::coordinator::decisions::check_merge_receipt(
@@ -1956,7 +1957,7 @@ where
         let hook_timeout_seconds = merge_hook_timeout.unwrap_or(90);
         let hook_started = std::time::Instant::now();
         emit_event(
-            "merge_hook",
+            EventKind::MergeHook,
             task_id,
             "merge",
             "started",
@@ -1988,7 +1989,7 @@ where
                 hook_accepted = succeeded;
                 hook_output = output;
                 emit_event(
-                    "merge_hook",
+                    EventKind::MergeHook,
                     task_id,
                     "merge",
                     if timed_out {
@@ -2008,7 +2009,7 @@ where
             Err(err) => {
                 hook_output = format!("merge-fix hook execution error: {}", err);
                 emit_event(
-                    "merge_hook",
+                    EventKind::MergeHook,
                     task_id,
                     "merge",
                     "failed",
@@ -2230,7 +2231,7 @@ pub fn process_branch_cleanup_queue<FE, FL>(
     mut log_note: Option<FL>,
 ) -> Result<usize>
 where
-    FE: FnMut(&str, &str, &str, &str, &str, &str),
+    FE: FnMut(EventKind, &str, &str, &str, &str, &str),
     FL: FnMut(String),
 {
     let mut queue = load_branch_cleanup_queue(repo_root)?;
@@ -2248,7 +2249,7 @@ where
                     item.context, item.task_id, item.branch, item.base
                 );
                 emit_event(
-                    "branch_cleanup",
+                    EventKind::BranchCleanup,
                     &item.task_id,
                     &item.phase,
                     "success",
@@ -2263,7 +2264,7 @@ where
                     item.context, item.task_id, item.branch, item.base, reason
                 );
                 emit_event(
-                    "branch_cleanup",
+                    EventKind::BranchCleanup,
                     &item.task_id,
                     &item.phase,
                     "skipped",
@@ -2279,7 +2280,7 @@ where
                         item.context, item.task_id, item.branch, item.base, err
                     );
                     emit_event(
-                        "branch_cleanup",
+                        EventKind::BranchCleanup,
                         &item.task_id,
                         &item.phase,
                         "failed",
@@ -2341,7 +2342,7 @@ pub fn report_branch_cleanup_outcome<FE, FW>(
     mut emit_event: FE,
     mut warn: FW,
 ) where
-    FE: FnMut(&str, &str, &str, &str, &str, &str),
+    FE: FnMut(EventKind, &str, &str, &str, &str, &str),
     FW: FnMut(String),
 {
     let task_ref = task_id.unwrap_or("unknown");
@@ -2351,7 +2352,14 @@ pub fn report_branch_cleanup_outcome<FE, FW>(
                 "branch cleanup success context={} task={} branch={} base={}",
                 context, task_ref, branch, base
             );
-            emit_event("branch_cleanup", task_ref, phase, "success", &msg, "info");
+            emit_event(
+                EventKind::BranchCleanup,
+                task_ref,
+                phase,
+                "success",
+                &msg,
+                "info",
+            );
         }
         Ok(BranchCleanupResult::Skipped { reason }) => {
             let msg = format!(
@@ -2360,7 +2368,7 @@ pub fn report_branch_cleanup_outcome<FE, FW>(
             );
             warn(format!("warning: {}", msg));
             emit_event(
-                "branch_cleanup",
+                EventKind::BranchCleanup,
                 task_ref,
                 phase,
                 "skipped",
@@ -2375,7 +2383,7 @@ pub fn report_branch_cleanup_outcome<FE, FW>(
             );
             warn(format!("warning: {}", msg));
             emit_event(
-                "branch_cleanup",
+                EventKind::BranchCleanup,
                 task_ref,
                 phase,
                 "deferred",

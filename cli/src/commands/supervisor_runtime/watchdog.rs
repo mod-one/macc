@@ -8,12 +8,17 @@ use macc_core::{
 use serde_json::json;
 use std::time::Duration;
 
-#[derive(PartialEq)]
-pub(super) struct Observation {
+#[derive(Debug, PartialEq)]
+pub(super) struct ConfirmationKey {
     run_id: String,
     pid: i64,
     epoch: i64,
     tick: DateTime<Utc>,
+    progress: Option<tick_progress::TickProgress>,
+}
+
+struct Observation {
+    key: ConfirmationKey,
     progress: Option<tick_progress::TickProgress>,
     recovery_limit_reached: bool,
 }
@@ -38,12 +43,13 @@ impl Observation {
         {
             return Ok(None);
         }
-        let mut progress = tick_progress::read(&paths.root)?.filter(|p| p.matches_run(run));
+        let progress = tick_progress::read(&paths.root)?.filter(|p| p.matches_run(run));
         if state_runtime::read_coordinator_pause_file(&paths.root)?.is_some_and(|p| p.paused) {
             return Ok(None);
         }
         let mut recovery_limit_reached = false;
-        if let Some(stage) = &mut progress {
+        let mut key_progress = progress.clone();
+        if let Some(stage) = &mut key_progress {
             if !overdue(stage.since_ms) {
                 return Ok(None);
             }
@@ -51,8 +57,8 @@ impl Observation {
             let cap = window_ms.saturating_mul(i64::from(tick_progress::recovery::MAX_WINDOWS));
             let now_ms = now.timestamp_millis();
             if now_ms.saturating_sub(stage.since_ms) >= cap {
-                // Late milestones must not defeat the two matching observations
-                // or the final comparison under the coordinator tick lock.
+                // Even the first late milestone must not reset confirmation.
+                // Only normalize the key. The report needs the final tick intact.
                 recovery_limit_reached = stage.milestones(now_ms).next().is_some();
                 stage.recovery.clear();
             } else if stage.milestones(now_ms).any(|(_, m)| !overdue(m.at_ms)) {
@@ -60,10 +66,13 @@ impl Observation {
             }
         }
         Ok(Some(Self {
-            run_id: run.run_id.clone(),
-            epoch: run.epoch,
-            pid: run.pid,
-            tick,
+            key: ConfirmationKey {
+                run_id: run.run_id.clone(),
+                epoch: run.epoch,
+                pid: run.pid,
+                tick,
+                progress: key_progress,
+            },
             progress,
             recovery_limit_reached,
         }))
@@ -74,12 +83,13 @@ pub(super) fn inspect(
     paths: &ProjectPaths,
     run: Option<&CoordinatorRun>,
     window: u64,
-    previous: &mut Option<Observation>,
+    previous: &mut Option<ConfirmationKey>,
 ) -> Result<bool> {
     let candidate = run
         .map(|r| Observation::stale(paths, r, window))
         .transpose()?
-        .flatten();
+        .flatten()
+        .map(|observed| observed.key);
     let confirmed = candidate.is_some() && candidate == *previous;
     *previous = candidate;
     if !confirmed {
@@ -118,7 +128,7 @@ pub(super) fn inspect(
     let Some(observed) = Observation::stale(paths, &latest, window)? else {
         return Ok(false);
     };
-    if previous.as_ref() != Some(&observed) || !group.is_running()? {
+    if previous.as_ref() != Some(&observed.key) || !group.is_running()? {
         return Ok(false);
     }
     // The managed command can be a wrapper. Its private session must contain the stalled engine.
@@ -141,7 +151,7 @@ pub(super) fn inspect(
     let since = observed
         .progress
         .as_ref()
-        .map_or(observed.tick.timestamp_millis(), |p| p.since_ms);
+        .map_or(observed.key.tick.timestamp_millis(), |p| p.since_ms);
     let elapsed = now.timestamp_millis().saturating_sub(since) / 1000;
     let reason = if observed.recovery_limit_reached {
         format!("Supervisor stopped a coordinator at the recovery time limit ({stage}, {elapsed}s)")
@@ -152,7 +162,7 @@ pub(super) fn inspect(
         super::write_json(
             &paths.root.join(".macc/log/supervisor/stall.json"),
             &json!({"timestamp":now.to_rfc3339(),"run_id":latest.run_id,"pid":latest.pid,"epoch":latest.epoch,
-                "last_tick_at":observed.tick.to_rfc3339(),"stage":stage,"stage_elapsed_seconds":elapsed,"workers":workers,
+                "last_tick_at":observed.key.tick.to_rfc3339(),"stage":stage,"stage_elapsed_seconds":elapsed,"workers":workers,
                 "recovery_limit_reached":observed.recovery_limit_reached,
                 "recovery":observed.progress.as_ref().map(|p| &p.recovery),
                 "reason":reason }),
@@ -169,6 +179,17 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn final_check_reads_the_live_tick_before_stopping_the_registered_session() {
+        check_stall_report(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn late_milestone_is_reported_without_extending_the_recovery_limit() {
+        check_stall_report(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_stall_report(capped: bool) {
         use macc_core::process_ownership::launched_group::LaunchedGroup;
         use managed_command_registry::{ManagedCommandRecord, ManagedCommandRegistry};
         use std::{os::unix::process::CommandExt, process::Command};
@@ -224,11 +245,11 @@ mod tests {
         store.upsert_coordinator_run(&stale).unwrap();
         let mut observation = None;
         let now = Utc::now().timestamp_millis();
-        let handoff = |at_ms| {
+        let handoff = |since_ms, step: &str, at_ms| {
             let tick = json!({
                 "run_id":stale.run_id, "epoch":stale.epoch, "pid":pid,
-                "stage":tick_progress::recovery::STARTUP, "since_ms":now-650_000,
-                "recovery":{"A":{"step":"checkout_published","at_ms":at_ms}}
+                "stage":tick_progress::recovery::STARTUP, "since_ms":since_ms,
+                "recovery":{"A":{"step":step,"at_ms":at_ms}}
             });
             macc_core::atomic_write(
                 &paths,
@@ -238,24 +259,36 @@ mod tests {
             .unwrap();
         };
         // The handoff has run for over two windows, but checkout just completed.
-        handoff(now - 5_000);
+        handoff(now - 650_000, "checkout_published", now - 5_000);
         for _ in 0..2 {
             assert!(!inspect(&paths, Some(&stale), 300, &mut observation).unwrap());
             assert!(observation.is_none());
         }
         assert!(child.try_wait().unwrap().is_none());
-        // Simulate the same handoff stuck after checkout for a full window.
-        handoff(now - 310_000);
-        assert!(!inspect(&paths, Some(&stale), 300, &mut observation).unwrap());
+        let (window, step, at_ms) = if capped {
+            // Checkout completed just before the cap. Finalization arrived
+            // just after it, between the first and second observations.
+            let cap = i64::from(tick_progress::recovery::MAX_WINDOWS) * 30_000;
+            let since = now - cap - 1_000;
+            handoff(since, "checkout_published", now - 2_000);
+            assert!(!inspect(&paths, Some(&stale), 30, &mut observation).unwrap());
+            handoff(since, "finalized", now);
+            (30, "finalized", now)
+        } else {
+            // Simulate the same handoff stuck after checkout for a full window.
+            handoff(now - 650_000, "checkout_published", now - 310_000);
+            assert!(!inspect(&paths, Some(&stale), 300, &mut observation).unwrap());
+            (300, "checkout_published", now - 310_000)
+        };
         assert!(observation.is_some());
-        assert!(inspect(&paths, Some(&stale), 300, &mut observation).unwrap());
+        assert!(inspect(&paths, Some(&stale), window, &mut observation).unwrap());
         assert!(!child.wait().unwrap().success());
         let bytes = std::fs::read(paths.root.join(".macc/log/supervisor/stall.json")).unwrap();
         let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(report["pid"], pid);
         assert_eq!(report["epoch"], 3);
-        assert_eq!(report["recovery_limit_reached"], false);
-        assert_eq!(report["recovery"]["A"]["step"], "checkout_published");
+        assert_eq!(report["recovery_limit_reached"], capped);
+        assert_eq!(report["recovery"], json!({"A":{"step":step,"at_ms":at_ms}}));
         assert!(report["stage_elapsed_seconds"].as_i64().unwrap() > 30);
     }
 
@@ -308,7 +341,20 @@ mod tests {
         assert!(capped.recovery_limit_reached);
         stage.recovery.get_mut("A").unwrap().step = tick_progress::recovery::Step::Finalized;
         macc_core::atomic_write(&paths, &path, &serde_json::to_vec(&stage).unwrap()).unwrap();
-        assert!(Observation::stale(&paths, &run, 30).unwrap() == Some(capped));
+        let late = Observation::stale(&paths, &run, 30).unwrap().unwrap();
+        assert_eq!(late.key, capped.key);
+        assert_eq!(late.progress.unwrap(), stage);
+        // The reason may change when the very first milestone arrives late.
+        // The confirmation key must still match the earlier empty tick.
+        stage.recovery.clear();
+        macc_core::atomic_write(&paths, &path, &serde_json::to_vec(&stage).unwrap()).unwrap();
+        let empty = Observation::stale(&paths, &run, 30).unwrap().unwrap();
+        assert!(!empty.recovery_limit_reached);
+        assert_eq!(empty.key, capped.key);
+        stage.since_ms -= 1;
+        macc_core::atomic_write(&paths, &path, &serde_json::to_vec(&stage).unwrap()).unwrap();
+        let different_stage = Observation::stale(&paths, &run, 30).unwrap().unwrap();
+        assert_ne!(different_stage.key, capped.key);
         stage.since_ms = now - 70_000;
         stage.epoch = 1;
         macc_core::atomic_write(&paths, &path, &serde_json::to_vec(&stage).unwrap()).unwrap();

@@ -1,6 +1,7 @@
 //! Shared pre-spawn checks for initial dispatch and retry of retained Apply failures.
 use super::launch::decision_environment;
 use super::*;
+use crate::coordinator::EventKind;
 pub(crate) struct Prepared {
     pub(crate) current_exe: PathBuf,
     pub(crate) epoch: i64,
@@ -54,7 +55,7 @@ pub(super) async fn prepare(
         let error = worktree_apply_error(repo_root, claim, &apply_output);
         let _ = append_coordinator_event_with_severity(
             repo_root,
-            "worktree_apply_failed",
+            EventKind::WorktreeApplyFailed,
             &claim.task_id,
             "dispatch",
             "failed",

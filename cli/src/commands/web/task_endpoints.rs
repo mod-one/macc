@@ -18,8 +18,7 @@ use std::time::Duration;
 use super::registry::{collect_registry_events, not_found_task, requeue_task, task_to_api};
 use super::sse::{
     build_coordinator_sse_event, build_heartbeat_sse_event, coordinator_events_after,
-    initial_coordinator_events, pending_events_after, register_web_viewers,
-    resolve_source_seq_cursor, web_client_id, EventsQuery,
+    initial_coordinator_events, register_web_viewers, resume_id, web_client_id, EventsQuery,
 };
 
 const SSE_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -343,15 +342,8 @@ pub(super) async fn task_stream_handler(
             .ok_or_else(|| not_found_task(&task_id))?;
     }
 
-    let last_event_id = query.last_event_id.clone().or_else(|| {
-        headers
-            .get("last-event-id")
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned)
-    });
-    let (initial_events, last_event_id) = initial_coordinator_events(&state, last_event_id)
+    let last_event_id = resume_id(&query, &headers);
+    let (initial_events, cursor) = initial_coordinator_events(&state, last_event_id)
         .await
         .map_err(ApiError::from)?;
     let viewer_guards =
@@ -361,7 +353,7 @@ pub(super) async fn task_stream_handler(
         state,
         task_id,
         initial_events,
-        last_event_id,
+        cursor,
         viewer_guards,
         SSE_POLL_INTERVAL,
         SSE_HEARTBEAT_INTERVAL,
@@ -371,16 +363,15 @@ pub(super) async fn task_stream_handler(
 fn task_event_stream(
     state: WebState,
     task_id: String,
-    initial_events: Vec<CoordinatorEvent>,
-    last_event_id: Option<String>,
+    initial_events: std::collections::VecDeque<CoordinatorEvent>,
+    mut cursor: i64,
     viewer_guards: Vec<macc_core::service::process_ownership::ProcessViewerGuard>,
     poll_interval: Duration,
     heartbeat_interval: Duration,
 ) -> impl tokio_stream::Stream<Item = std::result::Result<Event, Infallible>> {
     stream! {
         let _viewer_guards = viewer_guards;
-        let mut source_seq_cursor = resolve_source_seq_cursor(&initial_events, last_event_id.as_deref());
-        let mut pending_events = pending_events_after(&initial_events, source_seq_cursor);
+        let mut pending_events = initial_events;
         let mut poll_tick = tokio::time::interval(poll_interval);
         let mut heartbeat_tick = tokio::time::interval(heartbeat_interval);
         poll_tick.tick().await;
@@ -388,7 +379,7 @@ fn task_event_stream(
 
         loop {
             while let Some(event) = pending_events.pop_front() {
-                source_seq_cursor = source_seq_cursor.max(event.seq);
+                cursor = event.ingest_cursor().unwrap_or(cursor + 1);
 
                 let is_heartbeat = event.event_type == "heartbeat";
                 let is_task_match = event.task_id.as_deref() == Some(&task_id);
@@ -399,7 +390,7 @@ fn task_event_stream(
 
             tokio::select! {
                 _ = poll_tick.tick() => {
-                    match coordinator_events_after(&state, source_seq_cursor).await {
+                    match coordinator_events_after(&state, cursor).await {
                         Ok(events) => {
                             pending_events = events;
                         }
@@ -409,7 +400,7 @@ fn task_event_stream(
                     }
                 }
                 _ = heartbeat_tick.tick() => {
-                    yield Ok(build_heartbeat_sse_event(source_seq_cursor));
+                    yield Ok(build_heartbeat_sse_event(cursor));
                 }
             }
         }

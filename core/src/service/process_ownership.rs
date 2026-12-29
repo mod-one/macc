@@ -1,3 +1,4 @@
+use crate::coordinator::EventKind;
 use crate::process_ownership::{
     emit_ownership_claimed, emit_ownership_released, emit_takeover_accepted,
     emit_takeover_rejected, emit_takeover_requested, emit_viewer_joined, emit_viewer_left,
@@ -49,7 +50,7 @@ pub fn register_process(repo_root: &Path, handle: ProcessHandle) -> Result<()> {
         store.upsert_record(record);
         Ok(())
     })?;
-    OwnershipEventBroadcaster::emit(repo_root, "process_registered", &handle, Map::new());
+    OwnershipEventBroadcaster::emit(repo_root, EventKind::ProcessRegistered, &handle, Map::new());
     Ok(())
 }
 

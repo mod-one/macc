@@ -37,15 +37,8 @@ pub(super) async fn events_handler(
     Sse<impl tokio_stream::Stream<Item = std::result::Result<Event, Infallible>>>,
     ApiError,
 > {
-    let last_event_id = query.last_event_id.clone().or_else(|| {
-        headers
-            .get("last-event-id")
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned)
-    });
-    let (initial_events, last_event_id) = initial_coordinator_events(&state, last_event_id)
+    let last_event_id = resume_id(&query, &headers);
+    let (initial_events, cursor) = initial_coordinator_events(&state, last_event_id)
         .await
         .map_err(ApiError::from)?;
     let viewer_guards =
@@ -54,7 +47,7 @@ pub(super) async fn events_handler(
     Ok(Sse::new(coordinator_event_stream(
         state,
         initial_events,
-        last_event_id,
+        cursor,
         viewer_guards,
         SSE_POLL_INTERVAL,
         SSE_HEARTBEAT_INTERVAL,
@@ -63,16 +56,15 @@ pub(super) async fn events_handler(
 
 pub(super) fn coordinator_event_stream(
     state: WebState,
-    initial_events: Vec<CoordinatorEvent>,
-    last_event_id: Option<String>,
+    initial_events: std::collections::VecDeque<CoordinatorEvent>,
+    mut cursor: i64,
     viewer_guards: Vec<macc_core::service::process_ownership::ProcessViewerGuard>,
     poll_interval: Duration,
     heartbeat_interval: Duration,
 ) -> impl tokio_stream::Stream<Item = std::result::Result<Event, Infallible>> {
     stream! {
         let _viewer_guards = viewer_guards;
-        let mut source_seq_cursor = resolve_source_seq_cursor(&initial_events, last_event_id.as_deref());
-        let mut pending_events = pending_events_after(&initial_events, source_seq_cursor);
+        let mut pending_events = initial_events;
         let mut last_ownership_token =
             macc_core::process_ownership::ownership_change_token(&state.paths.root);
         let mut poll_tick = tokio::time::interval(poll_interval);
@@ -82,13 +74,13 @@ pub(super) fn coordinator_event_stream(
 
         loop {
             while let Some(event) = pending_events.pop_front() {
-                source_seq_cursor = source_seq_cursor.max(event.seq);
+                cursor = event.ingest_cursor().unwrap_or(cursor + 1);
                 yield Ok(build_coordinator_sse_event(&event));
             }
 
             tokio::select! {
                 _ = poll_tick.tick() => {
-                    match coordinator_events_after(&state, source_seq_cursor).await {
+                    match coordinator_events_after(&state, cursor).await {
                         Ok(events) => {
                             pending_events = events;
                         }
@@ -105,12 +97,12 @@ pub(super) fn coordinator_event_stream(
                             .any(|e| e.phase.as_deref() == Some("ownership"));
                         if !has_ownership_event {
                             // Synthetic notifications share the last delivered database cursor.
-                            yield Ok(build_ownership_changed_sse_event(source_seq_cursor));
+                            yield Ok(build_ownership_changed_sse_event(cursor));
                         }
                     }
                 }
                 _ = heartbeat_tick.tick() => {
-                    yield Ok(build_heartbeat_sse_event(source_seq_cursor));
+                    yield Ok(build_heartbeat_sse_event(cursor));
                 }
             }
         }
@@ -164,75 +156,108 @@ pub(super) fn register_web_viewers(
     Ok(viewer_guards)
 }
 
-/// Where live streams read events from. The coordinator database answers
-/// "what is new since seq N" from an index; the engine call loads the whole
-/// log and is kept for projects without one (and for engines in tests).
-fn storage_with_events(paths: &macc_core::ProjectPaths) -> Option<SqliteStorage> {
-    let storage_paths = CoordinatorStoragePaths::from_project_paths(paths);
-    // Never create a database just to stream from it.
-    if !storage_paths.sqlite_path.exists() {
-        return None;
-    }
-    let sqlite = SqliteStorage::new(storage_paths);
-    sqlite
-        .has_snapshot_data()
-        .unwrap_or(false)
-        .then_some(sqlite)
+pub(super) fn resume_id(query: &EventsQuery, headers: &HeaderMap) -> Option<String> {
+    // A native EventSource reconnect can carry a newer position than its URL.
+    headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .or_else(|| query.last_event_id.clone())
 }
 
-/// The events to send on connect (those after the client's last event, or
-/// the recent backlog) and the last event id the stream resumes from. A
-/// resumed position comes back as `cursor-<seq>`, so the stream does not
-/// restart from the first event when nothing new arrived yet.
+fn storage_with_events(
+    paths: &macc_core::ProjectPaths,
+) -> macc_core::Result<Option<SqliteStorage>> {
+    let storage_paths = CoordinatorStoragePaths::from_project_paths(paths);
+    if !storage_paths.sqlite_path.exists() {
+        return Ok(None);
+    }
+    let sqlite = SqliteStorage::new(storage_paths);
+    // Never switch cursor domains on a transient database error.
+    Ok((sqlite.latest_event_cursor()? > 0 || sqlite.has_snapshot_data()?).then_some(sqlite))
+}
+
+fn cursor_id(cursor: i64) -> String {
+    format!("cursor-v2-{cursor}")
+}
+
+fn parse_cursor(id: &str) -> Option<i64> {
+    id.strip_prefix("cursor-v2-")?
+        .parse()
+        .ok()
+        .filter(|n| *n >= 0)
+}
+
+/// Legacy producer IDs still identify an exact row. Old numeric, heartbeat,
+/// pruned or unknown IDs cannot safely identify a prefix of the log. Replay
+/// retained evidence from zero, in pages, instead of skipping to the tail.
 pub(super) async fn initial_coordinator_events(
     state: &WebState,
     last_event_id: Option<String>,
-) -> macc_core::Result<(Vec<CoordinatorEvent>, Option<String>)> {
+) -> macc_core::Result<(VecDeque<CoordinatorEvent>, i64)> {
     let state = state.clone();
-    blocking(move || match storage_with_events(&state.paths) {
+    blocking(move || match storage_with_events(&state.paths)? {
         Some(sqlite) => {
-            let resumed = match last_event_id.as_deref() {
-                Some(id) => sqlite
-                    .event_seq(id)?
-                    .or_else(|| parse_source_seq_from_sse_id(id)),
-                None => None,
-            };
-            let records = match resumed {
-                Some(seq) => sqlite.load_events_after(seq, SSE_POLL_BATCH)?,
-                None => sqlite.load_recent_events(SSE_INITIAL_BACKLOG)?,
+            let (records, cursor) = if let Some(id) = last_event_id.as_deref() {
+                let cursor = match parse_cursor(id) {
+                    Some(n) if n <= sqlite.latest_event_cursor()? => n,
+                    Some(_) => 0,
+                    None => sqlite.event_cursor(id)?.unwrap_or(0),
+                };
+                (sqlite.load_events_after(cursor, SSE_POLL_BATCH)?, cursor)
+            } else {
+                (sqlite.load_recent_events(SSE_INITIAL_BACKLOG)?, 0)
             };
             Ok((
                 records
                     .into_iter()
                     .map(CoordinatorEvent::from_record)
                     .collect(),
-                resumed.map(|seq| format!("cursor-{seq}")),
+                cursor,
             ))
         }
-        None => Ok((
-            state.engine.get_coordinator_events(&state.paths)?,
-            last_event_id,
-        )),
+        None => {
+            let events = state.engine.get_coordinator_events(&state.paths)?;
+            let cursor = last_event_id
+                .as_deref()
+                .and_then(|id| {
+                    parse_cursor(id)
+                        .filter(|n| *n <= events.len() as i64)
+                        .or_else(|| {
+                            events
+                                .iter()
+                                .position(|event| event.event_id.as_deref() == Some(id))
+                                .map(|i| i as i64 + 1)
+                        })
+                })
+                .unwrap_or(0);
+            Ok((events.into_iter().skip(cursor as usize).collect(), cursor))
+        }
     })
     .await
 }
 
-/// Events newer than `after_seq`, oldest first.
+/// The append-only JSON fallback uses file order, never producer sequence.
 pub(super) async fn coordinator_events_after(
     state: &WebState,
-    after_seq: i64,
+    cursor: i64,
 ) -> macc_core::Result<VecDeque<CoordinatorEvent>> {
     let state = state.clone();
-    blocking(move || match storage_with_events(&state.paths) {
+    blocking(move || match storage_with_events(&state.paths)? {
         Some(sqlite) => Ok(sqlite
-            .load_events_after(after_seq, SSE_POLL_BATCH)?
+            .load_events_after(cursor, SSE_POLL_BATCH)?
             .into_iter()
             .map(CoordinatorEvent::from_record)
             .collect()),
-        None => Ok(pending_events_after(
-            &state.engine.get_coordinator_events(&state.paths)?,
-            after_seq,
-        )),
+        None => Ok(state
+            .engine
+            .get_coordinator_events(&state.paths)?
+            .into_iter()
+            .skip(cursor as usize)
+            .take(SSE_POLL_BATCH)
+            .collect()),
     })
     .await
 }
@@ -250,59 +275,13 @@ async fn blocking<T: Send + 'static>(
         })
 }
 
-pub(super) fn pending_events_after(
-    events: &[CoordinatorEvent],
-    source_seq_cursor: i64,
-) -> VecDeque<CoordinatorEvent> {
-    events
-        .iter()
-        .filter(|event| event.seq > source_seq_cursor)
-        .cloned()
-        .collect()
-}
-
-pub(super) fn resolve_source_seq_cursor(
-    events: &[CoordinatorEvent],
-    last_event_id: Option<&str>,
-) -> i64 {
-    last_event_id
-        .and_then(|id| {
-            events
-                .iter()
-                .find(|event| coordinator_event_sse_id(event) == id)
-                .map(|event| event.seq)
-                .or_else(|| parse_source_seq_from_sse_id(id))
-        })
-        .unwrap_or_default()
-}
-
-fn coordinator_event_sse_id(event: &CoordinatorEvent) -> String {
-    event
-        .event_id
-        .clone()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| format!("cursor-{}", event.seq))
-}
-
-fn parse_source_seq_from_sse_id(event_id: &str) -> Option<i64> {
-    if let Some(seq) = event_id.strip_prefix("cursor-") {
-        return seq.parse::<i64>().ok();
-    }
-
-    if let Some(notification) = event_id
-        .strip_prefix("hb-")
-        .or_else(|| event_id.strip_prefix("evt-ownership_changed---"))
-    {
-        let seq = notification.split('-').next()?;
-        return seq.parse::<i64>().ok();
-    }
-
-    None
-}
-
 pub(super) fn build_coordinator_sse_event(event: &CoordinatorEvent) -> Event {
     Event::default()
-        .id(coordinator_event_sse_id(event))
+        .id(event
+            .ingest_cursor()
+            .map(cursor_id)
+            .or_else(|| event.event_id.clone())
+            .unwrap_or_default())
         .event("coordinator_event")
         .json_data(event.raw.clone())
         .expect("serialize coordinator event payload")
@@ -319,6 +298,7 @@ pub(super) fn build_ownership_changed_sse_event(seq: i64) -> Event {
         "schema_version": COORDINATOR_EVENT_SCHEMA_VERSION,
         "event_id": event_id,
         "seq": seq,
+        "ingest_cursor": seq,
         "ts": ts,
         "source": "coordinator:native",
         "task_id": "-",
@@ -329,19 +309,20 @@ pub(super) fn build_ownership_changed_sse_event(seq: i64) -> Event {
     });
 
     Event::default()
-        .id(payload["event_id"].as_str().expect("ownership event id"))
+        .id(cursor_id(seq))
         .event("coordinator_event")
         .json_data(payload)
         .expect("serialize ownership changed event payload")
 }
 
-pub(super) fn build_heartbeat_sse_event(source_seq_cursor: i64) -> Event {
+pub(super) fn build_heartbeat_sse_event(cursor: i64) -> Event {
     let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let heartbeat_id = format!("hb-{}-{}", source_seq_cursor, unix_timestamp_millis());
+    let heartbeat_id = format!("hb-{}-{}", cursor, unix_timestamp_millis());
     let payload = serde_json::json!({
         "schema_version": COORDINATOR_EVENT_SCHEMA_VERSION,
         "event_id": heartbeat_id,
-        "seq": source_seq_cursor,
+        "seq": cursor,
+        "ingest_cursor": cursor,
         "ts": ts,
         "source": "coordinator",
         "type": "heartbeat",
@@ -349,7 +330,7 @@ pub(super) fn build_heartbeat_sse_event(source_seq_cursor: i64) -> Event {
     });
 
     Event::default()
-        .id(payload["event_id"].as_str().expect("heartbeat id"))
+        .id(cursor_id(cursor))
         .event("heartbeat")
         .json_data(payload)
         .expect("serialize heartbeat payload")

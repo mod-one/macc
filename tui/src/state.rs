@@ -1577,9 +1577,12 @@ impl AppState {
             .iter()
             .filter(|event| Self::is_essential_coordinator_event(&event.event_type))
             .collect();
-        let newest_seen = essential
-            .last()
-            .map(|event| (event.seq, event.event_id.clone().unwrap_or_default()));
+        let newest_seen = essential.last().map(|event| {
+            (
+                event.ingest_cursor().unwrap_or(event.seq),
+                event.event_id.clone().unwrap_or_default(),
+            )
+        });
         if let Some(prev_refresh) = self.coordinator_events_last_refresh {
             let elapsed_secs = now.saturating_duration_since(prev_refresh).as_secs_f64();
             if elapsed_secs > 0.0 {
@@ -1587,8 +1590,10 @@ impl AppState {
                     Some((seq, id)) => essential
                         .iter()
                         .filter(|event| {
-                            (event.seq, event.event_id.as_deref().unwrap_or_default())
-                                > (*seq, id.as_str())
+                            (
+                                event.ingest_cursor().unwrap_or(event.seq),
+                                event.event_id.as_deref().unwrap_or_default(),
+                            ) > (*seq, id.as_str())
                         })
                         .count(),
                     None => essential.len(),

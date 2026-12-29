@@ -1645,32 +1645,16 @@ fn run_coordinator_daemon(
     coordinator_cfg: Option<&macc_core::config::CoordinatorConfig>,
     client_id: &str,
 ) -> Result<i32> {
-    use macc_core::service::coordinator::coordinator_start_managed_command_process_with_pid;
-    use macc_core::service::coordinator_workflow::coordinator_command_invocation;
-
-    let invocation = coordinator_command_invocation(
-        &macc_core::service::coordinator_workflow::CoordinatorCommand::Run,
-    )?;
-    let pid = coordinator_start_managed_command_process_with_pid(
-        paths,
-        invocation.action,
-        &invocation.args,
-        coordinator_cfg,
-        Some(client_id),
-    )?;
-
-    if let Err(error) = macc_core::service::coordinator_readiness::wait(
-        paths,
-        pid,
-        std::time::Duration::from_secs(15),
-    ) {
+    use macc_core::service::{coordinator::launch_managed, coordinator_readiness};
+    let launch = launch_managed(paths, "run", &[], coordinator_cfg, Some(client_id))?;
+    let pid = launch.group.leader;
+    if let Err(error) =
+        coordinator_readiness::wait_managed(paths, &launch, std::time::Duration::from_secs(30))
+    {
         let rollback =
-            macc_core::service::coordinator::coordinator_stop_managed_command_process(paths, true);
+            coordinator_readiness::rollback(paths, &launch).unwrap_or_else(|e| e.to_string());
         return Err(MaccError::Validation(format!(
-            "{error}. Coordinator startup rollback: {}",
-            rollback
-                .map(|_| "stopped".to_string())
-                .unwrap_or_else(|e| e.to_string())
+            "{error}. Coordinator startup rollback: {rollback}"
         )));
     }
     println!("Coordinator started (pid {}).", pid);

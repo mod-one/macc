@@ -272,58 +272,67 @@ impl Store {
         for history in self.context_history(&plan.id, &item.task_id)? {
             let context = &history["context"];
             let receipt = &history["receipt"];
-            let after_answer = receipt["issued_at"]
+            let Some(issued) = receipt["issued_at"]
                 .as_str()
-                .zip(chrono::DateTime::parse_from_rfc3339(recorded).ok())
-                .is_some_and(|(issued, recorded)| {
-                    chrono::DateTime::parse_from_rfc3339(issued).is_ok_and(|at| at >= recorded)
-                });
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            else {
+                continue;
+            };
             if context["graph_version"].as_u64() != Some(plan.graph_version)
-                || !after_answer
+                || !chrono::DateTime::parse_from_rfc3339(recorded).is_ok_and(|at| issued >= at)
                 || receipt["context_digest"] != context["context_digest"]
             {
                 continue;
             }
             let attempt = context["attempt_id"].as_str().unwrap_or_default();
             let phase = context["phase"].as_str().unwrap_or_default();
-            let fresh = self.context(plan, &item.task_id, attempt, phase, &policy);
-            if !fresh.is_ok_and(|fresh| {
-                Some(fresh.context_digest.as_str()) == context["context_digest"].as_str()
-            }) {
+            let Ok(fresh) = self.context(plan, &item.task_id, attempt, phase, &policy) else {
+                continue;
+            };
+            if Some(fresh.context_digest.as_str()) != context["context_digest"].as_str() {
                 continue;
             }
-            let running = task.task_runtime.claim_id.as_deref() == Some(attempt)
-                && task
-                    .task_runtime
-                    .pid
-                    .is_some_and(crate::coordinator::helpers::is_pid_running);
-            if running || receipt["acknowledged"] == true {
-                if item.attempt_id.as_deref() != Some(attempt) {
-                    item.worker_started_at = None;
-                    item.acknowledged_at = None;
-                }
-                item.status = if receipt["acknowledged"] == true {
-                    "context_acknowledged"
-                } else {
-                    "worker_started"
-                }
-                .into();
-                item.attempt_id = Some(attempt.into());
-                item.phase = context["phase"].as_str().map(str::to_owned);
-                item.context_digest = context["context_digest"].as_str().map(str::to_owned);
-                if running {
-                    item.worker_started_at = item
-                        .worker_started_at
-                        .clone()
-                        .or_else(|| task.task_runtime.started_at.clone());
-                }
-                if receipt["acknowledged"] == true && item.acknowledged_at.is_none() {
-                    item.acknowledged_at = Some(now());
-                }
-                item.reason = Some("Execution observed under the revised context; this is not acceptance of the task".into());
-                return Ok(());
+            let acknowledged = receipt["acknowledged"] == true;
+            let started = if receipt["completion_status"] == "issued" {
+                execution::started_at(&self.root, task, &fresh, issued)?
+            } else {
+                None
+            };
+            if !acknowledged && started.is_none() {
+                // Older receipts cannot establish delivery for this new prompt.
+                break;
             }
+            if item.attempt_id.as_deref() != Some(attempt)
+                || item.phase.as_deref() != Some(phase)
+                || item.context_digest.as_deref() != Some(&fresh.context_digest)
+            {
+                item.worker_started_at = None;
+                item.acknowledged_at = None;
+            }
+            item.attempt_id = Some(attempt.into());
+            item.phase = Some(phase.into());
+            item.context_digest = Some(fresh.context_digest);
+            if acknowledged {
+                item.status = "context_acknowledged".into();
+                item.acknowledged_at.get_or_insert_with(now);
+                item.reason = Some("Revised context acknowledged. This receipt does not establish current worker activity or task acceptance.".into());
+            } else {
+                item.status = "worker_started".into();
+                item.worker_started_at = started;
+                item.acknowledged_at = None;
+                item.reason = Some(
+                    "Execution started under the revised context. Acknowledgement is pending."
+                        .into(),
+                );
+            }
+            return Ok(());
         }
+        // A previous observation may have relied solely on PID existence.
+        item.attempt_id = None;
+        item.phase = None;
+        item.context_digest = None;
+        item.worker_started_at = None;
+        item.acknowledged_at = None;
         if task.satisfies_dependants() {
             item.status = "not_required".into();
             item.reason = Some("Task already delivered; plan application did not reopen it".into());
@@ -399,6 +408,7 @@ impl Store {
 }
 
 mod display;
+mod execution;
 mod refresh;
 pub(crate) use display::stop_responses;
 pub use display::{ResumeBlocker, ResumeImpact, UnlinkedResume};

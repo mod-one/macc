@@ -17,6 +17,7 @@ use crate::coordinator::state_runtime::{
     execute_startup_recovery_sweep, resume_paused_task_merge, set_task_paused_for_merge,
     write_coordinator_pause_file,
 };
+use crate::coordinator::EventKind;
 use crate::coordinator::{
     CompletionAuthority, PerformerCompletionKind, RuntimeStatus, WorkflowState,
 };
@@ -636,7 +637,7 @@ pub fn salvage_check_in_registry<FE>(
     mut emit_event: FE,
 ) -> Result<SalvageResult>
 where
-    FE: FnMut(&str, &str, &str, &str, &str, &str),
+    FE: FnMut(EventKind, &str, &str, &str, &str, &str),
 {
     let mut typed = TaskRegistry::from_value(registry)?;
     let task = typed
@@ -1126,7 +1127,7 @@ fn salvage_check_typed<FE>(
     emit_event: &mut FE,
 ) -> Result<SalvageResult>
 where
-    FE: FnMut(&str, &str, &str, &str, &str, &str),
+    FE: FnMut(EventKind, &str, &str, &str, &str, &str),
 {
     let runtime = &task.task_runtime;
     let worktree_path = task
@@ -1827,11 +1828,7 @@ impl NativeControlPlaneBackend<'_> {
         }
         let sqlite = crate::coordinator_storage::SqliteStorage::new(storage_paths);
         if self.loop_breaker.cursor().is_none() {
-            let latest = sqlite
-                .load_recent_events(1)?
-                .last()
-                .map(|e| e.seq)
-                .unwrap_or_default();
+            let latest = sqlite.latest_event_cursor()?;
             self.loop_breaker.start_after(latest);
             return Ok(());
         }
@@ -1842,7 +1839,7 @@ impl NativeControlPlaneBackend<'_> {
             let reason = trip.reason();
             let _ = crate::coordinator::helpers::append_coordinator_event_with_severity(
                 self.repo_root,
-                "loop_breaker_tripped",
+                EventKind::LoopBreakerTripped,
                 &trip.task_id,
                 "run",
                 "E901",
@@ -1938,7 +1935,7 @@ impl ControlPlaneBackend for NativeControlPlaneBackend<'_> {
                 for (task_id, _) in terminate_active_jobs(&self.run_state, false, grace)? {
                     crate::coordinator::helpers::append_coordinator_event_with_severity(
                         self.repo_root,
-                        "task_blocked",
+                        EventKind::TaskBlocked,
                         &task_id,
                         "dev",
                         "aborted_by_operator",
@@ -2015,7 +2012,7 @@ impl ControlPlaneBackend for NativeControlPlaneBackend<'_> {
         if should_emit_heartbeat {
             let _ = crate::coordinator::helpers::append_coordinator_event_with_severity(
                 self.repo_root,
-                "coordinator_heartbeat",
+                EventKind::CoordinatorHeartbeat,
                 "",
                 "run",
                 "ok",
@@ -2557,7 +2554,7 @@ pub(crate) async fn run_single_prd_control_plane(
 
     let _ = crate::coordinator::helpers::append_coordinator_event_with_severity(
         repo_root,
-        "command_start",
+        EventKind::CommandStart,
         "-",
         "run",
         "started",
@@ -2948,7 +2945,7 @@ pub(crate) async fn run_single_prd_control_plane(
         if let Err(err) = &run_result {
             let _ = crate::coordinator::helpers::append_coordinator_event_with_severity(
                 repo_root,
-                "command_end",
+                EventKind::CommandEnd,
                 "-",
                 "run",
                 result_label,
@@ -2967,7 +2964,7 @@ pub(crate) async fn run_single_prd_control_plane(
     if let Some(reason) = operator_stop {
         crate::coordinator::helpers::append_coordinator_event_with_severity(
             repo_root,
-            "command_end",
+            EventKind::CommandEnd,
             "-",
             "run",
             result_label,

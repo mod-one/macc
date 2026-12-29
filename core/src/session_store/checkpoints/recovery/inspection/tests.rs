@@ -191,3 +191,60 @@ fn unassigned_worker_evidence_can_renew_a_retry() {
     std::fs::write(Path::new(&worker).join("evidence.txt"), "new").unwrap();
     assert_ne!(initial, retry_inputs(root, task));
 }
+
+#[test]
+fn checkpoint_retries_track_only_the_retained_contract_owner_and_intent() {
+    use crate::{coordinator::scoped_prd::NAME, project_ownership, ProjectPaths};
+    let (tmp, id, _) = super::super::tests::setup();
+    let root = tmp.path();
+    let worker = get(root, &id).unwrap().worktree;
+    let paths = ProjectPaths::from_root(Path::new(&worker));
+    let mut registry = maintenance::registry(root).unwrap();
+    let task = registry.find_task_mut("A").unwrap();
+    task.worktree = None;
+    task.task_runtime.last_worktree_path = Some(worker);
+    let key = || retry_ownership(task).unwrap();
+    let git_inputs = retry_inputs(root, task);
+    let original = key();
+    let mut record = project_ownership::read(&paths).unwrap();
+    let save =
+        |r: &project_ownership::Inventory| project_ownership::save_scoped(&paths, r).unwrap();
+    let file = paths
+        .root
+        .join(".macc/persistent/generated-project-files.json");
+    std::fs::write(&file, "{").unwrap();
+    let invalid = key();
+    assert_ne!(invalid, original);
+    std::fs::remove_file(&file).unwrap();
+    let missing = key();
+    assert_ne!(missing, original);
+    assert_ne!(missing, invalid);
+
+    record.protected.insert(NAME.into());
+    save(&record);
+    let protected = key();
+    assert_ne!(protected, original);
+    assert_ne!(protected, missing);
+    record.protected.remove(NAME);
+    record.scoped_write = Some(project_ownership::ScopedWrite {
+        task: "A".into(),
+        worktree: paths.root.clone(),
+        old_sha256: record.files.get(NAME).cloned(),
+        new_sha256: "new".into(),
+        authority_sha256: "first".into(),
+        reviewed: true,
+        dispatch: false,
+    });
+    save(&record);
+    let pending = key();
+    assert_ne!(pending, original);
+    record.scoped_write.as_mut().unwrap().authority_sha256 = "second".into();
+    save(&record);
+    assert_ne!(key(), pending);
+    assert_eq!(git_inputs, retry_inputs(root, task));
+    record.scoped_write = None;
+    record.protected.insert("unrelated.txt".into());
+    record.branches.insert("other".into());
+    save(&record);
+    assert_eq!(original, key());
+}

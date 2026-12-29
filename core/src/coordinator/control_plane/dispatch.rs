@@ -24,6 +24,7 @@ use crate::coordinator::helpers::{
 };
 use crate::coordinator::runtime::{CoordinatorJob, CoordinatorRunState};
 use crate::coordinator::types::CoordinatorEnvConfig;
+use crate::coordinator::EventKind;
 use crate::coordinator::{engine as coordinator_engine, runtime as coordinator_runtime};
 use crate::{MaccError, Result};
 use launch::launch_performer;
@@ -278,7 +279,7 @@ fn resume_attached_worktree(
     );
     let _ = append_coordinator_event_with_severity(
         repo_root,
-        "worktree_resumed",
+        EventKind::WorktreeResumed,
         task_id,
         "dev",
         "info",
@@ -360,7 +361,7 @@ pub(super) async fn acquire_worktree_for_dispatch(
             );
             let _ = append_coordinator_event_with_severity(
                 repo_root,
-                "warm_slot_reuse",
+                EventKind::WarmSlotReuse,
                 &task.id,
                 "dev",
                 "info",
@@ -370,7 +371,7 @@ pub(super) async fn acquire_worktree_for_dispatch(
         }
         let _ = append_coordinator_event_with_severity(
             repo_root,
-            "sanitize_done",
+            EventKind::SanitizeDone,
             &task.id,
             "dev",
             "success",
@@ -405,7 +406,7 @@ pub(super) async fn acquire_worktree_for_dispatch(
     if let Some((reason, detail)) = reuse_prepare_error {
         let _ = append_coordinator_event_with_severity(
             repo_root,
-            "worktree_retained",
+            EventKind::WorktreeRetained,
             &task.id,
             "dispatch",
             "info",
@@ -547,7 +548,7 @@ pub(super) fn dispatch_limit_reached(
         );
         let _ = append_coordinator_event_with_severity(
             repo_root,
-            "dispatch_limit_reached",
+            EventKind::DispatchLimitReached,
             "-",
             "dev",
             "done",
@@ -725,7 +726,7 @@ pub(super) async fn run_dispatch_pipeline(
             );
             let _ = append_coordinator_event_with_severity(
                 repo_root,
-                "merge_gate_attempt",
+                EventKind::MergeGateAttempt,
                 &candidate.task.id,
                 "dev",
                 "started",
@@ -750,7 +751,7 @@ pub(super) async fn run_dispatch_pipeline(
                     );
                     let _ = append_coordinator_event_with_severity(
                         repo_root,
-                        "merge_gate_merged",
+                        EventKind::MergeGateMerged,
                         &candidate.task.id,
                         "merge",
                         "done",
@@ -805,7 +806,7 @@ pub(super) async fn run_dispatch_pipeline(
                     );
                     let _ = append_coordinator_event_with_severity(
                         repo_root,
-                        "merge_gate_retained",
+                        EventKind::MergeGateRetained,
                         &candidate.task.id,
                         "merge",
                         "warning",
@@ -833,7 +834,7 @@ pub(super) async fn run_dispatch_pipeline(
                     );
                     let _ = append_coordinator_event_with_severity(
                         repo_root,
-                        "merge_gate_no_branch",
+                        EventKind::MergeGateNoBranch,
                         &candidate.task.id,
                         "merge",
                         "done",
@@ -915,7 +916,7 @@ pub(super) async fn run_dispatch_pipeline(
         let Some(group) = group else { continue };
         let _ = append_task_lifecycle_event_with_session(
             repo_root,
-            "task_dispatched",
+            EventKind::TaskDispatched,
             &claim.task_id,
             "dev",
             "started",

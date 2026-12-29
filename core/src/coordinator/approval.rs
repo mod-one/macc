@@ -18,6 +18,7 @@
 use crate::coordinator::model::{
     ApprovalDecision, ApprovalRecord, ApprovalState, ApprovalStatus, TaskGate, TaskRegistry,
 };
+use crate::coordinator::EventKind;
 use crate::coordinator::{RuntimeStatus, WorkflowState};
 use crate::{MaccError, Result};
 use std::collections::BTreeMap;
@@ -192,7 +193,7 @@ pub fn evaluate_gate(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HumanGateTransition {
     pub task_id: String,
-    pub event: &'static str,
+    pub event: EventKind,
     pub severity: &'static str,
     pub detail: String,
 }
@@ -253,7 +254,7 @@ fn reconcile_gates(
             satisfied.insert(task.id.clone());
             if previous != Some(WorkflowState::Approved) {
                 task.touch_state_changed(now);
-                transitions.push(HumanGateTransition { task_id:task.id.clone(),event:"gate_delegated",severity:"info",detail:format!("Approval of {subject} at {} derives from verified delegated authority, not human votes",digest.as_deref().unwrap_or("unknown")) });
+                transitions.push(HumanGateTransition { task_id:task.id.clone(),event:EventKind::GateDelegated,severity:"info",detail:format!("Approval of {subject} at {} derives from verified delegated authority, not human votes",digest.as_deref().unwrap_or("unknown")) });
             }
             continue;
         }
@@ -275,7 +276,7 @@ fn reconcile_gates(
                 task.touch_state_changed(now);
                 transitions.push(HumanGateTransition {
                     task_id: task.id.clone(),
-                    event: "approval_withdrawn",
+                    event: EventKind::ApprovalWithdrawn,
                     severity: "warning",
                     detail: format!("a dependency of {} is no longer delivered", task.id),
                 });
@@ -306,7 +307,7 @@ fn reconcile_gates(
                 };
             let (event, severity, detail) = match eval.state {
                 _ if invalidated => (
-                    "approval_invalidated",
+                    EventKind::ApprovalInvalidated,
                     "warning",
                     format!(
                         "subject {} changed after approval ({} -> {}); approval withdrawn, waiting again",
@@ -315,19 +316,19 @@ fn reconcile_gates(
                         eval.revision.as_deref().unwrap_or("?")
                     ),
                 ),
-                WorkflowState::Approved => ("gate_approved", "info", eval.note.clone()),
-                WorkflowState::Rejected => ("gate_rejected", "error", eval.note.clone()),
-                WorkflowState::Expired => ("approval_expired", "warning", eval.note.clone()),
+                WorkflowState::Approved => (EventKind::GateApproved, "info", eval.note.clone()),
+                WorkflowState::Rejected => (EventKind::GateRejected, "error", eval.note.clone()),
+                WorkflowState::Expired => (EventKind::ApprovalExpired, "warning", eval.note.clone()),
                 _ if eval.status == ApprovalStatus::ChangesRequested => {
-                    ("approval_changes_requested", "warning", eval.note.clone())
+                    (EventKind::ApprovalChangesRequested, "warning", eval.note.clone())
                 }
                 _ if previous == Some(WorkflowState::Approved) => {
-                    ("approval_unverified", "warning", format!(
+                    (EventKind::ApprovalUnverified, "warning", format!(
                         "state was approved without a recorded quorum; reverted — {}",
                         eval.note
                     ))
                 }
-                _ => ("approval_requested", "info", eval.note.clone()),
+                _ => (EventKind::ApprovalRequested, "info", eval.note.clone()),
             };
             transitions.push(HumanGateTransition {
                 task_id: task.id.clone(),
@@ -429,7 +430,13 @@ pub fn reconcile_human_gates_for_project(
     let transitions = evaluate_human_gates_for_project(repo_root, registry, now, false)?;
     for t in &transitions {
         let _ = crate::coordinator::helpers::append_coordinator_event_with_severity(
-            repo_root, t.event, &t.task_id, "approval", t.event, &t.detail, t.severity,
+            repo_root,
+            t.event,
+            &t.task_id,
+            "approval",
+            t.event.as_str(),
+            &t.detail,
+            t.severity,
         );
     }
     Ok(transitions)
@@ -1261,7 +1268,7 @@ mod tests {
     fn reconcile_opens_the_gate_and_never_leaves_it_dispatchable() {
         let mut reg = registry("todo");
         let t = reconcile_human_gates(&mut reg, NOW, &|_| Some(SHA.into()), &|_| vec![]);
-        assert_eq!(t[0].event, "approval_requested");
+        assert_eq!(t[0].event.as_str(), "approval_requested");
         let gate = reg.tasks.iter().find(|t| t.id == "SEC-APP-003").unwrap();
         assert_eq!(gate.state, "waiting_approval");
         assert_eq!(
@@ -1284,7 +1291,7 @@ mod tests {
         let t = reconcile_human_gates(&mut reg, NOW, &|_| Some(SHA.into()), &|_| vec![]);
         let gate = reg.tasks.iter().find(|t| t.id == "SEC-APP-003").unwrap();
         assert_eq!(gate.state, "waiting_approval");
-        assert_eq!(t[0].event, "approval_unverified");
+        assert_eq!(t[0].event.as_str(), "approval_unverified");
     }
 
     #[test]
@@ -1298,7 +1305,7 @@ mod tests {
             NOW,
         )];
         let t = reconcile_human_gates(&mut reg, NOW, &|_| Some(SHA.into()), &|_| ledger.clone());
-        assert_eq!(t[0].event, "gate_approved");
+        assert_eq!(t[0].event.as_str(), "gate_approved");
         let sat = crate::coordinator::task_selector::satisfied_dependency_ids(&reg);
         assert!(sat.contains("SEC-APP-003"));
     }
@@ -1315,7 +1322,7 @@ mod tests {
         )];
         reconcile_human_gates(&mut reg, NOW, &|_| Some(SHA.into()), &|_| ledger.clone());
         let t = reconcile_human_gates(&mut reg, NOW, &|_| Some(SHA2.into()), &|_| ledger.clone());
-        assert_eq!(t[0].event, "approval_invalidated");
+        assert_eq!(t[0].event.as_str(), "approval_invalidated");
         let gate = reg.tasks.iter().find(|t| t.id == "SEC-APP-003").unwrap();
         assert_eq!(gate.state, "waiting_approval");
     }

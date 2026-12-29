@@ -207,40 +207,33 @@ pub fn launch<E: Engine + ?Sized>(
             .get_or_insert_with(Default::default)
             .dirty_policy = Some("allow".into());
     }
-    engine.coordinator_start_managed_command_process(
+    let launch = engine.coordinator_start_reviewed_run(
         paths,
-        &crate::service::coordinator_workflow::CoordinatorCommand::Run,
         canonical.automation.coordinator.as_ref(),
         client_id,
     )?;
-    // A fork alone is not readiness, including when supervision is disabled.
     let startup: Result<()> = (|| {
-        if let Some(record) =
-            crate::coordinator::managed_command_registry::get_managed_command(paths, "run")?
-        {
-            crate::service::coordinator_readiness::wait(
-                paths,
-                record.pid,
-                std::time::Duration::from_secs(15),
-            )?;
-        }
+        super::coordinator_readiness::wait_managed(
+            paths,
+            &launch,
+            std::time::Duration::from_secs(30),
+        )?;
         super::supervisor_launch::remember(
             paths,
             canonical.automation.coordinator.as_ref(),
             decision.supervisor,
         )?;
         if decision.supervisor {
-            engine.coordinator_attach_supervisor(paths)?;
+            engine.coordinator_attach_ready_supervisor(paths, &launch)?;
         }
         Ok(())
     })();
     if let Err(error) = startup {
-        let stopped = engine.coordinator_stop_managed_command_process(paths, true);
+        let rollback = engine
+            .coordinator_rollback_launch(paths, &launch)
+            .unwrap_or_else(|e| e.to_string());
         return Err(invalid(format!(
-            "Coordinator startup failed: {error}. Coordinator rollback: {}",
-            stopped
-                .map(|_| "stopped".to_string())
-                .unwrap_or_else(|e| e.to_string())
+            "Coordinator startup failed: {error}. Coordinator rollback: {rollback}"
         )));
     }
     Ok(())

@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 use crate::session_store::checkpoints::tests::{claim, context, fixture};
 use std::time::Duration;

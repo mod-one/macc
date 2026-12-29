@@ -2,6 +2,7 @@ use crate::coordinator::control_plane::CoordinatorLog;
 use crate::coordinator::runtime::{
     raw_event_identity, raw_event_to_runtime_event, CoordinatorPidGuard, CoordinatorRunState,
 };
+use crate::coordinator::EventKind;
 use crate::coordinator_storage;
 use crate::process_ownership::{ProcessHandle, ProcessKind};
 use crate::service::process_ownership::{self, RegisteredProcessGuard};
@@ -261,7 +262,7 @@ fn process_ipc_event(
         }
     };
     let event_id = event.event_id.clone();
-    if let Err(err) = event.validate_performer_runtime_event() {
+    if let Err(err) = event.validate_performer_input() {
         // Make the rejection visible in the coordinator event feed (TUI/Web)
         // instead of leaving it only in the performer's own log file -- this
         // is often the first and only signal that the performer/coordinator
@@ -276,9 +277,14 @@ fn process_ipc_event(
         );
         let _ = crate::coordinator::helpers::append_coordinator_event_with_severity(
             &project_paths.root,
-            "coordinator_diagnostic",
+            EventKind::CoordinatorDiagnostic,
             event.task_id.as_deref().unwrap_or("-"),
-            event.phase.as_deref().unwrap_or("-"),
+            event
+                .phase
+                .as_deref()
+                .and_then(|phase| phase.parse::<super::EventPhase>().ok())
+                .unwrap_or(super::EventPhase::Run)
+                .as_str(),
             "rejected",
             &message,
             "blocking",
@@ -531,6 +537,31 @@ jq -nc \
         assert!(!storage.events_jsonl_path.exists());
         let db = crate::coordinator_storage::SqliteStorage::new(storage);
         assert!(db.load_recent_events(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unknown_performer_vocabulary_only_publishes_valid_diagnostics() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ProjectPaths::from_root(root.path());
+        let (bus, _) = tokio::sync::broadcast::channel(16);
+        for (kind, phase) in [("progress", "unknown_phase"), ("unknown_kind", "dev")] {
+            let raw = serde_json::json!({
+                "schema_version":"1", "task_id":"A","event_id":kind,"seq":1,
+                "source":"performer:local","ts":"2026-03-15T00:00:00Z",
+                "type":kind,"phase":phase,"status":"running","payload":{}
+            });
+            let ack = process_ipc_event(&raw.to_string(), &paths, &bus);
+            assert!(!ack.ok && !ack.retryable, "{ack:?}");
+        }
+        let db = crate::coordinator_storage::SqliteStorage::new(
+            crate::coordinator_storage::CoordinatorStoragePaths::from_project_paths(&paths),
+        );
+        let events = db.load_snapshot().unwrap().events;
+        assert_eq!(events.len(), 2);
+        for event in events {
+            assert_eq!(event.event_type, "coordinator_diagnostic");
+            event.validate_v1().unwrap();
+        }
     }
 
     #[test]

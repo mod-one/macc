@@ -3,6 +3,7 @@ use super::{
     binding, error, observations, packets, verifier, Category, CheckRef, Outcome, Packet, Status,
 };
 use crate::config::{CoordinatorConfig, CoordinatorConfigResolved};
+use crate::coordinator::EventKind;
 use crate::coordinator::{
     decisions as dm, helpers,
     model::{ExternalBlockResolution, Task, TaskRegistry},
@@ -422,7 +423,7 @@ fn sweep(
             }
             helpers::append_coordinator_event_with_severity(
                 root,
-                "resume_check",
+                EventKind::ResumeCheck,
                 &task.id,
                 &reference.phase,
                 outcome.status.label(),

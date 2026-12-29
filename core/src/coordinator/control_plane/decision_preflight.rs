@@ -1,4 +1,5 @@
 //! Check exact decision prompt cost before acquiring or preparing a worker.
+use crate::coordinator::EventKind;
 use crate::coordinator::{decisions, model::TaskRegistry, RuntimeStatus, WorkflowState};
 use crate::Result;
 use std::{collections::BTreeMap, path::Path};
@@ -64,7 +65,7 @@ pub(super) fn ready(root: &Path, registry: &mut serde_json::Value, task_id: &str
     crate::coordinator::state::coordinator_state_registry_save(root, &BTreeMap::new(), registry)?;
     crate::coordinator::helpers::append_coordinator_event_with_severity(
         root,
-        "decision_context_budget_exceeded",
+        EventKind::DecisionContextBudgetExceeded,
         task_id,
         "dev",
         "blocked",
@@ -100,7 +101,7 @@ fn park(
         )?;
         crate::coordinator::helpers::append_coordinator_event_with_severity(
             root,
-            "decision_wait",
+            EventKind::DecisionWait,
             task_id,
             "dev",
             "waiting",

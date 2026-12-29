@@ -106,7 +106,10 @@ pub fn plan_advance(
         WorkflowState::ChangesRequested => {
             // A completed review owns its requested correction, including at the limit.
             // Inconsistent/existing rejected states must never bypass correction by merging.
-            if max_review_cycles.is_some_and(|max| max == 0 || reviews_used > max) {
+            if !crate::coordinator::review_budget::correction_allowed(
+                reviews_used,
+                max_review_cycles,
+            ) {
                 return AdvancePlan::ReviewBudgetExhausted;
             }
             AdvancePlan::RunPhase(PhaseTransition {

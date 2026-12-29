@@ -56,73 +56,10 @@ pub const COORDINATOR_TASK_REGISTRY_REL_PATH: &str = ".macc/automation/task/task
 pub const COORDINATOR_PAUSE_FILE_REL_PATH: &str = ".macc/automation/task/coordinator.pause.json";
 
 pub const COORDINATOR_EVENT_SCHEMA_VERSION: &str = "1";
-pub const COORDINATOR_EVENT_TYPES_V1: &[&str] = &[
-    "command_start",
-    "command_end",
-    "command_error",
-    "task_transition",
-    "task_dispatched",
-    "performer_complete",
-    "task_blocked",
-    "dispatch_complete",
-    "started",
-    "progress",
-    "phase_result",
-    "commit_created",
-    "review_done",
-    "integrate_done",
-    "failed",
-    "heartbeat",
-    "task_runtime_retry",
-    "task_runtime_requeue",
-    "task_runtime_stale",
-    "phase_retry",
-    "phase_skipped",
-    "session_reserved",
-    "session_reused",
-    "session_released",
-    "session_resume_rejected",
-    "session_recovered_stale",
-    "events_rotated",
-    "events_compacted",
-    "storage_sync",
-    "storage_sync_ok",
-    "storage_sync_failed",
-    "storage_sync_latency_ms",
-    "storage_mismatch_count",
-    "task_phase_duration_seconds",
-    "task_retries_total",
-    "stale_runtime_total",
-    "merge_fail_total",
-    "merge_fix_attempt_total",
-    "task_retry_count",
-    "task_slo_warning",
-    "task_runtime_orphan",
-    "local_merge_failed",
-    "merge_worker_started",
-    "merge_worker_complete",
-    "tool_error_classified",
-    "quota_exhausted",
-    "tool_fallback",
-    "concurrency_adjusted",
-    "dispatch_limit_reached",
-    "dispatch_skipped",
-    "sanitize_done",
-    "dispatch_failed",
-    // L4-EVENTS-001: reliability observability event kinds
-    "salvage_attempted",
-    "salvage_merged",
-    "salvage_failed",
-    "merge_gate_checked",
-    "merge_gate_merged",
-    "branch_tagged_abandoned",
-    "sync_unmerged_branch_found",
-    "sync_unmerged_branch_merged",
-    "worktree_health_check_failed",
-    "sync_unmerged_branch_discovered",
-    "sync_unmerged_branch_merged",
-    "sync_unmerged_branch_merge_failed",
-];
+mod event_contract;
+pub use event_contract::{
+    EventKind, EventPhase, COORDINATOR_EVENT_PHASES_V1, COORDINATOR_EVENT_TYPES_V1,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -468,6 +405,9 @@ pub fn runtime_status_from_event(event_type: &str, status: &str) -> RuntimeStatu
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct CoordinatorEventRecord {
+    /// Assigned only by storage, never trusted from the producer or snapshot.
+    #[serde(skip)]
+    pub ingest_cursor: Option<i64>,
     #[serde(default = "default_event_schema_version")]
     pub schema_version: String,
     #[serde(default)]
@@ -496,7 +436,7 @@ pub struct CoordinatorEventRecord {
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msg: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub payload: Value,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -1002,7 +942,6 @@ impl From<CoordinatorFailedPayload> for CoordinatorEventPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
 
     #[test]
     fn workflow_transition_table_has_expected_edges() {
@@ -1177,26 +1116,20 @@ mod tests {
             .expect("schema_version const");
         assert_eq!(schema_version, COORDINATOR_EVENT_SCHEMA_VERSION);
 
-        let schema_types: BTreeSet<String> = schema
-            .get("properties")
-            .and_then(|p| p.get("type"))
-            .and_then(|t| t.get("enum"))
-            .and_then(|e| e.as_array())
-            .expect("type enum")
-            .iter()
-            .filter_map(|v| v.as_str())
-            .map(|s| s.to_string())
-            .collect();
-        let core_types: BTreeSet<String> = COORDINATOR_EVENT_TYPES_V1
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert_eq!(schema_types, core_types);
+        assert_eq!(
+            schema["properties"]["type"]["enum"],
+            serde_json::json!(COORDINATOR_EVENT_TYPES_V1)
+        );
+        assert_eq!(
+            schema["properties"]["phase"]["enum"],
+            serde_json::json!(COORDINATOR_EVENT_PHASES_V1)
+        );
     }
 
     #[test]
     fn phase_result_payload_exposes_unmet_preconditions() {
         let mut event = CoordinatorEventRecord {
+            ingest_cursor: None,
             schema_version: COORDINATOR_EVENT_SCHEMA_VERSION.to_string(),
             event_id: "evt-1".to_string(),
             run_id: Some("run-1".to_string()),
@@ -1234,6 +1167,7 @@ mod tests {
     #[test]
     fn phase_result_payload_exposes_completion_kind() {
         let event = CoordinatorEventRecord {
+            ingest_cursor: None,
             schema_version: COORDINATOR_EVENT_SCHEMA_VERSION.to_string(),
             event_id: "evt-1".to_string(),
             run_id: Some("run-1".to_string()),

@@ -638,10 +638,19 @@ evidence that the supervisor applied effects.
 
 Each applied response also exposes durable `resume` entries scoped by plan,
 task and graph version. `pending`, `ready`, `waiting_turn`, `waiting_external`,
-`waiting_dependency`, `blocked` and `needs_review` describe resume readiness, not
-execution. `worker_started` requires an observed matching live invocation;
-`context_acknowledged` requires a receipt for the fresh context issued after
-application. `not_required` identifies already delivered work; `superseded`
+`waiting_dependency`, `waiting_resource`, `blocked` and `needs_review` describe
+resume readiness. For `dev`, `worker_started` requires the active claim and
+decision context, the current run and epoch, and a verified performer group
+leader. On Linux MACC checks the launch generation and assignment against the
+pinned process. When identity cannot be verified, retained checkpoint checks
+still apply. A live PID that prevents inspection yields `waiting_resource`.
+Retry the check once the worker has stopped.
+
+For `fix`, `review` and `test`, the native launcher records the decision attempt
+in `phase_dispatched` after spawn. The latest dispatch must match the task,
+phase, active run, epoch and issued attempt. `context_acknowledged` records
+receipt of the fresh context issued after application, even after the worker
+exits. `not_required` identifies already delivered work. `superseded`
 identifies an older plan revision. Reasons and checkpoint review digests survive
 client restarts. The supervisor refreshes these receipts and queued automatic
 restart checks them before launch. No read-only client needs to launch a worker

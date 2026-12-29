@@ -228,6 +228,14 @@ one window from completion. Repeating a step does not extend the wait.
 The watchdog allows at most four windows per stage (20 minutes with a
 300-second window).
 
+An ordinary CLI start and a confirmed TUI or Web launch use a 30-second
+window from process creation. Verified recovery steps for any task in the
+same managed session, run and epoch can extend readiness up to four windows.
+The preparation allowance sets a floor on both deadlines. MACC checks the
+latest progress and readiness again at timeout. Rollback targets only the
+original registered generation. The short observation after
+`coordinator resume` remains informational.
+
 For a supervised restart, one monotonic deadline covers launcher creation,
 startup recovery, readiness and the first execution. The supervisor observes
 the managed session before the engine writes its readiness file. Only new
@@ -242,7 +250,10 @@ At timeout the supervisor checks the launcher and reads the latest evidence
 again before escalating. Milestones never establish performer startup or
 task acceptance. After a confirmed stall, the watchdog records whether the
 recovery time limit expired or a stage was inactive in
-`.macc/log/supervisor/stall.json`.
+`.macc/log/supervisor/stall.json`. Its `recovery` field preserves the latest
+completed step and timestamp per task from the final locked tick. Steps
+recorded after the cap remain visible without extending the deadline or
+resetting stall confirmation.
 
 Legacy `events_log_path` and `crash_debounce_checks` do not control the new
 canonical incident loop; JSON-only registry compatibility remains supported.

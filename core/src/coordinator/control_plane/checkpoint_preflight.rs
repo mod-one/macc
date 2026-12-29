@@ -1,4 +1,5 @@
 //! Reject checkpoint drift before launching a performer process.
+use crate::coordinator::EventKind;
 use crate::coordinator::{model::TaskRegistry, RuntimeStatus, WorkflowState};
 use crate::{session_store::checkpoints::recovery, Result};
 use std::{collections::BTreeMap, path::Path};
@@ -60,7 +61,7 @@ pub(super) fn block(
     crate::coordinator::state::coordinator_state_registry_save(root, &BTreeMap::new(), value)?;
     crate::coordinator::helpers::append_coordinator_event_with_severity(
         root,
-        "checkpoint_context_drift",
+        EventKind::CheckpointContextDrift,
         id,
         "dispatch",
         "blocked",

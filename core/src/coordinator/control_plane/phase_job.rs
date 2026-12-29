@@ -807,6 +807,7 @@ exit 0
         assert_eq!(starts.len(), 1);
         assert_eq!(starts[0].task_id.as_deref(), Some("TEST"));
         assert_eq!(starts[0].phase.as_deref(), Some("test"));
+        assert!(uuid::Uuid::parse_str(starts[0].payload["attempt_id"].as_str().unwrap()).is_ok());
         assert!(starts[0].run_id.is_some() && starts[0].coordinator_epoch.is_some());
         tokio::time::timeout(
             Duration::from_secs(1),

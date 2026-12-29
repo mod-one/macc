@@ -64,7 +64,7 @@ impl<'a> Budget<'a> {
         }
     }
 
-    fn fingerprint(&self, task: &Task, stage: Stage) -> String {
+    fn fingerprints(&self, task: &Task, stage: Stage) -> (String, String) {
         let target = (stage == Stage::Finalize).then(|| {
             crate::coordinator::repair_handoff::git(
                 self.root,
@@ -76,13 +76,19 @@ impl<'a> Budget<'a> {
             )
             .ok()
         });
-        digest(&(
+        let base = digest(&(
             self.policy,
             self.reference,
             retained_reconciliation::retained_phase(task),
             recovery::retry_inputs(self.root, task),
             target,
-        ))
+        ));
+        let owner = match stage {
+            Stage::Decision => None,
+            Stage::Checkpoint | Stage::Finalize => recovery::retry_ownership(task),
+        };
+        let current = owner.map_or_else(|| base.clone(), |owner| digest(&(&base, owner)));
+        (current, base)
     }
 
     // Check before even previewing the context. Reinstating decision_wait or
@@ -113,11 +119,23 @@ impl<'a> Budget<'a> {
             {
                 continue;
             }
-            let fingerprint = self.fingerprint(task, stage);
+            let (fingerprint, legacy) = self.fingerprints(task, stage);
             if let Some(saved) = extra.get(inputs) {
                 if *saved != fingerprint {
-                    stage.clear(task);
-                    continue;
+                    if *saved != legacy {
+                        stage.clear(task);
+                        continue;
+                    }
+                    // Recheck the last unversioned ownership refusal once. Keep
+                    // that check available across temporary reservation waits.
+                    let recheck =
+                        crate::coordinator::scoped_prd::publication::legacy_ownership_refusal(task);
+                    let extra = &mut task.task_runtime.extra;
+                    extra.insert(inputs.into(), json!(fingerprint));
+                    if recheck {
+                        extra.insert(attempts.into(), json!(LIMIT - 1));
+                        continue;
+                    }
                 }
                 if capture::reopen(self.root, task, stage) {
                     stage.clear(task);
@@ -173,12 +191,16 @@ impl<'a> Budget<'a> {
         if recovery::authority_timeout(self.root, task) {
             return false;
         }
-        let fingerprint = self.fingerprint(task, stage);
+        let (fingerprint, legacy) = self.fingerprints(task, stage);
         let (attempts, inputs) = stage.keys();
         let extra = &mut task.task_runtime.extra;
         let count = extra
             .get(attempts)
-            .filter(|_| extra.get(inputs).is_some_and(|saved| *saved == fingerprint))
+            .filter(|_| {
+                extra
+                    .get(inputs)
+                    .is_some_and(|saved| *saved == fingerprint || *saved == legacy)
+            })
             .and_then(Value::as_u64)
             .unwrap_or_default();
         extra.insert(REVISION.into(), self.revision.clone());

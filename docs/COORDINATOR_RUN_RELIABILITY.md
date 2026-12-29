@@ -351,11 +351,17 @@ cause and unchanged diagnostics are deduplicated.
 After a merge, MACC detaches a clean worker at its integrated commit and records that commit in the worker metadata. A later PRD can reuse the slot after checking its ownership, Git state and ancestry against the next task's base. Checkout preserves ignored files and refuses a path collision. Dirty workers, unmerged commits and slots assigned to a retained retry stay available for recovery. `max_parallel` limits concurrent tasks. Retained workers and the integration and supervisor worktrees can raise the directory count above that limit.
 
 Recovery returns to the retained test, correction, review or publication phase.
-A merge resumes directly only if the existing exact-commit/compliance fence
-passes. Otherwise MACC schedules a mandatory independent review, even when
-ordinary optional review is disabled or its correction-cycle budget is spent.
-This freshness refresh does not consume an additional correction cycle.
-Changed content never inherits a rewritten `reviewed_commit`.
+When recovery requires a fresh independent review, MACC can schedule it even
+if optional reviews are disabled. Every reviewer attempt counts toward the
+same [per-task review limit](REVIEW_CYCLES.md) (`max_review_cycles`).
+
+Once all slots are used, MACC skips further reviews. For example, with a
+limit of two, if the second review requests changes, MACC runs the requested
+correction and the configured tests. If they succeed, MACC queues the merge
+without a third review or a new verdict. It never rewrites `reviewed_commit`
+to cover changed content.
+Publication can still stop if the decision context or reviewed revision is
+stale, an applicable decision is pending, or a required check failed.
 
 Approval gates that require evidence, such as a pull request review, require the prescribed human quorum on the subject revision under every consultation policy. For gates eligible for delegation, the explicit `never_ask` policy derives authority from the
 resolved durable decision bound to the exact subject revision, gate contract and

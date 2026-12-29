@@ -162,6 +162,27 @@ describe('useEventSource', () => {
     vi.useRealTimers();
   });
 
+  it('reconnects by durable cursor across producers and compacted rows', async () => {
+    vi.useFakeTimers();
+    render(<HookHarness />);
+    const common = { schema_version: '1', ts: '2026-03-20T00:00:00Z', source: 'local', type: 'progress', status: 'ok' };
+    act(() => {
+      const first = MockEventSource.instances[0]!;
+      first.emitMessage('coordinator_event', { ...common, event_id: 'p', seq: 1, ingest_cursor: 8 }, 'cursor-v2-8');
+      first.emitError();
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    const next = MockEventSource.instances[1]!;
+    expect(next.url).toContain('last_event_id=cursor-v2-8');
+    act(() => {
+      next.emitMessage('coordinator_event', { ...common, event_id: 'n', seq: 1e18, ingest_cursor: 10 }, 'cursor-v2-10');
+      next.emitMessage('coordinator_event', { ...common, event_id: 'p2', seq: 1, ingest_cursor: 11 }, 'cursor-v2-11');
+    });
+    expect(screen.getByTestId('replay-gap')).toHaveTextContent('false');
+    expect(screen.getByTestId('event-ids')).toHaveTextContent('p2,n,p');
+    vi.useRealTimers();
+  });
+
   it('uses exponential backoff for repeated reconnect attempts', async () => {
     vi.useFakeTimers();
     render(<HookHarness />);

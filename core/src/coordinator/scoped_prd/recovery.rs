@@ -103,7 +103,7 @@ pub(crate) fn recover_dispatch(
     match prepare_with_source(path, &task.id, prd) {
         Ok(info) => {
             if let Some(incident) = info {
-                record_event(root, &incident, "scoped_prd_restored")?;
+                record_event(root, &incident, EventKind::ScopedPrdRestored)?;
             }
             crate::coordinator::helpers::write_worktree_prd_for_task(prd, &task.id, path)?;
             Ok(false)
@@ -131,7 +131,7 @@ pub(crate) fn recover_dispatch(
             if !reusable_elsewhere || tracked(path)? {
                 return Err(MaccError::ScopedPrd(incident));
             }
-            record_event(root, &incident, "scoped_prd_worker_skipped")?;
+            record_event(root, &incident, EventKind::ScopedPrdWorkerSkipped)?;
             Ok(true)
         }
         Err(error) => Err(error),

@@ -23,6 +23,7 @@ pub mod transition;
 mod transition_safety;
 #[cfg(test)]
 mod transition_tests;
+use crate::coordinator::EventKind;
 use crate::{MaccError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -562,7 +563,7 @@ fn prepare_registry_transition(
         save(&paths.root, progress)?;
         crate::coordinator::helpers::append_coordinator_event_with_severity(
             &paths.root,
-            "prd_queue_stopped",
+            EventKind::PrdQueueStopped,
             "-",
             "run",
             "blocked",
@@ -611,7 +612,7 @@ fn retain_on_operator_stop(root: &Path, reason: Option<&str>) -> Result<bool> {
     save(root, &progress)?;
     crate::coordinator::helpers::append_coordinator_event_with_severity(
         root,
-        "prd_queue_stopped",
+        EventKind::PrdQueueStopped,
         "-",
         "run",
         "stopped_by_user",
@@ -684,7 +685,7 @@ async fn run_queue(
         }
         crate::coordinator::helpers::append_coordinator_event_with_severity(
             root,
-            "prd_queue_started",
+            EventKind::PrdQueueStarted,
             "-",
             "run",
             "started",
@@ -807,7 +808,7 @@ async fn run_queue(
             }
             crate::coordinator::helpers::append_coordinator_event_with_severity(
                 root,
-                "prd_queue_stopped",
+                EventKind::PrdQueueStopped,
                 "-",
                 "run",
                 &progress.status,
@@ -839,7 +840,7 @@ async fn run_queue(
         )?;
         crate::coordinator::helpers::append_coordinator_event_with_severity(
             root,
-            "prd_queue_completed_entry",
+            EventKind::PrdQueueCompletedEntry,
             "-",
             "run",
             "success",

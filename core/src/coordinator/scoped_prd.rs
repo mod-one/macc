@@ -1,5 +1,6 @@
 //! Provenance checks for the single-task contract handed to a worker.
 use super::model::{Task, TaskRegistry};
+use crate::coordinator::EventKind;
 use crate::{persistent::error, project_ownership, MaccError, ProjectPaths, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -289,7 +290,7 @@ fn inspect(paths: &ProjectPaths, incoming: &str, restore: bool) -> Result<Option
     Ok(Some(incident))
 }
 
-pub(super) fn record_event(root: &Path, incident: &Incident, event: &str) -> Result<()> {
+pub(super) fn record_event(root: &Path, incident: &Incident, event: EventKind) -> Result<()> {
     super::helpers::append_coordinator_event_payload(
         root,
         event,
@@ -359,7 +360,7 @@ pub(super) fn prepare_dispatch(
         )));
     }
     if let Some(incident) = prepare_with_source(path, id, prd)? {
-        record_event(root, &incident, "scoped_prd_restored")?;
+        record_event(root, &incident, EventKind::ScopedPrdRestored)?;
     }
     super::helpers::write_worktree_prd_for_task(prd, id, path)
 }

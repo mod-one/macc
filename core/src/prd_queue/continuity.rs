@@ -1,5 +1,6 @@
 //! Keep a PRD with an unavailable prerequisite open while independent PRDs run.
 use super::*;
+use crate::coordinator::EventKind;
 use crate::{
     config::{CoordinatorConfig, CoordinatorConfigResolved},
     coordinator::{decisions, model::TaskRegistry},
@@ -335,7 +336,7 @@ pub(super) fn continue_from_wait(
     }
     crate::coordinator::helpers::append_coordinator_event_with_severity(
         &paths.root,
-        "prd_queue_continued",
+        EventKind::PrdQueueContinued,
         "-",
         "run",
         "ready",
@@ -461,7 +462,7 @@ pub(super) fn waiting(
     save(root, progress)?;
     crate::coordinator::helpers::append_coordinator_event_with_severity(
         root,
-        "prd_queue_stopped",
+        EventKind::PrdQueueStopped,
         "-",
         "run",
         "blocked",

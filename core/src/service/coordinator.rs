@@ -147,12 +147,23 @@ pub fn coordinator_start_managed_command_process_with_pid(
     cfg: Option<&CoordinatorConfig>,
     client_id: Option<&str>,
 ) -> Result<i32> {
+    launch_managed(paths, command, args, cfg, client_id).map(|launch| launch.group.leader)
+}
+
+/// Keep the spawn identity and clock for callers that supervise startup.
+pub fn launch_managed(
+    paths: &ProjectPaths,
+    command: &str,
+    args: &[String],
+    cfg: Option<&CoordinatorConfig>,
+    client_id: Option<&str>,
+) -> Result<ManagedLaunch> {
     let _lock = crate::fs_lock::AdvisoryLock::acquire(
         &paths.root.join(".macc/state/supervisor-intervention.lock"),
         std::time::Duration::ZERO,
         "coordinator launch during supervisor intervention",
     )?;
-    start_managed_inner(paths, command, args, cfg, client_id).map(|launch| launch.group.leader)
+    start_managed_inner(paths, command, args, cfg, client_id)
 }
 
 /// Restart while the caller holds the exclusive intervention lock.
@@ -672,12 +683,16 @@ fn wrap_command_with_exit_record(
         .arg("-c")
         .arg(
             r#"export MACC_COORDINATOR_READY_FILE="$MACC_MANAGED_RESULT_DIR/$MACC_MANAGED_COMMAND_KIND-$$.ready"
+result_path="$MACC_MANAGED_RESULT_DIR/$MACC_MANAGED_COMMAND_KIND-$$.exit"
+if [ "$MACC_MANAGED_COMMAND_KIND" = run ]; then
+    rm -f "$MACC_COORDINATOR_READY_FILE" "$result_path" || exit 1
+    printf '%s\n' "$MACC_COORDINATOR_GENERATION" > "$MACC_MANAGED_RESULT_DIR/run-$$.generation" || exit 1
+fi
 diagnostic_path="$MACC_COORDINATOR_LOG_DIR/run-$$.stderr.log"
 (umask 077; : > "$diagnostic_path") || exit 1
 "$@" 2>"$diagnostic_path"
 status=$?
 cat "$diagnostic_path" >&2
-result_path="$MACC_MANAGED_RESULT_DIR/$MACC_MANAGED_COMMAND_KIND-$$.exit"
 tmp_path="$result_path.tmp"
 printf '%s\n' "$status" > "$tmp_path" && mv "$tmp_path" "$result_path"
 exit "$status""#,

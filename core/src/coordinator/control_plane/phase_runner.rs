@@ -1,9 +1,9 @@
 use super::base::CoordinatorLog;
 use super::phase_output::{phase_output, Captured};
-use crate::coordinator::helpers::now_iso_coordinator;
 use crate::coordinator::ipc::read_performer_ipc_addr;
 use crate::coordinator::model::{Task, TaskRegistry};
 use crate::coordinator::review_budget::ReviewExecution;
+use crate::coordinator::EventKind;
 use crate::coordinator::{engine as coordinator_engine, runtime as coordinator_runtime};
 use crate::{MaccError, Result};
 use std::path::Path;
@@ -168,22 +168,44 @@ pub(super) fn refresh_task_active_session_id_in_registry(
 
 pub(super) fn append_task_lifecycle_event_with_session(
     repo_root: &Path,
-    event_type: &str,
+    event_type: EventKind,
     task_id: &str,
     phase: &str,
     status: &str,
     message: &str,
     session_id: Option<&str>,
 ) -> Result<()> {
+    append_lifecycle_event(
+        repo_root,
+        event_type,
+        task_id,
+        phase,
+        status,
+        message,
+        serde_json::json!({"session_id": session_id}),
+    )
+}
+
+fn append_lifecycle_event(
+    repo_root: &Path,
+    event_type: EventKind,
+    task_id: &str,
+    phase: &str,
+    status: &str,
+    message: &str,
+    details: serde_json::Value,
+) -> Result<()> {
+    let session_id = details["session_id"].as_str();
     let run_id = crate::coordinator::helpers::ensure_coordinator_run_id();
     let epoch = std::env::var("COORDINATOR_EPOCH")
         .ok()
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
-    let now = now_iso_coordinator();
-    let seq = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default() as u64;
-    let payload = serde_json::json!({
-        "schema_version":"1",
+    let instant = chrono::Utc::now();
+    let now = instant.to_rfc3339();
+    let seq = instant.timestamp_nanos_opt().unwrap_or_default() as u64;
+    let mut payload = serde_json::json!({
+        "schema_version": crate::coordinator::COORDINATOR_EVENT_SCHEMA_VERSION,
         "event_id": format!("evt-{}-{}-{}", event_type, task_id, seq),
         "run_id": run_id,
         "coordinator_epoch": epoch,
@@ -196,15 +218,14 @@ pub(super) fn append_task_lifecycle_event_with_session(
         "phase": phase,
         "status": status,
         "severity": if status.eq_ignore_ascii_case("failed") || status.eq_ignore_ascii_case("error") { "blocking" } else { "info" },
-        "payload": {
-            "message": message,
-            "session_id": session_id
-        }
+        "payload": details
     });
+    payload["payload"]["message"] = message.into();
     let project_paths = crate::ProjectPaths::from_root(repo_root);
     let _ = crate::coordinator_storage::append_event_sqlite(&project_paths, &payload)?;
 
     let event_record = crate::coordinator::CoordinatorEventRecord {
+        ingest_cursor: None,
         schema_version: "1".to_string(),
         event_id: format!("evt-{}-{}-{}", event_type, task_id, seq),
         run_id: Some(run_id),
@@ -227,7 +248,7 @@ pub(super) fn append_task_lifecycle_event_with_session(
         status: status.to_string(),
         detail: Some(message.to_string()),
         msg: None,
-        payload: serde_json::json!({ "session_id": session_id }),
+        payload: details,
         extra: std::collections::BTreeMap::new(),
     };
     let _ = crate::coordinator::helpers::append_structured_event_record(repo_root, &event_record);
@@ -235,15 +256,15 @@ pub(super) fn append_task_lifecycle_event_with_session(
     Ok(())
 }
 
-pub(super) fn record_phase_dispatch(root: &Path, task: &str, phase: &str) {
-    if let Err(error) = append_task_lifecycle_event_with_session(
+pub(super) fn record_phase_dispatch(root: &Path, task: &str, phase: &str, attempt: Option<&str>) {
+    if let Err(error) = append_lifecycle_event(
         root,
-        "phase_dispatched",
+        EventKind::PhaseDispatched,
         task,
         phase,
         "started",
         "Native phase execution started",
-        None,
+        serde_json::json!({"attempt_id": attempt}),
     ) {
         tracing::warn!(task, phase, %error, "Cannot record native phase dispatch");
     }
@@ -576,7 +597,7 @@ impl coordinator_runtime::PhaseExecutor for NativePhaseExecutor<'_> {
                 // retained phase label alone cannot prove a new attempt.
                 if !dispatched {
                     dispatched = true;
-                    record_phase_dispatch(self.repo_root, task_id, mode);
+                    record_phase_dispatch(self.repo_root, task_id, mode, Some(&decision_attempt));
                 }
                 if let Err(error) = storage.record_worker_heartbeat(
                     task_id,

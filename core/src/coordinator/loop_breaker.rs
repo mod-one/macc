@@ -84,9 +84,9 @@ pub struct LoopBreaker {
 }
 
 impl LoopBreaker {
-    /// Start counting after `seq`: events of earlier runs never trip this one.
-    pub fn start_after(&mut self, seq: i64) {
-        self.cursor.get_or_insert(seq);
+    /// Start counting after the ingestion cursor: events of earlier runs never trip this one.
+    pub fn start_after(&mut self, cursor: i64) {
+        self.cursor.get_or_insert(cursor);
     }
 
     pub fn cursor(&self) -> Option<i64> {
@@ -97,7 +97,12 @@ impl LoopBreaker {
     pub fn observe(&mut self, events: &[CoordinatorEventRecord], now: i64) -> Option<Trip> {
         let mut trip = None;
         for event in events {
-            self.cursor = Some(self.cursor.map_or(event.seq, |c| c.max(event.seq)));
+            if let Some(cursor) = event.ingest_cursor {
+                if self.cursor.is_some_and(|seen| seen >= cursor) {
+                    continue;
+                }
+                self.cursor = Some(cursor);
+            }
             let task = event.task_id.as_deref().unwrap_or_default();
             if task.is_empty() || task == "-" {
                 continue;
@@ -138,12 +143,14 @@ mod tests {
     use super::*;
 
     fn event(seq: i64, ts: &str, message: &str) -> CoordinatorEventRecord {
-        serde_json::from_value(serde_json::json!({
+        let mut record: CoordinatorEventRecord = serde_json::from_value(serde_json::json!({
             "event_id": format!("e{seq}"), "seq": seq, "ts": ts, "task_id": "T",
             "type": "task_blocked", "status": "E901", "severity": "blocking",
             "payload": {"message": message}
         }))
-        .unwrap()
+        .unwrap();
+        record.ingest_cursor = Some(seq);
+        record
     }
 
     #[test]

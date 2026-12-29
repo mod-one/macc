@@ -63,7 +63,10 @@ pub(super) fn inputs(root: &Path, previous: &Checkpoint) -> Result<Inputs> {
                 .pid
                 .is_some_and(crate::coordinator::helpers::is_pid_running)
             {
-                return Err(error("Checkpoint recovery requires a stopped task worker"));
+                return Err(error(format!(
+                    "{} The recorded PID for task {} is live. Checkpoint recovery requires a stopped worker. PID existence alone does not verify the current attempt.",
+                    crate::prd_queue::reporting::RESOURCE_WAIT, task.id
+                )));
             }
             maintenance::ensure_undelivered(task)?;
             let detached = task.worktree_path().is_none()

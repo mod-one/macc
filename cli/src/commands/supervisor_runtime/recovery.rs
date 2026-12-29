@@ -143,12 +143,18 @@ pub(super) async fn intervene(
         }
         return Ok(());
     }
+    let limit = canonical
+        .automation
+        .coordinator
+        .as_ref()
+        .and_then(|cfg| cfg.max_review_cycles);
     let fixes: Vec<_> = report
         .incident
         .tasks
         .iter()
         .filter(|t| {
             t.state == "changes_requested"
+                && macc_core::coordinator::review_budget::ensure_resume_available(t, limit).is_ok()
                 && !super::scope::waiting(t)
                 && incident::repair_candidate(t)
         })
@@ -168,15 +174,10 @@ pub(super) async fn intervene(
             .iter()
             .all(|t| t.task_runtime.last_error_origin.as_deref() == Some("review_budget"))
     {
-        let limit = canonical
-            .automation
-            .coordinator
-            .as_ref()
-            .and_then(|cfg| cfg.max_review_cycles);
         let mut reasons = vec![];
         let mut available = vec![];
         for task in &report.incident.tasks {
-            match macc_core::coordinator::review_budget::ensure_review_available(task, limit) {
+            match macc_core::coordinator::review_budget::ensure_resume_available(task, limit) {
                 Ok(()) => available.push(task.id.clone()),
                 Err(reason) => reasons.push(format!("{}: {reason}", task.id)),
             }

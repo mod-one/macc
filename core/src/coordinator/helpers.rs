@@ -1,5 +1,6 @@
 use crate::coordinator::model::{PrdInput, TaskRegistry};
 use crate::coordinator::runtime as coordinator_runtime;
+use crate::coordinator::EventKind;
 use crate::coordinator_storage::append_event_sqlite;
 use crate::{MaccError, Result};
 use std::collections::HashMap;
@@ -433,11 +434,15 @@ pub(super) fn find_reusable_worktree_for_task(
         }
         match super::scoped_prd::prepare(&entry.path, incoming) {
             Ok(Some(incident)) => {
-                super::scoped_prd::record_event(repo_root, &incident, "scoped_prd_restored")?
+                super::scoped_prd::record_event(repo_root, &incident, EventKind::ScopedPrdRestored)?
             }
             Ok(None) => {}
             Err(MaccError::ScopedPrd(incident)) => {
-                super::scoped_prd::record_event(repo_root, &incident, "scoped_prd_preserved")?;
+                super::scoped_prd::record_event(
+                    repo_root,
+                    &incident,
+                    EventKind::ScopedPrdPreserved,
+                )?;
                 preserved_prd = Some(incident);
                 continue;
             }
@@ -784,6 +789,7 @@ mod tests {
         let repo_root = temp_dir.path();
 
         let event = crate::coordinator::CoordinatorEventRecord {
+            ingest_cursor: None,
             schema_version: "1".to_string(),
             event_id: "evt-test-123".to_string(),
             run_id: Some("run-test-xyz".to_string()),
@@ -833,7 +839,7 @@ mod tests {
 
 pub fn append_coordinator_event(
     repo_root: &Path,
-    event_type: &str,
+    event_type: EventKind,
     task_id: &str,
     phase: &str,
     status: &str,
@@ -852,7 +858,7 @@ pub fn append_coordinator_event(
 
 pub fn append_coordinator_event_with_severity(
     repo_root: &Path,
-    event_type: &str,
+    event_type: EventKind,
     task_id: &str,
     phase: &str,
     status: &str,
@@ -872,7 +878,7 @@ pub fn append_coordinator_event_with_severity(
 
 pub(super) fn append_coordinator_event_payload(
     repo_root: &Path,
-    event_type: &str,
+    event_type: EventKind,
     task_id: &str,
     phase: &str,
     status: &str,
@@ -887,7 +893,7 @@ pub(super) fn append_coordinator_event_payload(
     let now = instant.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
     let seq = instant.timestamp_nanos_opt().unwrap_or_default() as u64;
     let payload = serde_json::json!({
-        "schema_version":"1",
+        "schema_version": crate::coordinator::COORDINATOR_EVENT_SCHEMA_VERSION,
         "event_id": format!("evt-{}-{}-{}", event_type, task_id, seq),
         "run_id": run_id,
         "seq": seq,
@@ -902,7 +908,14 @@ pub(super) fn append_coordinator_event_payload(
     });
     let project_paths = crate::ProjectPaths::from_root(repo_root);
     let _ = append_event_sqlite(&project_paths, &payload)?;
-    let _ = write_structured_event_jsonl(repo_root, event_type, task_id, phase, message, severity);
+    let _ = write_structured_event_jsonl(
+        repo_root,
+        event_type.as_str(),
+        task_id,
+        phase,
+        message,
+        severity,
+    );
     Ok(())
 }
 
@@ -916,15 +929,15 @@ pub fn append_coordinator_run_complete_event(repo_root: &Path) -> Result<()> {
     let now = now_iso_coordinator();
     let seq = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default() as u64;
     let payload = serde_json::json!({
-        "schema_version": "1",
+        "schema_version": crate::coordinator::COORDINATOR_EVENT_SCHEMA_VERSION,
         "event_id": format!("evt-command_end--{}", seq),
         "run_id": run_id,
         "seq": seq,
         "ts": now,
         "source": "coordinator:native",
         "task_id": "-",
-        "type": "command_end",
-        "phase": "run",
+        "type": EventKind::CommandEnd,
+        "phase": crate::coordinator::EventPhase::Run,
         "status": "done",
         "result": "success",
         "severity": "info",
@@ -954,14 +967,14 @@ pub fn append_phase_skipped_event(
     let now = now_iso_coordinator();
     let seq = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default() as u64;
     let payload = serde_json::json!({
-        "schema_version": "1",
+        "schema_version": crate::coordinator::COORDINATOR_EVENT_SCHEMA_VERSION,
         "event_id": format!("evt-phase_skipped-{}-{}", task_id, seq),
         "run_id": run_id,
         "seq": seq,
         "ts": now,
         "source": "coordinator:native",
         "task_id": task_id,
-        "type": "phase_skipped",
+        "type": EventKind::PhaseSkipped,
         "phase": phase,
         "status": "skipped",
         "reason": reason,
@@ -986,7 +999,7 @@ pub fn append_phase_skipped_event(
 
 pub fn append_session_event(
     repo_root: &Path,
-    event_type: &str,
+    event_type: EventKind,
     task_id: &str,
     tool_id: &str,
     session_id: &str,
@@ -1011,7 +1024,7 @@ pub fn append_session_event(
         details
     );
     let payload = serde_json::json!({
-        "schema_version": "1",
+        "schema_version": crate::coordinator::COORDINATOR_EVENT_SCHEMA_VERSION,
         "event_id": format!("evt-{}-{}-{}", event_type, if task_id.is_empty() { "session" } else { task_id }, seq),
         "run_id": run_id,
         "coordinator_epoch": epoch,
@@ -1021,7 +1034,7 @@ pub fn append_session_event(
         "source": "coordinator:native",
         "task_id": if task_id.is_empty() { "-" } else { task_id },
         "type": event_type,
-        "phase": "session",
+        "phase": crate::coordinator::EventPhase::Session,
         "status": "ok",
         "severity": "info",
         "payload": {
@@ -1035,8 +1048,14 @@ pub fn append_session_event(
     });
     let project_paths = crate::ProjectPaths::from_root(repo_root);
     let _ = append_event_sqlite(&project_paths, &payload)?;
-    let _ =
-        write_structured_event_jsonl(repo_root, event_type, task_id, "session", &message, "info");
+    let _ = write_structured_event_jsonl(
+        repo_root,
+        event_type.as_str(),
+        task_id,
+        "session",
+        &message,
+        "info",
+    );
     Ok(())
 }
 
@@ -1053,6 +1072,7 @@ pub fn write_structured_event_jsonl(
     let seq = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default() as u64;
     let id = format!("evt_{}", seq);
     let event = crate::coordinator::CoordinatorEventRecord {
+        ingest_cursor: None,
         schema_version: "1".to_string(),
         event_id: id,
         run_id: Some(run_id),

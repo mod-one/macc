@@ -633,24 +633,47 @@ pub trait Engine {
     ) -> Result<()> {
         crate::service::launch_review::launch(self, paths, decision, client_id)
     }
+    fn coordinator_start_reviewed_run(
+        &self,
+        paths: &ProjectPaths,
+        cfg: Option<&crate::config::CoordinatorConfig>,
+        client_id: Option<&str>,
+    ) -> Result<crate::service::coordinator::ManagedLaunch> {
+        crate::service::coordinator::launch_managed(paths, "run", &[], cfg, client_id)
+    }
+
     fn coordinator_attach_supervisor(&self, paths: &ProjectPaths) -> Result<()> {
         let Some(record) =
-            crate::coordinator::managed_command_registry::list_managed_commands(paths)?
-                .into_iter()
-                .find(|r| r.kind == "run")
+            crate::coordinator::managed_command_registry::get_managed_command(paths, "run")?
         else {
-            // A client poll may already have consumed a normally completed run.
             return Ok(());
         };
-        crate::service::coordinator_readiness::wait(
+        let launch = crate::service::coordinator_readiness::registered_launch(paths, record)?;
+        crate::service::coordinator_readiness::wait_managed(
             paths,
-            record.pid,
-            std::time::Duration::from_secs(15),
+            &launch,
+            std::time::Duration::from_secs(30),
         )?;
-        if !crate::coordinator::helpers::is_pid_running(record.pid as i64) {
+        self.coordinator_attach_ready_supervisor(paths, &launch)
+    }
+
+    fn coordinator_attach_ready_supervisor(
+        &self,
+        paths: &ProjectPaths,
+        launch: &crate::service::coordinator::ManagedLaunch,
+    ) -> Result<()> {
+        if !launch.group.is_running()? {
             return Ok(());
         }
-        crate::service::supervisor_launch::attach(&paths.root, record.pid as u32)
+        crate::service::supervisor_launch::attach(&paths.root, launch.group.leader as u32)
+    }
+
+    fn coordinator_rollback_launch(
+        &self,
+        paths: &ProjectPaths,
+        launch: &crate::service::coordinator::ManagedLaunch,
+    ) -> Result<String> {
+        crate::service::coordinator_readiness::rollback(paths, launch)
     }
 
     /// Spawn a managed coordinator command.
@@ -1751,9 +1774,20 @@ pub struct CoordinatorEvent {
 }
 
 impl CoordinatorEvent {
-    pub fn from_record(record: crate::coordinator::CoordinatorEventRecord) -> Self {
-        let raw = serde_json::to_value(&record)
+    pub fn ingest_cursor(&self) -> Option<i64> {
+        self.raw
+            .get("ingest_cursor")
+            .and_then(serde_json::Value::as_i64)
+    }
+
+    pub fn from_record(mut record: crate::coordinator::CoordinatorEventRecord) -> Self {
+        // A flattened producer extension cannot supply a storage position.
+        record.extra.remove("ingest_cursor");
+        let mut raw = serde_json::to_value(&record)
             .unwrap_or_else(|_| serde_json::json!({ "event_id": record.event_id }));
+        if let Some(cursor) = record.ingest_cursor {
+            raw["ingest_cursor"] = cursor.into();
+        }
         Self {
             event_id: (!record.event_id.is_empty()).then(|| record.event_id.clone()),
             run_id: record.run_id.clone(),
@@ -2296,8 +2330,8 @@ fields: []
 
     #[test]
     fn engine_trait_method_count_guard() {
-        // Shared graphical launch review, confirmation and supervisor attachment.
-        const EXPECTED_METHOD_COUNT: usize = 147;
+        // Generation-bound start, attachment and rollback (CLIENT_ACTION_REVIEWS).
+        const EXPECTED_METHOD_COUNT: usize = 150;
         let source = include_str!("engine.rs");
         let trait_start = source
             .find("pub trait Engine {")

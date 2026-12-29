@@ -1,3 +1,4 @@
+use crate::coordinator::EventKind;
 use crate::fs_lock::AdvisoryLock;
 use crate::{MaccError, Result};
 use serde::{Deserialize, Serialize};
@@ -497,7 +498,7 @@ pub fn reset_stale_active_sessions(repo_root: &Path, _lease_ttl_seconds: u64) ->
             for (tool_id, sid, pid, task_id, reason) in recovered_records {
                 let _ = crate::coordinator::helpers::append_session_event(
                     repo_root,
-                    "session_recovered_stale",
+                    EventKind::SessionRecoveredStale,
                     task_id.as_deref().unwrap_or("-"),
                     &tool_id,
                     &sid,

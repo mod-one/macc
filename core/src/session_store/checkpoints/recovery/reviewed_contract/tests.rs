@@ -459,16 +459,8 @@ fn applied_plan_needs_observed_worker_and_fresh_context_acknowledgement() {
     fixture.storage().save_snapshot(&snapshot).unwrap();
     let plan = fixture.store.plan(&fixture.plan.id).unwrap();
     let policy = dm::policy(root).unwrap();
-    let (context, _) = fixture
-        .store
-        .issue(
-            &plan,
-            "A",
-            "resumed-worker",
-            "fix",
-            &fixture.worker,
-            &policy,
-        )
+    let (context, _) = dm::prepare_context(root, "A", "fix", &fixture.worker, "resumed-worker")
+        .unwrap()
         .unwrap();
     fixture
         .store
@@ -499,15 +491,54 @@ fn applied_plan_needs_observed_worker_and_fresh_context_acknowledgement() {
         "ready",
         "issued prompt alone is not a running worker"
     );
-    snapshot.registry.tasks[0].task_runtime.claim_id = Some("resumed-worker".into());
-    snapshot.registry.tasks[0].task_runtime.pid = Some(std::process::id().into());
-    snapshot.registry.tasks[0].task_runtime.started_at = Some(chrono::Utc::now().to_rfc3339());
-    fixture.storage().save_snapshot(&snapshot).unwrap();
+    let db = fixture.storage();
+    let mut snapshot = db.load_snapshot().unwrap();
+    let task = snapshot.registry.find_task_mut("A").unwrap();
+    task.state = "changes_requested".into();
+    task.task_runtime
+        .start_phase("fix", &chrono::Utc::now().to_rfc3339());
+    // A native attempt is independent of the retained dev claim.
+    db.save_snapshot(&snapshot).unwrap();
+    let mut run = crate::coordinator_storage::CoordinatorRun {
+        run_id: "native-run".into(),
+        epoch: 7,
+        pid: std::process::id().into(),
+        hostname: "test".into(),
+        started_at: chrono::Utc::now().to_rfc3339(),
+        last_tick_at: None,
+        stopped_at: None,
+        status: "running".into(),
+        version: "test".into(),
+        stop_reason: None,
+    };
+    db.upsert_coordinator_run(&run).unwrap();
     dm::refresh_supervised_resume(root).unwrap();
+    assert_eq!(progress().status, "ready");
+    for (seq, run_id, epoch, phase, attempt) in [
+        (1, "old", 7, "fix", "resumed-worker"),
+        (2, "native-run", 6, "fix", "resumed-worker"),
+        (3, "native-run", 7, "review", "resumed-worker"),
+        (4, "native-run", 7, "fix", "other"),
+        (5, "native-run", 7, "fix", "resumed-worker"),
+    ] {
+        db.append_event(&serde_json::json!({
+            "event_id":format!("dispatch-{seq}"), "seq":seq,
+            "type":"phase_dispatched", "source":"coordinator:native",
+            "ts":chrono::Utc::now().to_rfc3339(), "status":"started",
+            "task_id":"A", "phase":phase, "run_id":run_id,
+            "coordinator_epoch":epoch, "payload":{"attempt_id":attempt}
+        }))
+        .unwrap();
+        dm::refresh_supervised_resume(root).unwrap();
+        if seq < 5 {
+            assert_eq!(progress().status, "ready");
+        }
+    }
     assert_eq!(progress().status, "worker_started");
     assert!(progress().worker_started_at.is_some());
     assert!(progress().acknowledged_at.is_none());
-    let _ = progress;
+    run.status = "blocked".into();
+    db.upsert_coordinator_run(&run).unwrap();
     fixture
         .store
         .complete(

@@ -2,8 +2,14 @@
 #![cfg(unix)]
 #[path = "support/handoff/capture_wait.rs"]
 mod capture_wait;
+#[path = "support/handoff/event_export.rs"]
+mod event_export;
+#[path = "support/handoff/execution.rs"]
+mod execution;
 #[path = "support/handoff/fixture.rs"]
 mod fixture;
+#[path = "support/handoff/ownership.rs"]
+mod ownership;
 #[path = "../src/test_support/skills.rs"]
 mod skills;
 #[path = "support/handoff/startup_wait.rs"]
@@ -172,12 +178,19 @@ fn cold_start_after_registry_publication() {
     for _ in 0..2 {
         dm::check_applied_response_launch(root).unwrap();
     }
-    fs::write(root.join(".macc/finish"), "").unwrap();
-    let output = command(root, MACC)
+    let mut coordinator = command(root, MACC)
         .args(["coordinator", "run", "--no-supervisor"])
-        .output()
+        .spawn()
         .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    wait(root, "managed performer", || {
+        root.join(".macc/launches").exists()
+    });
+    #[cfg(target_os = "linux")]
+    let live = execution::observe_managed_worker(root, &db);
+    fs::write(root.join(".macc/finish"), "").unwrap();
+    assert!(coordinator.wait().unwrap().success());
+    #[cfg(target_os = "linux")]
+    live();
     acknowledged(root, &db);
 }
 

@@ -2,6 +2,7 @@
 //! Caller holds the queue lock until the cursor and registry agree.
 use super::*;
 use crate::config::{CoordinatorConfig, CoordinatorConfigResolved};
+use crate::coordinator::EventKind;
 use crate::coordinator::{decisions, model::TaskRegistry};
 use crate::session_store::checkpoints::recovery as checkpoints;
 use std::collections::BTreeSet;
@@ -172,7 +173,7 @@ pub(crate) fn align_locked(
     save(root, &current)?;
     crate::coordinator::helpers::append_coordinator_event_with_severity(
         root,
-        "prd_queue_recovered",
+        EventKind::PrdQueueRecovered,
         "-",
         "resume",
         "ready",

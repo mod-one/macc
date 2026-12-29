@@ -18,6 +18,62 @@ fn git(root: &Path, args: &[&str]) {
     );
 }
 
+async fn check_lowered_limit(root: &Path, env: &CoordinatorEnvConfig) {
+    let args = BTreeMap::new();
+    let lowered = CoordinatorEnvConfig {
+        max_review_cycles: Some(1),
+        ..env.clone()
+    };
+    for expected_progress in [true, false] {
+        let mut idle = CoordinatorRunState::new();
+        let result = advance_tasks_native(root, &lowered, None, None, 4, &mut idle, None)
+            .await
+            .unwrap();
+        assert_eq!(result.progressed, expected_progress);
+        assert!(idle.phase_job.is_none() && idle.active_merge_jobs.is_empty());
+    }
+    let registry = coordinator_state_registry_load(root, &args).unwrap();
+    let task = &registry["tasks"][0];
+    assert_eq!(task["state"], "blocked");
+    let rt = &task["task_runtime"];
+    assert_eq!(rt["last_error_origin"], "review_budget");
+    assert_eq!(rt["current_phase"], "fix");
+    assert!(rt["last_error"]
+        .as_str()
+        .unwrap()
+        .contains("Set max_review_cycles to 2"));
+    let paths = crate::ProjectPaths::from_root(root);
+    let store = crate::coordinator_storage::SqliteStorage::new(
+        crate::coordinator_storage::CoordinatorStoragePaths::from_project_paths(&paths),
+    );
+    let events = store.load_recent_events(50).unwrap();
+    let blocked: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_type == "task_blocked")
+        .collect();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].phase.as_deref(), Some("fix"));
+    assert_eq!(blocked[0].payload["message"], rt["last_error"]);
+    let error = coordinator_retry_phase(
+        &crate::engine::MaccEngine::new(crate::tool::ToolRegistry::new()),
+        &paths,
+        &Default::default(),
+        None,
+        &lowered,
+        &["--retry-task", "A", "--retry-phase", "fix"].map(String::from),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("correction is blocked"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".macc/invocations")).unwrap(),
+        "review\nfix\nreview\n"
+    );
+}
+
 #[tokio::test]
 async fn two_rejections_and_two_fixes_never_launch_a_third_reviewer() {
     let dir = tempfile::tempdir().unwrap();
@@ -68,7 +124,12 @@ esac
         ..Default::default()
     };
     // Drop each driver after collecting its result, as on a restart.
-    for mode in ["review", "fix", "review", "fix"] {
+    for (index, mode) in ["review", "fix", "review", "fix"].into_iter().enumerate() {
+        if index == 3 {
+            // Lower the cap after the second verdict. Restart twice, then
+            // restore it to exactly the charged count for the last fix.
+            check_lowered_limit(root, &env).await;
+        }
         let mut state = CoordinatorRunState::new();
         advance_tasks_native(root, &env, None, None, 4, &mut state, None)
             .await

@@ -2089,8 +2089,8 @@ async fn coordinator_event_stream_delivers_new_events_after_connect() {
     );
     let response = axum::response::sse::Sse::new(sse::coordinator_event_stream(
         state,
-        Vec::new(),
-        None,
+        Default::default(),
+        0,
         Vec::new(),
         Duration::from_millis(10),
         Duration::from_millis(100),
@@ -2113,9 +2113,11 @@ async fn coordinator_event_stream_delivers_new_events_after_connect() {
 async fn events_endpoint_registers_and_releases_web_viewers_from_client_id_query() {
     let root = temp_root("events-viewer-registration");
     fs::create_dir_all(&root).expect("create root");
-    let engine = Arc::new(WebTestEngine::with_event_snapshots(vec![vec![
-        coordinator_event(44, "evt-44", "task_transition"),
-    ]]));
+    // Registering the viewer itself writes ownership events to SQLite.
+    // Seed the same log before registration, even without a task registry.
+    let engine = Arc::new(WebTestEngine::with_event_snapshots(Vec::new()));
+    let db = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&ProjectPaths::from_root(&root)));
+    db.append_event_record(&registry_event("A", "evt-44", "task_transition")).unwrap();
     let handle = macc_core::process_ownership::ProcessHandle {
         kind: macc_core::process_ownership::ProcessKind::Coordinator,
         project_root: root.clone(),
@@ -2149,7 +2151,7 @@ async fn events_endpoint_registers_and_releases_web_viewers_from_client_id_query
         .expect("frame")
         .expect("body frame");
     let text = String::from_utf8(frame.into_data().expect("data frame").to_vec()).expect("utf8");
-    assert!(text.contains("id: evt-44"), "{text}");
+    assert!(text.contains("id: cursor-v2-1") && text.contains("\"event_id\":\"evt-44\""), "{text}");
 
     let ownership = macc_core::engine::Engine::process_ownership_status(
         engine.as_ref(),
@@ -2249,8 +2251,8 @@ async fn coordinator_event_stream_emits_heartbeat_records() {
     );
     let response = axum::response::sse::Sse::new(sse::coordinator_event_stream(
         state,
-        Vec::new(),
-        None,
+        Default::default(),
+        0,
         Vec::new(),
         Duration::from_millis(50),
         Duration::from_millis(10),
@@ -2281,8 +2283,8 @@ async fn coordinator_event_stream_waits_for_heartbeat_interval() {
     );
     let response = axum::response::sse::Sse::new(sse::coordinator_event_stream(
         state,
-        Vec::new(),
-        None,
+        Default::default(),
+        0,
         Vec::new(),
         Duration::from_millis(10),
         Duration::from_millis(120),
@@ -5637,18 +5639,14 @@ async fn event_streams_read_new_events_from_the_coordinator_database() {
         .await
         .expect("backlog");
     assert_eq!(backlog.len(), 3);
-    assert_eq!(resume, None);
+    assert_eq!(resume, 0);
 
     // Resuming with nothing new keeps the client's position.
     let (resumed, resume) = sse::initial_coordinator_events(&state, Some("evt-3".into()))
         .await
         .expect("resume");
     assert!(resumed.is_empty());
-    assert_eq!(resume.as_deref(), Some("cursor-3"));
-    assert_eq!(
-        sse::resolve_source_seq_cursor(&resumed, resume.as_deref()),
-        3
-    );
+    assert_eq!(resume, 3);
 
     let newer = sse::coordinator_events_after(&state, 1)
         .await

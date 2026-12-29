@@ -6,6 +6,7 @@ use crate::coordinator::helpers::append_coordinator_event_with_severity;
 use crate::coordinator::model::{Task, TaskRegistry};
 use crate::coordinator::rate_limit::{RateLimitInfo, ToolThrottleState};
 use crate::coordinator::runtime::CoordinatorRunState;
+use crate::coordinator::EventKind;
 use crate::{MaccError, Result};
 use std::path::Path;
 
@@ -129,7 +130,7 @@ pub(super) fn handle_phase_tool_unavailability(
     let message = format!("phase_tool_unavailability task={task_id} phase={phase} tool={tool_id} cooldown={cooldown}s work_preserved=true strategy={}", if fallback.is_some() { "resume_with_fallback" } else { "wait_for_throttle" });
     append_coordinator_event_with_severity(
         repo_root,
-        "phase_tool_unavailability",
+        EventKind::PhaseToolUnavailability,
         task_id,
         phase,
         if fallback.is_some() {

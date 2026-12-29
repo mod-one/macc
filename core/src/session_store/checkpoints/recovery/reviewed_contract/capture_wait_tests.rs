@@ -52,14 +52,20 @@ fn worker_reservation_wait_is_bounded_and_never_charges_a_content_failure() {
 // Reconstruct the persisted pre-upgrade stage and its exact fingerprint. An
 // unrelated error containing the marker must not open the same recovery path.
 fn exhausted(f: &Fixture, suffix: &str) {
+    let old = crate::MaccError::Validation(format!(
+        "Session store: MACC-PRD-RESOURCE-WAIT Checkpoint capture in progress for this task or worktree; retry after publication{suffix}"
+    ));
+    legacy_budget(f, Some(&old));
+}
+
+fn legacy_budget(f: &Fixture, cause: Option<&crate::MaccError>) {
     let root = f.root.path();
     let plan = f.store.plan(&f.plan.id).unwrap();
     let mut snapshot = f.storage().load_snapshot().unwrap();
     let task = snapshot.registry.find_task_mut("A").unwrap();
-    let old = crate::MaccError::Validation(format!(
-        "Session store: MACC-PRD-RESOURCE-WAIT Checkpoint capture in progress for this task or worktree; retry after publication{suffix}"
-    ));
-    dm::record_refresh_failure(task, &old);
+    if let Some(cause) = cause {
+        dm::record_refresh_failure(task, cause);
+    }
     let fingerprint = dm::digest(&(
         dm::policy(root).unwrap(),
         "main",
@@ -75,6 +81,38 @@ fn exhausted(f: &Fixture, suffix: &str) {
     extra.insert("context_refresh_attempts".into(), json!(3));
     extra.insert("context_refresh_inputs".into(), json!(fingerprint));
     f.storage().save_snapshot(&snapshot).unwrap();
+}
+
+#[test]
+fn legacy_ownership_refusal_is_rechecked_without_resetting_foreign_content() {
+    for restored in [false, true] {
+        let f = approved();
+        let file = f
+            .worker
+            .join(".macc/persistent/generated-project-files.json");
+        let original = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(sync(&f).state, "blocked");
+        legacy_budget(&f, None);
+        if restored {
+            std::fs::write(&file, &original).unwrap();
+            let capture = reservation::Capture::start(f.root.path(), "A").unwrap();
+            let waiting = sync(&f);
+            assert_eq!(waiting.state, "blocked");
+            assert_eq!(waiting.task_runtime.extra["native_context_refresh"], true);
+            drop(capture);
+        }
+        let task = sync(&f);
+        if !restored {
+            assert_eq!(task.state, "blocked");
+            assert_eq!(task.task_runtime.extra["context_refresh_attempts"], 3);
+            assert_eq!(sync(&f).task_runtime.extra["context_refresh_attempts"], 3);
+            std::fs::write(&file, original).unwrap();
+            assert_eq!(sync(&f).state, "todo");
+        } else {
+            assert_eq!(task.state, "todo", "{:?}", task.task_runtime.last_error);
+        }
+    }
 }
 
 #[test]

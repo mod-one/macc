@@ -1,6 +1,7 @@
 use super::base::CoordinatorLog;
 use crate::coordinator::helpers::{append_coordinator_event_with_severity, now_iso_coordinator};
 use crate::coordinator::runtime::CoordinatorRunState;
+use crate::coordinator::EventKind;
 use crate::Result;
 use std::path::Path;
 
@@ -101,15 +102,15 @@ fn append_worktree_orphan_cleaned_event(
         task_id, path, sanitize_step
     );
     let payload = serde_json::json!({
-        "schema_version":"1",
+        "schema_version": crate::coordinator::COORDINATOR_EVENT_SCHEMA_VERSION,
         "event_id": format!("evt-worktree_orphan_cleaned-{}-{}", task_id, seq),
         "run_id": run_id,
         "seq": seq,
         "ts": now,
         "source": "coordinator:native",
         "task_id": task_id,
-        "type": "worktree_orphan_cleaned",
-        "phase": "dev",
+        "type": EventKind::WorktreeOrphanCleaned,
+        "phase": crate::coordinator::EventPhase::Dev,
         "status": "success",
         "severity": "info",
         "payload": {
@@ -164,7 +165,7 @@ pub(super) fn maybe_rollback_new_worktree_on_sanitize_failure(
             );
             let _ = append_coordinator_event_with_severity(
                 repo_root,
-                "worktree_orphan_cleanup_failed",
+                EventKind::WorktreeOrphanCleanupFailed,
                 task_id,
                 "dev",
                 "warning",

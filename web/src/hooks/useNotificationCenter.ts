@@ -22,7 +22,7 @@ const OWNERSHIP_EVENT_TYPES = new Set([
 export function useNotificationCenter() {
   const { events } = useEventSource('/events');
   const addNotification = useNotificationStore((state) => state.addNotification);
-  const lastProcessedSeq = useRef<number>(-1);
+  const processed = useRef(new Set<string>());
 
   const processEvent = useCallback((payload: ApiEventPayload) => {
     const { type, status, msg, detail, task_id } = payload;
@@ -83,15 +83,15 @@ export function useNotificationCenter() {
   }, [addNotification]);
 
   useEffect(() => {
-    // Process new events from the stream
-    // events array from useEventSource is [newest, ..., oldest]
-    const sortedEvents = [...events].sort((a, b) => a.payload.seq - b.payload.seq);
-
-    for (const event of sortedEvents) {
-      if (event.payload.seq > lastProcessedSeq.current) {
-        processEvent(event.payload);
-        lastProcessedSeq.current = event.payload.seq;
+    // The stream is newest first. Synthetic notifications may share the
+    // last database cursor. Deduplicate identities within the bounded window.
+    const visible = new Set<string>();
+    for (const { payload } of [...events].reverse()) {
+      if (!processed.current.has(payload.event_id) && !visible.has(payload.event_id)) {
+        processEvent(payload);
       }
+      visible.add(payload.event_id);
     }
+    processed.current = visible;
   }, [events, processEvent]);
 }

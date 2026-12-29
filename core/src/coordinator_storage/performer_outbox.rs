@@ -24,7 +24,7 @@ fn import(store: &SqliteStorage, raw: &[u8]) -> Result<std::result::Result<(), S
     {
         return Ok(Err("Expected a terminal performer event".into()));
     }
-    if let Err(reason) = event.validate_performer_runtime_event() {
+    if let Err(reason) = event.validate_performer_input() {
         return Ok(Err(reason));
     }
     if event

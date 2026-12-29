@@ -1,4 +1,5 @@
 use super::*;
+use crate::service::coordinator::ManagedLaunch;
 use crate::{
     catalog::Agent,
     config::CanonicalConfig,
@@ -11,10 +12,12 @@ use crate::{
 use std::cell::Cell;
 struct RecordingEngine {
     inner: MaccEngine,
+    launch: std::cell::RefCell<Option<Box<dyn FnOnce() -> ManagedLaunch>>>,
     starts: Cell<usize>,
     supervisors: Cell<usize>,
     supervisor_fails: Cell<bool>,
     stops: Cell<usize>,
+    real_rollback: Cell<bool>,
     startup_fails: Cell<bool>,
     dirty_allowed: Cell<bool>,
 }
@@ -43,49 +46,63 @@ impl Engine for RecordingEngine {
     fn builtin_agents(&self) -> Vec<Agent> {
         self.inner.builtin_agents()
     }
-    fn coordinator_start_managed_command_process(
+    fn coordinator_start_reviewed_run(
         &self,
         paths: &ProjectPaths,
-        _: &crate::service::coordinator_workflow::CoordinatorCommand,
         cfg: Option<&crate::config::CoordinatorConfig>,
         _: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<ManagedLaunch> {
         self.starts.set(self.starts.get() + 1);
+        if let Some(start) = self.launch.take() {
+            return Ok(start());
+        }
         self.dirty_allowed.set(
             CoordinatorConfigResolved::resolve(cfg)
                 .reference_branch_preflight
                 .dirty_policy
                 == DirtyReferencePolicy::Allow,
         );
-        if self.startup_fails.get() {
-            let pid = std::process::id() as i32;
-            crate::coordinator::managed_command_registry::upsert_managed_command_with_result(
-                paths, "run", pid,
-            )?;
-            let result = crate::coordinator::managed_command_registry::managed_command_result_path(
-                &paths.root,
-                "run",
-                pid,
-            );
-            std::fs::create_dir_all(result.parent().unwrap()).unwrap();
-            std::fs::write(result, "1").unwrap();
-        }
-        Ok(())
+        use crate::process_ownership::launched_group::{LaunchedGroup, Scope};
+        let group = LaunchedGroup::from_child(42, uuid::Uuid::new_v4(), Scope::CoordinatorSession);
+        let results = paths.macc_dir.join("state/managed-command-results");
+        std::fs::create_dir_all(&results).unwrap();
+        std::fs::write(
+            results.join("run-42.generation"),
+            group.generation.to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            results.join("run-42.exit"),
+            if self.startup_fails.get() { "1" } else { "0" },
+        )
+        .unwrap();
+        Ok(ManagedLaunch {
+            group,
+            started: std::time::Instant::now(),
+            preparation_timeout: std::time::Duration::ZERO,
+        })
     }
-    fn coordinator_attach_supervisor(&self, _: &ProjectPaths) -> Result<()> {
+    fn coordinator_attach_ready_supervisor(
+        &self,
+        _: &ProjectPaths,
+        _: &ManagedLaunch,
+    ) -> Result<()> {
         self.supervisors.set(self.supervisors.get() + 1);
         if self.supervisor_fails.get() {
             return Err(MaccError::Validation("fixture attachment failure".into()));
         }
         Ok(())
     }
-    fn coordinator_stop_managed_command_process(
+    fn coordinator_rollback_launch(
         &self,
-        _: &ProjectPaths,
-        _: bool,
-    ) -> Result<crate::service::coordinator::CoordinatorStopResult> {
+        paths: &ProjectPaths,
+        launch: &ManagedLaunch,
+    ) -> Result<String> {
         self.stops.set(self.stops.get() + 1);
-        Ok(crate::service::coordinator::CoordinatorStopResult { targets: 1 })
+        if self.real_rollback.get() {
+            return super::super::coordinator_readiness::rollback(paths, launch);
+        }
+        Ok("stopped".into())
     }
 }
 fn git(root: &std::path::Path, args: &[&str]) {
@@ -121,10 +138,12 @@ fn fixture(reference: &str) -> (tempfile::TempDir, ProjectPaths, RecordingEngine
     git(root.path(), &["commit", "-m", "seed"]);
     let engine = RecordingEngine {
         inner: MaccEngine::new(ToolRegistry::new()),
+        launch: Default::default(),
         starts: Cell::new(0),
         supervisors: Cell::new(0),
         supervisor_fails: Cell::new(false),
         stops: Cell::new(0),
+        real_rollback: Cell::new(false),
         startup_fails: Cell::new(false),
         dirty_allowed: Cell::new(false),
     };
@@ -269,3 +288,7 @@ fn failed_runtime_readiness_rolls_back_before_attaching_supervision() {
     assert_eq!(engine.stops.get(), 1);
     assert_eq!(engine.supervisors.get(), 0);
 }
+
+#[cfg(target_os = "linux")]
+#[path = "launch_review_startup_tests.rs"]
+mod startup;

@@ -64,16 +64,22 @@ impl ReviewUsage {
         if let Some(corrections) = &self.corrections {
             message.push_str(&format!(" · {corrections}"));
         }
+        let used = self.started.saturating_add(self.reserved);
         message.push_str(match self.state {
             ReviewState::AwaitingVerdict => " · no verdict recorded for this attempt",
             ReviewState::Approved => " · review approved",
+            ReviewState::ChangesRequested if !correction_allowed(used, self.limit) => {
+                " · changes requested · correction blocked by review limit"
+            }
             ReviewState::ChangesRequested => " · changes requested · correction eligible",
             ReviewState::Corrected => " · no review verdict for the corrected revision",
         });
-        if self.state != ReviewState::Approved
-            && self.limit.is_some_and(|limit| self.started >= limit)
-        {
-            message.push_str(" · review budget exhausted");
+        if self.state != ReviewState::Approved {
+            if self.limit.is_some_and(|limit| used > limit) {
+                message.push_str(" · review limit below usage");
+            } else if self.limit == Some(used) {
+                message.push_str(" · review budget exhausted");
+            }
         }
         message
     }
@@ -147,6 +153,54 @@ impl TaskRuntime {
     }
 }
 
+/// A positive final slot includes the requested fix. A lowered cap below
+/// charged usage (including interrupted reservations) holds that fix.
+pub(crate) fn correction_allowed(used: usize, limit: Option<usize>) -> bool {
+    limit.is_none_or(|max| max > 0 && used <= max)
+}
+
+fn pending_correction(task: &Task) -> bool {
+    task.workflow_state() == Some(WorkflowState::ChangesRequested)
+        || (task.workflow_state() == Some(WorkflowState::Blocked)
+            && task.task_runtime.last_error_origin.as_deref() == Some("review_budget")
+            && task.task_runtime.current_phase.as_deref() == Some("fix"))
+}
+
+fn fix_allowed(task: &Task, limit: usize) -> bool {
+    correction_allowed(task.task_runtime.reviews_used(), Some(limit))
+        || super::conflict_repair::repairing(task)
+}
+
+fn correction_stop(task: &Task, limit: Option<usize>) -> Option<String> {
+    limit
+        .filter(|&max| !fix_allowed(task, max))
+        .map(|max| exhausted_reason(task, max))
+}
+
+/// The supervisor must check the pending action, not reserve another review
+/// to resume a fix that the final reviewer already requested.
+pub fn ensure_resume_available(task: &Task, limit: Option<usize>) -> Result<()> {
+    if !pending_correction(task) {
+        return ensure_review_available(task, limit);
+    }
+    match correction_stop(task, limit) {
+        Some(reason) => Err(MaccError::Validation(reason)),
+        None => Ok(()),
+    }
+}
+
+/// A manual retry can also be a non-review repair. Only a pending review
+/// correction is subject to the overrun guard.
+pub(crate) fn prepare_fix(task: &mut Task, limit: Option<usize>) -> Result<()> {
+    if pending_correction(task) {
+        ensure_resume_available(task, limit)?;
+        if let Some(usage) = task.task_runtime.review_usage.as_mut() {
+            usage.limit = limit;
+        }
+    }
+    Ok(())
+}
+
 /// Check a request without consuming a slot. Dispatch checks again at reservation.
 pub fn ensure_review_available(task: &Task, limit: Option<usize>) -> Result<()> {
     if let Some(max) = limit.filter(|max| task.task_runtime.reviews_used() >= *max) {
@@ -170,19 +224,32 @@ fn exhausted_reason(task: &Task, limit: usize) -> String {
     } else {
         format!("; {reserved} reserved before interruption")
     };
-    let reason = if task.workflow_state() == Some(WorkflowState::ChangesRequested) {
-        "the requested correction remains eligible without another review"
-    } else if task
+    let prefix = format!(
+        "Review limit reached ({used}/{limit} review slots used{uncertainty}{corrections})"
+    );
+    if pending_correction(task) {
+        if fix_allowed(task, limit) {
+            return format!("{prefix}: the requested correction remains eligible without another review. No further review will start under this limit.");
+        }
+        let cause = if used > limit {
+            "max_review_cycles is below the number of slots already charged"
+        } else {
+            "max_review_cycles is zero"
+        };
+        let minimum = used.max(1);
+        return format!("{prefix}: {cause}. The requested correction is blocked. Work retained. Set max_review_cycles to {minimum} to resume the pending fix on the next advance.");
+    }
+    let reason = if task
         .task_runtime
         .review_usage
         .as_ref()
         .is_some_and(|u| u.state == ReviewState::Corrected)
     {
-        "the corrected revision has no review verdict and publication requires one"
+        "the corrected revision has no review verdict"
     } else {
-        "a current independent review is required for publication"
+        "no reviewer slot is available"
     };
-    format!("Review limit reached ({used}/{limit} review slots used{uncertainty}{corrections}): {reason}. Work retained. No further review will start under this limit. Increase max_review_cycles to resume review.")
+    format!("{prefix}: {reason}. Work retained. No further review will start under this limit. Increase max_review_cycles to resume review.")
 }
 
 /// The caller persists this reservation before starting the reviewer. An interrupted
@@ -226,6 +293,51 @@ pub(crate) fn block(task: &mut Task, limit: usize, now: &str) -> String {
     task.touch_state_changed(now);
     reason
 }
+
+/// Reconsider only a stop recorded by this budget. Do not clear an
+/// unrelated phase failure or turn a pending correction into a merge.
+pub(super) fn reconsider(task: &mut Task, limit: Option<usize>, now: &str) -> bool {
+    if task.workflow_state() != Some(WorkflowState::Blocked)
+        || task.task_runtime.last_error_origin.as_deref() != Some("review_budget")
+        || task.blocked_on_external.is_some()
+        || task.task_runtime.extra.contains_key("decision_wait")
+        || task.is_human_approval_gate()
+    {
+        return false;
+    }
+    let used = task.task_runtime.reviews_used();
+    let next = match task.task_runtime.current_phase.as_deref() {
+        Some("fix") => {
+            if let Some(usage) = task.task_runtime.review_usage.as_mut() {
+                usage.limit = limit;
+            }
+            if let Some(reason) = correction_stop(task, limit) {
+                // Older registries promised an eligible correction even on overrun.
+                if task.task_runtime.last_error.as_ref() == Some(&reason)
+                    && task.task_runtime.last_error_message.as_ref() == Some(&reason)
+                {
+                    return false;
+                }
+                task.task_runtime.last_error = Some(reason.clone());
+                task.task_runtime
+                    .set_last_error_details("E901", "review_budget", reason);
+                return true;
+            }
+            WorkflowState::ChangesRequested
+        }
+        // Older versions stopped merge-ready tasks when no review slot remained.
+        Some("review") if limit.is_some_and(|max| used >= max) => WorkflowState::Queued,
+        _ => return false,
+    };
+    task.set_workflow_state(next);
+    task.task_runtime.clear_last_error_details();
+    task.task_runtime.last_error = None;
+    task.touch_state_changed(now);
+    true
+}
+
+#[cfg(test)]
+mod limit_tests;
 
 #[cfg(test)]
 mod tests {

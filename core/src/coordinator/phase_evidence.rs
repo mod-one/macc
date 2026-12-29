@@ -1,4 +1,5 @@
 //! Durable raw and interpreted phase output, including early validation failures.
+use crate::coordinator::EventKind;
 use crate::{MaccError, Result};
 use serde_json::{json, Value};
 use std::{
@@ -131,7 +132,7 @@ impl Drop for PhaseEvidence {
         let message=json!({"evidence":self.path,"source":self.record["source"],"attempt":self.record["attempt"],"exit_code":self.record["exit_code"],"validation_error":self.record["validation_error"]}).to_string();
         if let Err(error) = super::helpers::append_coordinator_event_with_severity(
             &self.root,
-            "phase_output_recorded",
+            EventKind::PhaseOutputRecorded,
             &self.task,
             &self.phase,
             self.record["status"].as_str().unwrap_or("captured"),

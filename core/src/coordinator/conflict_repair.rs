@@ -9,6 +9,7 @@
 //! review before publication. A failed or unverified attempt, or a second
 //! conflict, blocks the task for the operator as before.
 use super::model::Task;
+use crate::coordinator::EventKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -285,7 +286,7 @@ pub fn after_fix(root: &Path, registry: &mut Value, task_id: &str) -> crate::Res
         .insert(KEY.into(), serde_json::json!(attempt));
     let _ = super::helpers::append_coordinator_event_with_severity(
         root,
-        "conflict_repair",
+        EventKind::ConflictRepair,
         task_id,
         "fix",
         status,
@@ -342,7 +343,7 @@ pub fn warn_parked_conflicts(root: &Path, registry: &Value, merged: &str) {
         let used = attempt(task).is_some();
         let _ = super::helpers::append_coordinator_event_with_severity(
             root,
-            "retained_conflict_detected",
+            EventKind::RetainedConflictDetected,
             &task.id,
             "merge",
             "warning",

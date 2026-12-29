@@ -308,24 +308,29 @@ Headers:
 - `Accept: text/event-stream`
 - `Last-Event-ID` (optional, or the `last_event_id` query parameter): resume after this event.
 
-On connect the stream sends the last 500 events, or every event after
-`Last-Event-ID` when resuming, then each new event as it is stored. Only the
-last heartbeat of each task is stored, so a stream never replays a task's
-earlier heartbeats.
+On first connection the stream sends the last 500 stored events. On reconnect
+it sends every retained event after the supplied position, in ingestion order.
+The header takes precedence over the URL when both are present. The task stream
+uses the same global positions and filters the records it delivers.
 
-SSE envelope:
-- `event`: `coordinator_event` or `heartbeat`
-- `id`: coordinator `event_id` when available
-- `data`: JSON payload matching the coordinator event schema
+SQLite streams use an opaque SSE ID of the form `cursor-v2-<ingest_cursor>`.
+Save this string verbatim for reconnection. Heartbeats and synthetic ownership
+notifications repeat the last position. Positions can have gaps. Use the
+payload's `event_id` for deduplication. The producer's `seq` may repeat or
+decrease across workers and restarts.
 
-Example:
+Older event IDs that still exist resume from the corresponding row. Ambiguous
+legacy sequence tokens, missing IDs and positions beyond the stored log replay
+retained rows from the beginning in bounded pages. Clients may see duplicates.
+
 ```text
-id: 7f9c1c
+id: cursor-v2-42
 event: coordinator_event
-data: {"schema_version":"1","event_id":"7f9c1c","seq":42,"ts":"2024-10-11T12:01:02Z","source":"coordinator","type":"task_transition","status":"ok"}
+data: {"schema_version":"1","event_id":"7f9c1c","seq":1,"ingest_cursor":42,"ts":"2024-10-11T12:01:02Z","source":"performer:local","type":"progress","status":"running"}
 
+id: cursor-v2-42
 event: heartbeat
-data: {"schema_version":"1","event_id":"hb-42","seq":43,"ts":"2024-10-11T12:01:07Z","source":"coordinator","type":"heartbeat","status":"ok"}
+data: {"schema_version":"1","event_id":"hb-42-1234","seq":42,"ingest_cursor":42,"ts":"2024-10-11T12:01:07Z","source":"coordinator","type":"heartbeat","status":"ok"}
 ```
 
 ## Configuration and PRD

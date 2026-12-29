@@ -107,7 +107,7 @@ fn delegated_gate_is_stable_across_native_and_ledger_sync_without_fake_human_vot
             reconcile_human_gates_for_project(root, &mut registry, "2026-11-09T12:00:00Z").unwrap();
         assert!(!events
             .iter()
-            .any(|event| event.event == "approval_unverified"));
+            .any(|event| event.event == crate::coordinator::EventKind::ApprovalUnverified));
         let gate = registry.find_task("G").unwrap();
         assert_eq!(gate.state, "approved");
         assert!(gate.task_runtime.approval.is_none());

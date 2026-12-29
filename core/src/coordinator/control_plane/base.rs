@@ -11,6 +11,7 @@ use crate::coordinator::runtime::{
     CoordinatorJob, CoordinatorMergeJob, CoordinatorRunState, CoordinatorRuntimeEventKind,
 };
 use crate::coordinator::types::CoordinatorEnvConfig;
+use crate::coordinator::EventKind;
 use crate::coordinator::{engine as coordinator_engine, runtime as coordinator_runtime};
 use crate::{MaccError, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -51,7 +52,7 @@ fn aggregate_performer_logs_after_completion(
                 );
                 let _ = append_coordinator_event_with_severity(
                     repo_root,
-                    "performer_logs_aggregated",
+                    EventKind::PerformerLogsAggregated,
                     task_id,
                     "dev",
                     "success",
@@ -70,7 +71,7 @@ fn aggregate_performer_logs_after_completion(
             );
             let _ = append_coordinator_event_with_severity(
                 repo_root,
-                "performer_logs_aggregation_failed",
+                EventKind::PerformerLogsAggregationFailed,
                 task_id,
                 "dev",
                 "failed",
@@ -138,7 +139,7 @@ fn record_dispatch_retry_or_block(
         );
         let _ = append_coordinator_event_with_severity(
             repo_root,
-            "dispatch_retry_limit_reached",
+            EventKind::DispatchRetryLimitReached,
             task_id,
             "dev",
             "failed",
@@ -393,7 +394,7 @@ async fn switch_worktree_to_base_after_merge(
     };
     let _ = append_coordinator_event_with_severity(
         repo_root,
-        "worktree_switch",
+        EventKind::WorktreeSwitch,
         task_id,
         "merge",
         status,
@@ -780,7 +781,7 @@ async fn advance_owned(
                     )?;
                     append_coordinator_event(
                         repo_root,
-                        "phase_suspended",
+                        EventKind::PhaseSuspended,
                         &job.task.id,
                         job.mode,
                         "waiting_decision",
@@ -793,7 +794,7 @@ async fn advance_owned(
             if !suspended {
                 append_coordinator_event(
                     repo_root,
-                    "phase_result_stale",
+                    EventKind::PhaseResultStale,
                     &job.task.id,
                     job.mode,
                     "discarded",
@@ -806,19 +807,11 @@ async fn advance_owned(
     // --- Emit skipped phase events if phases are disabled ---
     let max_review_cycles = env_cfg.max_review_cycles.or(cfg.max_review_cycles);
     let mut registry_typed = TaskRegistry::from_value(&registry)?;
+    let now = now_iso_coordinator();
     let mut skipped_phases_changed = false;
     for task in &mut registry_typed.tasks {
         use crate::coordinator::WorkflowState;
-        // Earlier versions stopped merge-ready tasks here solely because no review slot remained.
-        if task.workflow_state() == Some(WorkflowState::Blocked)
-            && task.task_runtime.last_error_origin.as_deref() == Some("review_budget")
-            && task.task_runtime.current_phase.as_deref() == Some("review")
-            && max_review_cycles.is_some_and(|max| task.task_runtime.reviews_used() >= max)
-        {
-            task.set_workflow_state(WorkflowState::Queued);
-            task.task_runtime.clear_last_error_details();
-            task.task_runtime.last_error = None;
-            task.touch_state_changed(&now_iso_coordinator());
+        if crate::coordinator::review_budget::reconsider(task, max_review_cycles, &now) {
             skipped_phases_changed = true;
         }
         let ws = task.workflow_state().unwrap_or(WorkflowState::Todo);
@@ -836,7 +829,6 @@ async fn advance_owned(
     let registry_snapshot = TaskRegistry::from_value(&registry)?;
     let mut progressed = skipped_phases_changed;
     let blocked_merge: Option<(String, String)> = None;
-    let now = now_iso_coordinator();
     let merge_timeout = resolve_merge_timeout_seconds(env_cfg, coordinator);
     // Derive enabled tools for fallback routing in E602 handling.
     let enabled_tools: Vec<String> = coordinator
@@ -930,7 +922,7 @@ async fn advance_owned(
                 if !job.matches_task(&task_snapshot) {
                     append_coordinator_event(
                         repo_root,
-                        "phase_result_stale",
+                        EventKind::PhaseResultStale,
                         &task_id,
                         mode,
                         "discarded",
@@ -983,7 +975,7 @@ async fn advance_owned(
                             };
                             append_coordinator_event(
                                 repo_root,
-                                "review_done",
+                                EventKind::ReviewDone,
                                 &task_id,
                                 "review",
                                 verdict_status,
@@ -1183,7 +1175,7 @@ async fn advance_owned(
                 if merge_context.review_skipped_at_limit {
                     append_coordinator_event(
                         repo_root,
-                        "phase_skipped",
+                        EventKind::PhaseSkipped,
                         &task_id,
                         "review",
                         "skipped",
@@ -1210,6 +1202,7 @@ async fn advance_owned(
                             &repo,
                             &task_for_worker,
                             "merge",
+                            None,
                         );
                         coordinator_runtime::merge_task_with_policy_native(
                             &repo,
@@ -1247,15 +1240,15 @@ async fn advance_owned(
                     max_review_cycles.expect("only a bounded review budget can be exhausted"),
                     &now,
                 );
-                registry = typed.to_value()?;
                 append_coordinator_event(
                     repo_root,
-                    "task_blocked",
+                    EventKind::TaskBlocked,
                     &task_id,
-                    "review",
+                    task.current_phase(),
                     "blocked",
                     &reason,
                 )?;
+                registry = typed.to_value()?;
                 progressed = true;
             }
             coordinator_engine::AdvanceTaskAction::BlockNoBranch { task_id } => {
@@ -1297,6 +1290,8 @@ async fn advance_owned(
                 max_review_cycles,
                 phase_runner_max_attempts,
             )?;
+        } else if *mode == "fix" {
+            crate::coordinator::review_budget::prepare_fix(stored, max_review_cycles)?;
         }
         stored
             .task_runtime
@@ -1356,7 +1351,7 @@ fn note_unapplicable_phase_outcome(
         .unwrap_or_default();
     let _ = append_coordinator_event_with_severity(
         repo_root,
-        "phase_outcome_unapplicable",
+        EventKind::PhaseOutcomeUnapplicable,
         task_id,
         mode,
         "blocked",
@@ -1402,7 +1397,7 @@ fn note_out_of_scope_precondition(
     let message = crate::coordinator::precondition_scope::out_of_scope_note(task_id, &paths);
     let _ = append_coordinator_event_with_severity(
         repo_root,
-        "precondition_out_of_scope",
+        EventKind::PreconditionOutOfScope,
         task_id,
         task.task_runtime.current_phase.as_deref().unwrap_or("dev"),
         "out_of_scope",
@@ -1562,7 +1557,7 @@ pub async fn monitor_active_jobs_native(
                     for rel in released_sessions {
                         let _ = crate::coordinator::helpers::append_session_event(
                             repo_root,
-                            "session_released",
+                            EventKind::SessionReleased,
                             rel.task_id.as_deref().unwrap_or(&evt.task_id),
                             &rel.tool_id,
                             &rel.session_id,
@@ -1580,7 +1575,7 @@ pub async fn monitor_active_jobs_native(
                 ) {
                     let _ = append_coordinator_event_with_severity(
                         repo_root,
-                        "coordinator_diagnostic",
+                        EventKind::CoordinatorDiagnostic,
                         &evt.task_id,
                         "dev",
                         "needs_operator_review",
@@ -1599,7 +1594,7 @@ pub async fn monitor_active_jobs_native(
                 );
                 let _ = append_task_lifecycle_event_with_session(
                     repo_root,
-                    "task_completed",
+                    EventKind::TaskCompleted,
                     &evt.task_id,
                     "dev",
                     completion.status_label,
@@ -1648,7 +1643,7 @@ pub async fn monitor_active_jobs_native(
                         );
                         let _ = append_coordinator_event_with_severity(
                             repo_root,
-                            "concurrency_adjusted",
+                            EventKind::ConcurrencyAdjusted,
                             &evt.task_id,
                             "dev",
                             "info",
@@ -1693,7 +1688,7 @@ pub async fn monitor_active_jobs_native(
                             );
                             let _ = append_coordinator_event_with_severity(
                                 repo_root,
-                                "concurrency_adjusted",
+                                EventKind::ConcurrencyAdjusted,
                                 &evt.task_id,
                                 "dev",
                                 "info",
@@ -1727,7 +1722,7 @@ pub async fn monitor_active_jobs_native(
                     );
                     let _ = append_coordinator_event_with_severity(
                         repo_root,
-                        "salvage_attempt",
+                        EventKind::SalvageAttempt,
                         &evt.task_id,
                         "dev",
                         "started",
@@ -1757,7 +1752,7 @@ pub async fn monitor_active_jobs_native(
                             );
                             let _ = append_coordinator_event_with_severity(
                                 repo_root,
-                                "salvage_success",
+                                EventKind::SalvageSuccess,
                                 &evt.task_id,
                                 "dev",
                                 "done",
@@ -1783,7 +1778,7 @@ pub async fn monitor_active_jobs_native(
                             );
                             let _ = append_coordinator_event_with_severity(
                                 repo_root,
-                                "salvage_conflict",
+                                EventKind::SalvageConflict,
                                 &evt.task_id,
                                 "dev",
                                 "warning",
@@ -1801,7 +1796,7 @@ pub async fn monitor_active_jobs_native(
                             );
                             let _ = append_coordinator_event_with_severity(
                                 repo_root,
-                                "salvage_no_commits",
+                                EventKind::SalvageNoCommits,
                                 &evt.task_id,
                                 "dev",
                                 "done",
@@ -2211,7 +2206,7 @@ fn force_kill_stale_failures(
             }
             let _ = append_coordinator_event_with_severity(
                 repo_root,
-                "force_kill",
+                EventKind::ForceKill,
                 task_id,
                 "dev",
                 "failed",
@@ -2231,7 +2226,7 @@ fn force_kill_stale_failures(
                 for rel in released {
                     let _ = crate::coordinator::helpers::append_session_event(
                         repo_root,
-                        "session_released",
+                        EventKind::SessionReleased,
                         task_id,
                         &rel.tool_id,
                         &rel.session_id,
@@ -2291,9 +2286,9 @@ pub fn consume_runtime_events(
     let mut stmt = conn
         .prepare(
             "SELECT raw_json, event_id FROM events
-         WHERE rowid > COALESCE((SELECT e.rowid FROM events e JOIN event_cursor c
+         WHERE ingest_cursor > COALESCE((SELECT e.ingest_cursor FROM events e JOIN event_cursor c
             ON e.event_id=c.last_event_id WHERE c.stream='coordinator'),0)
-         ORDER BY rowid",
+         ORDER BY ingest_cursor",
         )
         .map_err(sql_err)?;
     let mapped_rows = stmt
@@ -2463,7 +2458,7 @@ pub fn apply_stale_heartbeat_policy(
     for (task_id, phase) in &stale_ids {
         let _ = append_coordinator_event(
             repo_root,
-            "task_runtime_stale",
+            EventKind::TaskRuntimeStale,
             task_id,
             phase,
             "stale",
@@ -2472,7 +2467,7 @@ pub fn apply_stale_heartbeat_policy(
         if action == StaleHeartbeatAction::Retry {
             let _ = append_coordinator_event(
                 repo_root,
-                "task_runtime_retry",
+                EventKind::TaskRuntimeRetry,
                 task_id,
                 phase,
                 "queued",
@@ -2481,7 +2476,7 @@ pub fn apply_stale_heartbeat_policy(
         } else if action == StaleHeartbeatAction::Requeue {
             let _ = append_coordinator_event(
                 repo_root,
-                "task_runtime_requeue",
+                EventKind::TaskRuntimeRequeue,
                 task_id,
                 phase,
                 "queued",
@@ -2666,7 +2661,7 @@ pub async fn monitor_merge_jobs_native(
                                 );
                                 let _ = append_coordinator_event_with_severity(
                                     repo_root,
-                                    "worktree_switch",
+                                    EventKind::WorktreeSwitch,
                                     &evt.task_id,
                                     "merge",
                                     "retained",

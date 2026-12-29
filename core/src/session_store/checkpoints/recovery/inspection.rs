@@ -186,19 +186,28 @@ fn retry_revision(mut revision: Value) -> Value {
     revision
 }
 
-/// Only for retry accounting. Never authorizes a checkpoint transition.
-pub(crate) fn retry_inputs(root: &Path, task: &crate::coordinator::model::Task) -> String {
-    let path = task
-        .worktree_path()
+/// Only checkpoint publication consults the scoped contract owner. Keep its
+/// revision separate from the Git and decision preview retry budgets.
+pub(crate) fn retry_ownership(task: &crate::coordinator::model::Task) -> Option<String> {
+    retry_worktree(task).map(crate::coordinator::scoped_prd::publication::ownership_revision)
+}
+
+fn retry_worktree(task: &crate::coordinator::model::Task) -> Option<&Path> {
+    task.worktree_path()
         .or(task
             .task_runtime
             .last_worktree_path
             .as_deref()
             .filter(|p| !p.is_empty()))
-        .map(Path::new);
+        .map(Path::new)
+}
+
+/// Only for retry accounting. Never authorizes a checkpoint transition.
+pub(crate) fn retry_inputs(root: &Path, task: &crate::coordinator::model::Task) -> String {
+    let path = retry_worktree(task);
     let stamp = path.and_then(|path| git_state::stamp(path, false, None).ok());
     let contract = path
-        .and_then(|path| std::fs::read(path.join("worktree.prd.json")).ok())
+        .and_then(|path| std::fs::read(path.join(crate::coordinator::scoped_prd::NAME)).ok())
         .map(|bytes| digest(&bytes));
     let checkpoint = revision(root, std::slice::from_ref(&task.id))
         .ok()

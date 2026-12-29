@@ -1,5 +1,6 @@
 //! Finalize an owned claim only when no performer has been started.
 use super::*;
+use crate::coordinator::EventKind;
 use crate::coordinator::{model::TaskRegistry, RuntimeStatus, WorkflowState};
 
 /// A lease may appear between selection and checkpoint validation. Restore
@@ -126,7 +127,7 @@ pub(super) fn record(
         })?;
     append_coordinator_event_with_severity(
         root,
-        "dispatch_preparation_failed",
+        EventKind::DispatchPreparationFailed,
         &claim.task_id,
         "dev",
         "failed",
@@ -178,5 +179,5 @@ pub(super) fn before_claim(
     recompute_resource_locks_from_tasks(value);
     set_registry_updated_at(value);
     crate::coordinator::state::coordinator_state_registry_save(root, &BTreeMap::new(), value)?;
-    crate::coordinator::scoped_prd::record_event(root, &incident, "worker_preflight_blocked")
+    crate::coordinator::scoped_prd::record_event(root, &incident, EventKind::WorkerPreflightBlocked)
 }

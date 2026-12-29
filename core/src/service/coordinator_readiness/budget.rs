@@ -1,22 +1,25 @@
-use super::{
-    coordinator_readiness, tick_progress, CoordinatorRun, Duration, ManagedLaunch, ProjectPaths,
-    Result,
+use crate::{
+    coordinator::tick_progress,
+    coordinator_storage::CoordinatorRun,
+    service::{coordinator::ManagedLaunch, coordinator_readiness},
+    ProjectPaths, Result,
 };
+use std::time::Duration;
 use tick_progress::recovery::{Step, MAX_WINDOWS};
 
 /// Extend only for new work on selected tasks. Preserve a monotonic hard
 /// deadline even if the wall clock changes or the engine enters another stage.
 /// Milestones cannot satisfy the dispatch checks in `resumed`.
-pub(super) struct RecoveryProgress {
+pub struct RecoveryProgress {
     seen: std::collections::BTreeMap<String, Step>,
     window: Duration,
-    pub(super) deadline: Duration,
+    deadline: Duration,
     owner: Option<(String, i64, i64, String)>,
     cap: Duration,
 }
 
 impl RecoveryProgress {
-    pub(super) fn new(window: Duration, preparation: Duration) -> Self {
+    pub fn new(window: Duration, preparation: Duration) -> Self {
         Self {
             seen: Default::default(),
             window,
@@ -24,6 +27,10 @@ impl RecoveryProgress {
             owner: None,
             cap: window.saturating_mul(MAX_WINDOWS).max(preparation),
         }
+    }
+
+    pub fn deadline(&self) -> Duration {
+        self.deadline
     }
 
     fn matches(&self, run: &CoordinatorRun) -> bool {
@@ -34,12 +41,12 @@ impl RecoveryProgress {
 
     /// Before readiness, the managed session, live tick and SQLite run are
     /// the only evidence linking a milestone to this launch.
-    pub(super) fn sample(
+    pub fn sample(
         &mut self,
         paths: &ProjectPaths,
         launch: &ManagedLaunch,
         run: &CoordinatorRun,
-        ids: &[String],
+        ids: Option<&[String]>,
     ) -> Result<bool> {
         if !self.matches(run) {
             return Ok(false);
@@ -64,13 +71,13 @@ impl RecoveryProgress {
         ))
     }
 
-    pub(super) fn observe(
+    fn observe(
         &mut self,
         elapsed: Duration,
         now_ms: i64,
         run: &CoordinatorRun,
         tick: &tick_progress::TickProgress,
-        ids: &[String],
+        ids: Option<&[String]>,
     ) -> bool {
         if !tick.matches_run(run)
             || !self.matches(run)
@@ -89,7 +96,7 @@ impl RecoveryProgress {
             self.owner = Some((run.run_id.clone(), run.epoch, run.pid, identity.clone()));
         }
         for (id, m) in tick.milestones(now_ms) {
-            if !ids.iter().any(|target| target == id)
+            if ids.is_some_and(|targets| !targets.iter().any(|target| target == id))
                 || self.seen.get(id).is_some_and(|seen| *seen >= m.step)
             {
                 continue;
@@ -106,3 +113,7 @@ impl RecoveryProgress {
         true
     }
 }
+
+#[cfg(test)]
+#[path = "budget_tests.rs"]
+mod tests;

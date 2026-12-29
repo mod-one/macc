@@ -36,41 +36,51 @@ Key rule:
 
 ## 3) Event contract (versioned)
 
-File transport (initial): append-only JSONL at `.macc/log/coordinator/events.jsonl`.
-Formal schema (versioned): `docs/schemas/coordinator-event.v1.schema.json`.
+Run `macc coordinator events-export` to write the SQLite event history in
+ingestion order to `.macc/log/coordinator/events.jsonl`. Each line is a
+JSON object conforming to the [v1 schema](schemas/coordinator-event.v1.schema.json)
+(JSON Schema Draft 2020-12).
 
-Envelope fields:
+- `schema_version` is the string `"1"`. Use `event_id` for deduplication.
+- `seq` is a nonnegative producer-local integer. Live SQLite readers also
+  supply `ingest_cursor`. Portable snapshots omit that database position.
+- `ts` is an RFC 3339 timestamp. `source` identifies the producer, for example
+  `coordinator:native` or `coordinator-worktree:A:123`.
+- `task_id` identifies task events. Run-wide events may use `-`.
+- `type` names a concrete event such as `prd_queue_started`, `worktree_resumed`,
+  `coordinator_heartbeat`, `phase_result` or `ownership_claimed`.
+- Optional `phase` values are `dev`, `test`, `review`, `fix`, `merge`, `run`,
+  `ownership`, `dispatch`, `session`, `approval` and `resume`.
+- `status` is a nonempty string specific to the event. Optional `payload` is
+  an object. Consumers should preserve unknown extension fields.
 
-- `schema_version` (string, required)
-- `event_id` (string UUID, required, unique)
-- `seq` (integer, required, monotonic per task)
-- `ts` (RFC3339 UTC, required)
-- `source` (`coordinator` | `performer:<tool>`, required)
-- `task_id` (string, required for task events)
-- `type` (required): `lifecycle`, `phase`, `progress`, `artifact`, `error`, `heartbeat`
-- `phase` (optional): `dev`, `review`, `fix`, `merge`
-- `status` (required): `started`, `running`, `done`, `failed`, `paused`
-- `payload` (object, optional)
+### Compatibility
 
-Minimal JSON Schema excerpt:
+The v1 schema includes previously emitted names that were missing from its
+enumerations. This is an additive correction to the published vocabulary.
+Existing names, field meanings, event IDs and producer sequences stay unchanged.
+Readers with a pinned copy of the old schema must update it. Incompatible
+changes to the envelope or to the meaning of an existing name require a new version.
 
-```json
-{
-  "type": "object",
-  "required": ["schema_version", "event_id", "seq", "ts", "source", "type", "status"],
-  "properties": {
-    "schema_version": {"type": "string"},
-    "event_id": {"type": "string"},
-    "seq": {"type": "integer", "minimum": 0},
-    "ts": {"type": "string"},
-    "source": {"type": "string"},
-    "task_id": {"type": "string"},
-    "type": {"type": "string"},
-    "phase": {"type": "string"},
-    "status": {"type": "string"},
-    "payload": {"type": "object"}
-  }
-}
+Native emitters use `EventKind`. The IPC listener, offline terminal replay and
+native writers check the same v1 contract, including `EventPhase`. The explicit
+export omits missing payloads and legacy empty or `-` phase placeholders. If a
+row cannot be represented, MACC reports its position before replacing files.
+Use `storage-export` for a storage snapshot without the v1 conformance check.
+Neither command changes historical SQLite events.
+
+### Checking an export
+
+Linux CI runs the offline handoff fixture with a real coordinator and shell
+performer. It compares the CLI export to the stored records and checks each
+line against the schema, including the date-time format. To run locally with
+the same validator, use a temporary virtual environment.
+
+```bash
+validator=$(mktemp -d)
+python3 -m venv "$validator"
+"$validator/bin/python" -m pip install jsonschema==4.26.0 rfc3339-validator==0.1.4
+MACC_EVENT_SCHEMA_PYTHON="$validator/bin/python" cargo test -p macc-cli --locked --test supervisor_handoff event_export::
 ```
 
 ## 4) Event-driven coordinator loops
@@ -125,7 +135,16 @@ Coordinator Live becomes event-first:
 ## 7) Reliability guardrails
 
 - Event dedup by `event_id`.
-- Ordering check by `seq` per task (late/out-of-order events ignored or quarantined).
+- SQLite schema 4 assigns an immutable, increasing `ingest_cursor` to each stored event.
+  Migration preserves the old row positions and event IDs. Duplicate inserts and
+  heartbeat pruning can leave gaps. A new producer may restart its own `seq` at 1.
+- Each performer keeps one in-memory sequence for replayable events across IPC
+  and file fallback. Heartbeats use separate snapshots. Legacy `event-seq-*.txt`
+  files and lock directories are ignored and left untouched. If an event append
+  fails, check stderr or the task log for the destination and filesystem error.
+- Live readers, the loop breaker and native replay follow insertion order.
+  Native replay resolves the last applied event ID to its stored position.
+  Raw snapshots preserve the producer envelope for JSON export and import.
 - Backpressure:
   - periodic rotation of events JSONL (`EVENT_LOG_MAX_BYTES`, `EVENT_LOG_KEEP_FILES`)
   - compaction of `processed_event_ids` (`PROCESSED_EVENT_IDS_MAX`)
@@ -168,4 +187,4 @@ PR-8: Docs + runbook finalization
 
 - Keep `task.state` backward-compatible during migration.
 - `task_runtime` is additive first, mandatory later.
-- Legacy events without `schema_version` are parsed as `v0` best-effort.
+- Legacy snapshot decoding defaults an absent `schema_version` to `"1"`. Explicit export checks the resulting record.

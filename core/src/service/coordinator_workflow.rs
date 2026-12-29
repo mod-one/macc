@@ -12,6 +12,7 @@ use crate::coordinator::task_selector::{
     select_next_ready_task_typed, SelectedTask, TaskSelectorConfig,
 };
 use crate::coordinator::types::CoordinatorEnvConfig;
+use crate::coordinator::EventKind;
 use crate::coordinator::{
     is_valid_runtime_transition, is_valid_workflow_transition, RuntimeStatus, WorkflowState,
 };
@@ -83,6 +84,7 @@ pub enum CoordinatorCommand {
     },
     ImportStorageJsonToSqlite,
     ExportStorageSqliteToJson,
+    ExportEventsV1,
     VerifyStorageParity,
     SelectReadyTask {
         registry_path: Option<PathBuf>,
@@ -325,6 +327,7 @@ pub fn coordinator_command_display_name(command: &CoordinatorCommand) -> &'stati
         CoordinatorCommand::RetryTaskPhase { .. } => "retry-phase",
         CoordinatorCommand::ImportStorageJsonToSqlite => "storage-import",
         CoordinatorCommand::ExportStorageSqliteToJson => "storage-export",
+        CoordinatorCommand::ExportEventsV1 => "events-export",
         CoordinatorCommand::VerifyStorageParity => "storage-verify",
         CoordinatorCommand::SelectReadyTask { .. } => "select-ready-task",
         CoordinatorCommand::ValidateWorkflowTransition { .. } => "validate-transition",
@@ -496,6 +499,10 @@ pub fn coordinator_command_invocation(
             action: "storage-import",
             args: Vec::new(),
         },
+        CoordinatorCommand::ExportEventsV1 => CoordinatorCommandInvocation {
+            action: "events-export",
+            args: Vec::new(),
+        },
         CoordinatorCommand::ExportStorageSqliteToJson => CoordinatorCommandInvocation {
             action: "storage-export",
             args: Vec::new(),
@@ -650,7 +657,8 @@ pub fn coordinator_command_from_name(
             })
         }
         "storage-import" => Ok(CoordinatorCommand::ImportStorageJsonToSqlite),
-        "storage-export" | "events-export" => Ok(CoordinatorCommand::ExportStorageSqliteToJson),
+        "events-export" => Ok(CoordinatorCommand::ExportEventsV1),
+        "storage-export" => Ok(CoordinatorCommand::ExportStorageSqliteToJson),
         "storage-verify" => Ok(CoordinatorCommand::VerifyStorageParity),
         "select-ready-task" => Ok(parse_select_ready_task_command(extra_args)?),
         "validate-transition" => Ok(parse_validate_transition_command(extra_args)?),
@@ -998,8 +1006,12 @@ pub fn coordinator_execute_command<E: crate::engine::Engine + ?Sized>(
         CoordinatorCommand::ImportStorageJsonToSqlite => {
             engine.coordinator_storage_import_json_to_sqlite(paths)?;
         }
-        CoordinatorCommand::ExportStorageSqliteToJson => {
-            engine.coordinator_storage_export_sqlite_to_json(paths)?;
+        CoordinatorCommand::ExportStorageSqliteToJson | CoordinatorCommand::ExportEventsV1 => {
+            if command == CoordinatorCommand::ExportEventsV1 {
+                crate::coordinator_storage::coordinator_events_export_v1(paths)?;
+            } else {
+                engine.coordinator_storage_export_sqlite_to_json(paths)?;
+            }
             result.exported_events_path = Some(
                 paths
                     .root
@@ -2107,7 +2119,7 @@ pub fn coordinator_sync_unmerged_branches(
         );
         let _ = append_coordinator_event_with_severity(
             &paths.root,
-            "sync_unmerged_branch_discovered",
+            EventKind::SyncUnmergedBranchDiscovered,
             result
                 .discovered_task_ids
                 .first()
@@ -2133,7 +2145,7 @@ pub fn coordinator_sync_unmerged_branches(
                 for task_id in &result.merged_task_ids {
                     let _ = append_coordinator_event_with_severity(
                         &paths.root,
-                        "sync_unmerged_branch_merged",
+                        EventKind::SyncUnmergedBranchMerged,
                         task_id,
                         "merge",
                         "done",
@@ -2156,7 +2168,7 @@ pub fn coordinator_sync_unmerged_branches(
                 if task_ids.is_empty() {
                     let _ = append_coordinator_event_with_severity(
                         &paths.root,
-                        "sync_unmerged_branch_merge_failed",
+                        EventKind::SyncUnmergedBranchMergeFailed,
                         "",
                         "merge",
                         "failed",
@@ -2167,7 +2179,7 @@ pub fn coordinator_sync_unmerged_branches(
                     for task_id in task_ids {
                         let _ = append_coordinator_event_with_severity(
                             &paths.root,
-                            "sync_unmerged_branch_merge_failed",
+                            EventKind::SyncUnmergedBranchMergeFailed,
                             task_id,
                             "merge",
                             "failed",
@@ -2268,7 +2280,7 @@ pub fn coordinator_block_task(
     )?;
     let _ = crate::coordinator::helpers::append_coordinator_event_with_severity(
         &paths.root,
-        "task_blocked_external",
+        EventKind::TaskBlockedExternal,
         task_id,
         "dispatch",
         "blocked",
@@ -2352,7 +2364,7 @@ pub fn coordinator_record_gate_decision(
     storage.append_gate_decision(&request.task_id, &record)?;
     let _ = crate::coordinator::helpers::append_coordinator_event_with_severity(
         &paths.root,
-        "approval_decision_recorded",
+        EventKind::ApprovalDecisionRecorded,
         &request.task_id,
         "approval",
         record.decision.as_str(),

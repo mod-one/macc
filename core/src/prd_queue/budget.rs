@@ -1,5 +1,6 @@
 //! Planned dispatch stops retain the current PRD without inventing a failure.
 use super::*;
+use crate::coordinator::EventKind;
 use crate::coordinator_storage::CoordinatorRun;
 
 pub(super) fn pause(
@@ -23,7 +24,7 @@ pub(super) fn pause(
     save(root, progress)?;
     crate::coordinator::helpers::append_coordinator_event_with_severity(
         root,
-        "prd_queue_paused",
+        EventKind::PrdQueuePaused,
         "-",
         "run",
         "paused",

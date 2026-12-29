@@ -319,6 +319,7 @@ export interface ApiEventPayload {
   schema_version: string;
   event_id: string;
   seq: number;
+  ingest_cursor?: number;
   ts: string;
   source: string;
   type: string;

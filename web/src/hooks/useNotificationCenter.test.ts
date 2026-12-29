@@ -109,7 +109,21 @@ describe('useNotificationCenter', () => {
     });
   });
 
-  it('only processes new events based on seq', () => {
+  it('delivers both worker errors after a higher native sequence, once each', () => {
+    const dispatch = event({ seq: 1e18, ingest_cursor: 1, type: 'task_dispatched', status: 'ok' });
+    mockEvents([dispatch]);
+    const { rerender } = renderHook(() => useNotificationCenter());
+    const errors = ['second', 'first'].map((id, index) => event({
+      event_id: id, seq: 1, ingest_cursor: 3 - index, type: 'failed', status: 'error', msg: id,
+    }));
+    mockEvents([...errors, dispatch]);
+    rerender();
+    mockEvents([...errors, dispatch]);
+    rerender();
+    expect(useNotificationStore.getState().notifications.map((item) => item.message)).toEqual(['second', 'first']);
+  });
+
+  it('only processes new events based on identity', () => {
     const { rerender } = renderHook(() => useNotificationCenter());
 
     // First event

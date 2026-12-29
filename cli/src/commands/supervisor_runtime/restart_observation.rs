@@ -1,5 +1,6 @@
 //! Recovery means observed coordinator progress, not successful launcher creation.
-use macc_core::coordinator::{model::TaskRegistry, tick_progress};
+use coordinator_readiness::RecoveryProgress;
+use macc_core::coordinator::model::TaskRegistry;
 use macc_core::coordinator_storage::{
     CoordinatorRun, CoordinatorStoragePaths, EventQuery, SqliteStorage,
 };
@@ -8,8 +9,6 @@ use macc_core::service::{coordinator::ManagedLaunch, coordinator_readiness};
 use macc_core::{MaccError, ProjectPaths, Result};
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
-mod budget;
-use budget::RecoveryProgress;
 
 /// A native phase can reuse the previous dev claim. Read the actual launch
 /// receipt rather than changing the owner of the retained worktree.
@@ -155,7 +154,7 @@ pub async fn wait(
         }
         let ready = if child.is_some() {
             child
-        } else if coordinator_readiness::ready(paths, launcher)? {
+        } else if coordinator_readiness::managed_ready(paths, launch)? {
             ready_child(paths, launcher)
         } else {
             None
@@ -163,7 +162,7 @@ pub async fn wait(
         let current = match storage.get_latest_coordinator_run()? {
             Some(run)
                 if run.run_id != old_run
-                    && progress.sample(paths, launch, &run, ids)?
+                    && progress.sample(paths, launch, &run, Some(ids))?
                     && ready == Some(run.pid) =>
             {
                 Some(run)
@@ -191,7 +190,7 @@ pub async fn wait(
         } else {
             observed_since = None;
         }
-        if launch.started.elapsed() >= progress.deadline {
+        if launch.started.elapsed() >= progress.deadline() {
             // A publication may have raced the first deadline sample. Take a
             // fresh observation of the same launcher, receipt, tick and run.
             if !confirming {
@@ -199,7 +198,7 @@ pub async fn wait(
                 continue;
             }
             if !launch.group.is_running()? {
-                coordinator_readiness::ready(paths, launcher)?;
+                coordinator_readiness::managed_ready(paths, launch)?;
                 return Err(coordinator_readiness::startup_error(
                     paths,
                     launcher,

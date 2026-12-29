@@ -5,7 +5,7 @@ mod infrastructure;
 mod inspection;
 mod replacement;
 pub use infrastructure::{authority_timeout, merge_checkpoint_failure};
-pub(crate) use inspection::retry_inputs;
+pub(crate) use inspection::{retry_inputs, retry_ownership};
 pub(crate) use replacement::Replacement;
 mod assignment;
 pub(crate) use assignment::retry_worker;

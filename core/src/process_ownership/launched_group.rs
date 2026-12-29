@@ -72,6 +72,22 @@ impl LaunchedGroup {
         }
     }
 
+    /// A live process identity alone cannot attest which assignment was launched.
+    /// Check all markers in the same environment snapshot while pinning the leader.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn matches_launch(&self, markers: &[String]) -> Result<bool> {
+        if self.leader <= 1 || self.generation.is_nil() {
+            return Ok(false);
+        }
+        let Some(target) = linux::Target::open(self.leader)? else {
+            return Ok(false);
+        };
+        let generation = format!("{}={}", self.scope.env(), self.generation);
+        Ok(self.is_running()?
+            && target.has_markers(std::iter::once(&generation).chain(markers))?
+            && target.alive()?)
+    }
+
     /// The launcher may have exited while its provider is still draining.
     pub(crate) fn has_live_members(&self) -> Result<bool> {
         #[cfg(target_os = "linux")]
@@ -183,7 +199,7 @@ mod linux {
             Ok(Some(Self { pid, fd }))
         }
 
-        fn alive(&self) -> Result<bool> {
+        pub(super) fn alive(&self) -> Result<bool> {
             self.alive_after(0)
         }
 
@@ -207,18 +223,33 @@ mod linux {
             self.verify_marker(marker, || fs::read(&path))
         }
 
+        pub(super) fn has_markers<'a>(
+            &self,
+            markers: impl Iterator<Item = &'a String> + Clone,
+        ) -> Result<bool> {
+            let path = format!("/proc/{}/environ", self.pid);
+            self.verify_environment(
+                |env| markers.clone().all(|m| contains(env, m.as_bytes())),
+                || fs::read(&path),
+            )
+        }
+
         fn verify_marker(
             &self,
             marker: &[u8],
+            read: impl FnMut() -> io::Result<Vec<u8>>,
+        ) -> Result<bool> {
+            self.verify_environment(|env| contains(env, marker), read)
+        }
+
+        fn verify_environment(
+            &self,
+            matches: impl Fn(&[u8]) -> bool,
             mut read: impl FnMut() -> io::Result<Vec<u8>>,
         ) -> Result<bool> {
             // exec can replace the address space between reads of environ,
             // leaving an empty or truncated first snapshot. Exit can also
             // deny access just before the pidfd becomes readable.
-            let matches = |env: &[u8]| {
-                env.split_inclusive(|b| *b == 0)
-                    .any(|entry| entry.strip_suffix(&[0]) == Some(marker))
-            };
             let first = read();
             let wait_ms = match &first {
                 Ok(env) if matches(env) => return Ok(true),
@@ -277,6 +308,11 @@ mod linux {
                 })
             }
         }
+    }
+
+    fn contains(env: &[u8], marker: &[u8]) -> bool {
+        env.split_inclusive(|b| *b == 0)
+            .any(|entry| entry.strip_suffix(&[0]) == Some(marker))
     }
 
     pub(super) fn leader_matches(group: &LaunchedGroup) -> Result<bool> {

@@ -179,15 +179,20 @@ export function useEventSource(
             return;
           }
 
-          if (awaitingReplay && lastSeenSeq !== null && payload.seq > lastSeenSeq + 1) {
+          // Database positions can have holes after compaction and task
+          // filtering. Only legacy endpoints use contiguous sequence numbers.
+          if (payload.ingest_cursor === undefined && awaitingReplay && lastSeenSeq !== null && payload.seq > lastSeenSeq + 1) {
             setReplayGapDetected(true);
           }
 
           awaitingReplay = false;
-          lastSeenSeq = payload.seq;
+          lastSeenSeq = payload.ingest_cursor === undefined ? payload.seq : null;
           lastEventId = event.lastEventId || payload.event_id || lastEventId;
 
           setEvents((currentEvents) => {
+            if (payload.event_id && currentEvents.some((item) => item.payload.event_id === payload.event_id)) {
+              return currentEvents;
+            }
             const nextEvent: ApiEventStreamMessage = {
               stream,
               eventId: event.lastEventId || null,

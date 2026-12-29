@@ -1,5 +1,10 @@
 //! Wait for the managed runtime, not merely successful fork/exec of its launcher.
 use crate::{MaccError, ProjectPaths, Result};
+mod budget;
+pub use budget::RecoveryProgress;
+mod startup;
+pub(crate) use startup::registered_launch;
+pub use startup::{rollback, wait_managed};
 use std::time::{Duration, Instant};
 
 /// The managed PID belongs to the shell. Only its ready child owns a run.
@@ -16,7 +21,19 @@ pub fn ready_child(paths: &ProjectPaths, pid: i32) -> Option<i64> {
 }
 
 /// Poll once so supervised restarts can observe recovery before readiness.
+pub fn managed_ready(
+    paths: &ProjectPaths,
+    launch: &super::coordinator::ManagedLaunch,
+) -> Result<bool> {
+    Ok(startup::generation_matches(paths, launch) && ready(paths, launch.group.leader)?)
+}
+
 pub fn ready(paths: &ProjectPaths, pid: i32) -> Result<bool> {
+    Ok(startup_exit(paths, pid)?
+        || ready_child(paths, pid).is_some_and(crate::coordinator::helpers::is_pid_running))
+}
+
+fn startup_exit(paths: &ProjectPaths, pid: i32) -> Result<bool> {
     let exit = paths.root.join(format!(
         ".macc/state/managed-command-results/run-{pid}.exit"
     ));
@@ -30,9 +47,6 @@ pub fn ready(paths: &ProjectPaths, pid: i32) -> Result<bool> {
             &format!("Coordinator failed during startup (exit {})", code.trim()),
         ));
     }
-    if ready_child(paths, pid).is_some_and(crate::coordinator::helpers::is_pid_running) {
-        return Ok(true);
-    }
     Ok(false)
 }
 
@@ -44,7 +58,15 @@ pub fn owns_tick(
 ) -> Result<bool> {
     use crate::process_ownership::launched_group::Scope;
     let group = &launch.group;
-    if group.scope != Scope::CoordinatorSession || !group.is_running()? {
+    if group.scope != Scope::CoordinatorSession {
+        return Ok(false);
+    }
+    #[cfg(target_os = "linux")]
+    if !group.matches_launch(&[])? {
+        return Ok(false);
+    }
+    #[cfg(not(target_os = "linux"))]
+    if !group.is_running()? {
         return Ok(false);
     }
     #[cfg(unix)]
@@ -65,24 +87,13 @@ pub fn owns_tick(
 }
 
 pub fn wait(paths: &ProjectPaths, pid: i32, timeout: Duration) -> Result<()> {
-    let timeout = timeout.max(super::preparation::startup_timeout(&paths.root)?);
-    let deadline = Instant::now() + timeout;
-    loop {
-        if ready(paths, pid)? {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(startup_error(
-                paths,
-                pid,
-                &format!(
-                    "Coordinator readiness timed out after {} seconds",
-                    timeout.as_secs()
-                ),
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let record = crate::coordinator::managed_command_registry::get_managed_command(paths, "run")?
+        .filter(|record| record.pid == pid)
+        .ok_or_else(|| {
+            MaccError::Validation("Coordinator launch identity is unavailable or changed".into())
+        })?;
+    let launch = registered_launch(paths, record)?;
+    wait_managed(paths, &launch, timeout)
 }
 
 /// A claim reserves a slot. The launcher records this identity only after spawn.
@@ -238,7 +249,7 @@ mod tests {
             "Tool readiness Timeout: probe exceeded 15 seconds; evidence: probe.log",
         )
         .unwrap();
-        let error = wait(&paths, 999, Duration::ZERO).unwrap_err().to_string();
+        let error = ready(&paths, 999).unwrap_err().to_string();
         assert!(error.contains("exit 17"));
         assert!(error.contains("probe exceeded 15 seconds"));
         assert!(error.contains("probe.log"));

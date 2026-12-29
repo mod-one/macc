@@ -1,3 +1,5 @@
+#[path = "event_cursor_tests.rs"]
+mod event_cursor_tests;
 #[path = "hooks_tests.rs"]
 mod hooks_tests;
 #[path = "o2_api_tests.rs"]
@@ -261,6 +263,7 @@ fn registry_task(id: &str, title: &str, state: &str, tool: Option<&str>) -> Task
 
 fn registry_event(task_id: &str, event_id: &str, event_type: &str) -> CoordinatorEventRecord {
     CoordinatorEventRecord {
+        ingest_cursor: None,
         schema_version: COORDINATOR_EVENT_SCHEMA_VERSION.to_string(),
         event_id: event_id.to_string(),
         run_id: Some("run-1".to_string()),
