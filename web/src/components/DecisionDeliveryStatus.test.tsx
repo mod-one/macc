@@ -55,13 +55,17 @@ it('keeps queued processing explicit without implying that a supervisor was star
 });
 it('distinguishes applied effects from a blocked worker resume and actual context acknowledgement',()=>{
   const current={id:'d',version:2,resolution:{answered_version:0,text:'Continue'}} as Decision;
-  const response={id:'r',plan_id:'p',decision_id:'d',answer_version:1,status:'applied',recorded_at:'recorded',applied_at:'applied',resume:[{plan_id:'p',task_id:'A',graph_version:2,status:'needs_review',reason:'Final checkpoint missing; review retained files',blocks_launch:true}]} as NonNullable<DecisionSnapshot['supervisor_responses']>[number];
+  const response={id:'r',plan_id:'p',decision_id:'d',answer_version:1,status:'applied',recorded_at:'recorded',applied_at:'applied',resume:[{plan_id:'p',task_id:'A',graph_version:2,status:'needs_review',checkpoint_id:'kept-id',review_sha256:'kept-digest',reason:'Final checkpoint missing; review retained files',blocks_launch:true}]} as NonNullable<DecisionSnapshot['supervisor_responses']>[number];
   const snapshot={supervisor_responses:[response]} as DecisionSnapshot;
   const {rerender}=render(<DecisionDeliveryStatus current={current} snapshot={snapshot}/>);
   expect(screen.getByText('Recipient: supervisor · Changes applied')).toBeInTheDocument();
   expect(screen.getByText(/plan v2 · needs review/)).toBeInTheDocument();
   expect(screen.getByText(/Worker started: Not observed/)).toBeInTheDocument();
+  expect(screen.getByText('kept-id')).toBeVisible();
+  expect(screen.getByText('kept-digest')).toBeVisible();
+  expect(screen.getByText(/Inbox → .*Reviews/)).toBeVisible();
   response.resume![0]={...response.resume![0],status:'context_acknowledged',worker_started_at:'started',acknowledged_at:'ack observed',blocks_launch:false};
   rerender(<DecisionDeliveryStatus current={current} snapshot={snapshot}/>);
+  expect(screen.queryByText('kept-digest')).toBeNull();
   expect(screen.getByText(/Context ACK observed: ack observed/)).toBeInTheDocument();
 });

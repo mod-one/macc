@@ -1,13 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Navigate } from 'react-router-dom';
 import { getStatus } from '../api/client';
-import type { ApiCoordinatorStatus } from '../api/models';
-import { coordinatorIsRunning } from '../coordinatorState';
-
-/** Landing route: live view while a coordinator or supervisor is at work. */
-export function startPath(status: ApiCoordinatorStatus | null): string {
-  return status && (coordinatorIsRunning(status) || status.supervisor_running) ? '/ops/live' : '/welcome';
-}
+import { startPath } from '../coordinatorState';
 
 const Start: React.FC = () => {
   const [target, setTarget] = useState<string | null>(null);

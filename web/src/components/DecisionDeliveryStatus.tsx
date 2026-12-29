@@ -1,3 +1,4 @@
+import { RetainedReviewPath } from './RetainedReviewPath';
 import type {Decision,DecisionSnapshot,SupervisorResponse} from '../api/decisions';
 
 function matchesResponse(record:Pick<SupervisorResponse,'decision_id'|'answer_version'|'original'>,current:Decision) {
@@ -44,6 +45,14 @@ export function DecisionDeliveryStatus({current,snapshot}:{current:Decision;snap
       {r.resume?.map(resume=><div key={`${resume.plan_id}:${resume.task_id}`} className="my-2" aria-label="Worker resume status">
         <p>Worker {resume.task_id} · plan v{resume.graph_version} · {resume.status.replaceAll('_',' ')}</p>
         <p>{resume.reason}</p>
+        {resume.status==='needs_review' && resume.plan_id===r.plan_id && (
+          <div className="break-all">
+            <p>Plan {resume.plan_id} · Response {r.id}</p>
+            {resume.checkpoint_id && <p>Checkpoint <code>{resume.checkpoint_id}</code></p>}
+            {resume.review_sha256 && <p>SHA-256 <code>{resume.review_sha256}</code></p>}
+            <RetainedReviewPath />
+          </div>
+        )}
         <p>Worker started: {resume.worker_started_at??'Not observed'} · Context ACK observed: {resume.acknowledged_at??'Pending'}</p>
       </div>)}
       {r.status==='queued' && <p>Waiting for supervisor processing. If it is stopped, start it explicitly; sending this response did not start it.</p>}

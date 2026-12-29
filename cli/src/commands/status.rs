@@ -179,6 +179,16 @@ fn print_coordinator_section(coord: &CoordinatorStatus) {
         println!("  State: not running");
     }
 
+    if !coord.running {
+        if let Some(text) = coord
+            .last_run_summary
+            .as_ref()
+            .and_then(crate::coordinator::render::resume_summary)
+        {
+            print!("{text}");
+            return;
+        }
+    }
     if let Some(summary) = coord
         .last_run_summary
         .as_ref()

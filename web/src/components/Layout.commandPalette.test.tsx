@@ -3,6 +3,20 @@ import { describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import Layout from './Layout';
 
+// Coordinator commands require a loaded status and ownership of the project.
+vi.mock(import('../api/client'), async (original) => ({
+  ...await original(),
+  getStatus: async () => ({
+    total: 1, todo: 0, active: 0, blocked: 1, merged: 0, running: false, paused: true,
+    pause_reason: 'Awaiting resume', pause_task_id: 'A', pause_phase: 'dev',
+    latest_error: null, failure_report: null,
+  }),
+}));
+vi.mock(import('../stores/ownershipStore'), async (original) => ({
+  ...await original(),
+  useIsOwner: () => true,
+}));
+
 vi.mock('./GitGraphPanel', () => ({
   default: () => null,
 }));
@@ -59,7 +73,7 @@ describe('Layout command palette integration', () => {
     const input = await screen.findByPlaceholderText('Type a command or search routes...');
     fireEvent.change(input, { target: { value: 'resume' } });
 
-    expect(screen.getByRole('button', { name: /Resume Coordinator/i })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /Resume Coordinator/i })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Go to Dashboard/i })).not.toBeInTheDocument();
   });
 

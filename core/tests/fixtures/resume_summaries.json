@@ -1,0 +1,180 @@
+{
+  "legacy": {
+    "run_id": "run-38",
+    "epoch": 2,
+    "plan_id": "plan-38",
+    "task_id": "DEVICE-C",
+    "status": "blocked",
+    "severity": "error",
+    "headline": "Device verification stopped",
+    "cause": "Initial replay failed",
+    "error_code": "E902",
+    "occurred_at": "2026-12-23T07:47:59Z",
+    "next_action": "Retry original task",
+    "dependent_task_ids": [
+      "VERIFY"
+    ],
+    "repeated_count": 1,
+    "recent_runs": [],
+    "supervisor": {
+      "status": "escalated",
+      "diagnosis": "Original diagnosis",
+      "next_action": "Old supervisor action"
+    },
+    "unlinked_responses": [
+      {
+        "job_id": "foreign-job",
+        "plan_id": "plan-39",
+        "task_id": "DEVICE-C",
+        "impact": "coordinator",
+        "reason": "foreign refusal",
+        "status": "waiting_resource",
+        "checked_at": "2026-12-28T13:43:00Z",
+        "checkpoint_id": null
+      },
+      {
+        "job_id": "legacy-1",
+        "plan_id": "plan-38",
+        "task_id": "DEVICE-C",
+        "impact": "coordinator",
+        "reason": "Checkpoint capture in progress",
+        "status": "waiting_resource",
+        "checked_at": "2026-12-28T13:43:00Z",
+        "checkpoint_id": null
+      }
+    ]
+  },
+  "worker": {
+    "run_id": "run-38",
+    "epoch": 2,
+    "plan_id": "plan-38",
+    "task_id": "DEVICE-C",
+    "status": "blocked",
+    "severity": "error",
+    "headline": "Device verification stopped",
+    "cause": "Initial replay failed",
+    "error_code": "E902",
+    "occurred_at": "2026-12-23T07:47:59Z",
+    "next_action": "Retry original task",
+    "dependent_task_ids": [
+      "VERIFY"
+    ],
+    "repeated_count": 1,
+    "recent_runs": [],
+    "supervisor": {
+      "status": "escalated",
+      "diagnosis": "Original diagnosis",
+      "next_action": "Old supervisor action"
+    },
+    "resume_blocker": {
+      "plan_id": "plan-38",
+      "task_id": "DEVICE-C",
+      "job_id": "resp/a:b",
+      "impact": "worker",
+      "reason": "Review retained changes",
+      "run_id": "run-38",
+      "epoch": 2,
+      "needs_review": true
+    }
+  },
+  "coordinator": {
+    "run_id": "run-38",
+    "epoch": 2,
+    "plan_id": "plan-38",
+    "task_id": "DEVICE-C",
+    "status": "blocked",
+    "severity": "error",
+    "headline": "Device verification stopped",
+    "cause": "Initial replay failed",
+    "error_code": "E902",
+    "occurred_at": "2026-12-23T07:47:59Z",
+    "next_action": "Retry original task",
+    "dependent_task_ids": [
+      "VERIFY"
+    ],
+    "repeated_count": 1,
+    "recent_runs": [],
+    "supervisor": {
+      "status": "escalated",
+      "diagnosis": "Original diagnosis",
+      "next_action": "Old supervisor action"
+    },
+    "resume_blocker": {
+      "plan_id": "plan-38",
+      "task_id": "DEVICE-C",
+      "job_id": "resp/a:b",
+      "impact": "coordinator",
+      "reason": "Review retained changes",
+      "run_id": "run-38",
+      "epoch": 2,
+      "needs_review": true
+    },
+    "unlinked_responses": [
+      {
+        "job_id": "foreign-job",
+        "plan_id": "plan-39",
+        "task_id": "DEVICE-C",
+        "impact": "coordinator",
+        "reason": "foreign refusal",
+        "status": "waiting_resource",
+        "checked_at": "2026-12-28T13:43:00Z",
+        "checkpoint_id": null
+      },
+      {
+        "job_id": "legacy-1",
+        "plan_id": "plan-38",
+        "task_id": "DEVICE-C",
+        "impact": "worker",
+        "reason": "Older review",
+        "status": "needs_review",
+        "checked_at": "2026-12-28T13:43:00Z",
+        "checkpoint_id": "kept-1"
+      }
+    ]
+  },
+  "foreign": {
+    "run_id": "run-38",
+    "epoch": 2,
+    "plan_id": "plan-38",
+    "task_id": "DEVICE-C",
+    "status": "blocked",
+    "severity": "error",
+    "headline": "Device verification stopped",
+    "cause": "Initial replay failed",
+    "error_code": "E902",
+    "occurred_at": "2026-12-23T07:47:59Z",
+    "next_action": "Retry original task",
+    "dependent_task_ids": [
+      "VERIFY"
+    ],
+    "repeated_count": 1,
+    "recent_runs": [],
+    "supervisor": {
+      "status": "escalated",
+      "diagnosis": "Original diagnosis",
+      "next_action": "Old supervisor action"
+    },
+    "resume_blocker": {
+      "plan_id": "plan-39",
+      "task_id": "DEVICE-C",
+      "job_id": "resp/a:b",
+      "impact": "coordinator",
+      "reason": "foreign advice",
+      "run_id": "run-38",
+      "epoch": 2,
+      "needs_review": true
+    },
+    "unlinked_responses": [
+      {
+        "job_id": "foreign-job",
+        "plan_id": "plan-39",
+        "task_id": "DEVICE-C",
+        "impact": "coordinator",
+        "reason": "foreign refusal",
+        "status": "waiting_resource",
+        "checked_at": "2026-12-28T13:43:00Z",
+        "checkpoint_id": null
+      }
+    ]
+  }
+}

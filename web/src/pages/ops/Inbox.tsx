@@ -1,3 +1,4 @@
+import { InboxResumeDetail } from '../../components/ResumeNotices';
 import { useState } from 'react';
 import { NavLink } from 'react-router-dom';
 import { useCoordinatorStore } from '../../store';
@@ -28,6 +29,7 @@ export default function Inbox({ section }: { section: 'approvals' | 'decisions' 
         <NavLink to="/ops/inbox/approvals" className={tabStyle}>Approvals ({approvals.length})</NavLink>
         <NavLink to="/ops/inbox/decisions" className={tabStyle}>Decisions ({decisions.length})</NavLink>
       </nav>
+      {!isApprovals && <InboxResumeDetail status={status} snapshot={snapshot} />}
       <label className="block text-sm">
         {isApprovals ? 'Find an approval' : 'Find a decision'}
         <input type="search" value={filter} onChange={e => setFilter(e.target.value)}

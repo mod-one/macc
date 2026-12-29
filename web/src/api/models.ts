@@ -130,7 +130,31 @@ export interface ApiCoordinatorRunHistoryItem {
   stop_reason: string | null;
 }
 
+interface ResumeRefusal {
+  job_id: string;
+  plan_id: string;
+  task_id: string;
+  impact: 'coordinator' | 'worker';
+  reason: string;
+}
+
+export interface ApiResumeBlocker extends ResumeRefusal {
+  run_id: string;
+  epoch: number;
+  needs_review: boolean;
+}
+
+export interface ApiUnlinkedResume extends ResumeRefusal {
+  status: string;
+  checked_at?: string | null;
+  checkpoint_id?: string | null;
+}
+
 export interface ApiCoordinatorRunSummary {
+  plan_id?: string | null;
+  epoch?: number;
+  resume_blocker?: ApiResumeBlocker | null;
+  unlinked_responses?: ApiUnlinkedResume[];
   phase?: string | null;
   diagnostic_delivery?: { report_path: string; report_digest: string; completed: boolean; feature_accepted: boolean; release_authorized: boolean; unverified_decisions: string[] } | null;
   run_id: string;

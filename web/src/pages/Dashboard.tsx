@@ -1,3 +1,5 @@
+import { scopedResume } from '../resumeSummary';
+import { ResumeNotices } from '../components/ResumeNotices';
 import { RuntimeAges } from '../components/RuntimeAges';
 import { coordinatorActionUnavailable, coordinatorDisplay, coordinatorIsRunning } from '../coordinatorState';
 import { PreviousSupervisorDiagnosis, SupervisorDiagnosis } from '../components/SupervisorDiagnosis';
@@ -189,14 +191,15 @@ function formatTimeOnly(value: string): string {
 function buildAlerts(status: ApiCoordinatorStatus | null, doctorReport: ApiDoctorReport | null): AlertItem[] {
   const alerts: AlertItem[] = [];
 
-  if (status?.failure_report?.blocking) {
+  const resume = scopedResume(status);
+  if (!resume && status?.failure_report?.blocking) {
     alerts.push({
       id: 'blocking-failure-report',
       title: 'Blocking failure report',
       detail: `${status.failure_report.source}: ${status.failure_report.message}`,
       tone: 'failed',
     });
-  } else if (status?.latest_error) {
+  } else if (!resume && status?.latest_error) {
     alerts.push({
       id: 'latest-error',
       title: 'Latest coordinator error',
@@ -268,6 +271,7 @@ const Dashboard: React.FC = () => {
   const [isLoadingAux, setIsLoadingAux] = React.useState(true);
 
   const status = useCoordinatorStore((state) => state.status);
+  const resume = scopedResume(status);
   const loadError = useCoordinatorStore((state) => state.loadError);
   const isLoadingStatus = useCoordinatorStore((state) => state.isLoadingStatus);
   const pendingAction = useCoordinatorStore((state) => state.pendingAction);
@@ -546,15 +550,20 @@ const Dashboard: React.FC = () => {
         </div>
       )}
 
-      {status?.last_run_summary?.supervisor && (
+      {resume && <ResumeNotices rows={resume.rows} />}
+      {status?.last_run_summary && (resume || status.last_run_summary.supervisor) && (
         <section aria-label="Coordinator incident" className="rounded-md border border-[var(--border)] px-4 py-2.5">
+          {resume && <h3 className="mb-1 font-semibold">Original coordinator stop{!resume.linked && ' · historical advice'}</h3>}
           <strong>{status.last_run_summary.headline}</strong>
           <p>{status.last_run_summary.cause}</p>
-          <SupervisorDiagnosis note={status.last_run_summary.supervisor} />
+          {status.last_run_summary.supervisor && (
+            <SupervisorDiagnosis note={status.last_run_summary.supervisor} hideAction={!!resume?.linked} />
+          )}
+          {resume && !resume.linked && <p>Historical advice · {status.last_run_summary.next_action}</p>}
         </section>
       )}
 
-      <PreviousSupervisorDiagnosis summary={status?.last_run_summary} />
+      {!resume && <PreviousSupervisorDiagnosis summary={status?.last_run_summary} />}
 
       {/* Alerts */}
       {alerts.length > 0 && (

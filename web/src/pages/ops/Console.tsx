@@ -1,3 +1,5 @@
+import { scopedResume } from '../../resumeSummary';
+import { ResumeNotices } from '../../components/ResumeNotices';
 import { RuntimeAges } from '../../components/RuntimeAges';
 import { coordinatorActionUnavailable, coordinatorDisplay } from '../../coordinatorState';
 import { SupervisorRow } from '../../components/SupervisorRow';
@@ -526,6 +528,7 @@ const SectionLabel: React.FC<{ children: React.ReactNode }> = ({ children }) => 
 const Console: React.FC = () => {
   const navigate = useNavigate();
   const status = useCoordinatorStore((s) => s.status);
+  const resume = scopedResume(status);
   const loadError = useCoordinatorStore((s) => s.loadError);
   const runAction = useCoordinatorStore((s) => s.runAction);
   const pendingAction = useCoordinatorStore((s) => s.pendingAction);
@@ -735,7 +738,7 @@ const Console: React.FC = () => {
       </div>
 
       {/* Failure notice */}
-      <PreviousSupervisorDiagnosis summary={status?.last_run_summary} />
+      {resume ? <ResumeNotices rows={resume.rows} /> : <PreviousSupervisorDiagnosis summary={status?.last_run_summary} />}
 
       {status?.failure_report && !status.last_run_summary && (
         <div
@@ -762,7 +765,7 @@ const Console: React.FC = () => {
         </div>
       )}
 
-      {status?.last_run_summary && ((status.active ?? 0) === 0 || status.last_run_summary.supervisor) && (
+      {status?.last_run_summary && (resume || (status.active ?? 0) === 0 || status.last_run_summary.supervisor) && (
         <div
           style={{
             padding: '10px 14px',
@@ -776,7 +779,8 @@ const Console: React.FC = () => {
             marginBottom: 16,
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
+          {resume && <h3 className="mb-1 font-semibold">Original coordinator stop{!resume.linked && ' · historical advice'}</h3>}
+          <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 12 }}>
             <strong>{status.last_run_summary.headline}</strong>
             <span style={{ color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
               {status.last_run_summary.status} · {relativeTime(status.last_run_summary.occurred_at)}
@@ -787,7 +791,7 @@ const Console: React.FC = () => {
             Cause: {status.last_run_summary.cause}
           </div>
           {status.last_run_summary.supervisor && (
-            <SupervisorDiagnosis note={status.last_run_summary.supervisor} />
+            <SupervisorDiagnosis note={status.last_run_summary.supervisor} hideAction={!!resume?.linked} />
           )}
           {status.last_run_summary.diagnostic_delivery && <DiagnosticDeliveryStatus delivery={status.last_run_summary.diagnostic_delivery} />}
           {status.last_run_summary.task_id && (
@@ -809,7 +813,9 @@ const Console: React.FC = () => {
               Out of scope: the fix lies in {status.last_run_summary.out_of_scope_paths!.join(', ')} (another module) — a repair is needed, not a retry.
             </div>
           )}
-          <div style={{ marginTop: 4 }}>Next: {status.last_run_summary.next_action}</div>
+          {!resume?.linked && (
+            <div style={{ marginTop: 4 }}>{resume ? 'Historical advice · ' : 'Next: '}{status.last_run_summary.next_action}</div>
+          )}
           {status.last_run_summary.repeated_count > 1 && (
             <div style={{ marginTop: 4, color: 'var(--warning)' }}>
               Same result occurred {status.last_run_summary.repeated_count} times in the last {status.last_run_summary.recent_runs.length} runs.

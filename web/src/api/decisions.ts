@@ -19,6 +19,7 @@ export interface ProjectInstructionPlan {
 export interface DecisionSnapshot { project_instructions?: ProjectInstruction[]; project_instruction_plans?: ProjectInstructionPlan[] }
 export type InterventionResponse = 'custom' | 'completed' | 'confirm_fact' | 'defer_observation' | 'unable';
 export interface ResponseResume {
+  origin_run_id?: string | null; origin_epoch?: number | null; origin_claim_id?: string | null;
   plan_id: string; task_id: string; graph_version: number; status: string;
   checked_at?: string | null; reason?: string | null; checkpoint_id?: string | null; review_sha256?: string | null;
   attempt_id?: string | null; phase?: string | null; context_digest?: string | null;

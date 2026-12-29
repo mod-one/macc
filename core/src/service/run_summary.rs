@@ -71,6 +71,37 @@ pub struct CoordinatorRunSummary {
     pub out_of_scope_paths: Vec<String>,
 }
 
+// The store checks claim and decision authority. Consumers of a saved or
+// refreshed summary must still reject observations from a different stop.
+impl CoordinatorRunSummary {
+    fn stopped_task(&self, plan: &str, task: &str) -> bool {
+        matches!(
+            self.status.as_str(),
+            "failed" | "blocked" | "paused" | "crashed"
+        ) && !plan.is_empty()
+            && !task.is_empty()
+            && self.plan_id.as_deref() == Some(plan)
+            && self.task_id.as_deref() == Some(task)
+    }
+
+    pub fn current_resume_blocker(&self) -> Option<&crate::coordinator::decisions::ResumeBlocker> {
+        self.resume_blocker.as_ref().filter(|item| {
+            self.stopped_task(&item.plan_id, &item.task_id)
+                && !self.run_id.is_empty()
+                && self.run_id == item.run_id
+                && self.epoch == item.epoch
+        })
+    }
+
+    pub fn unlinked_for_stop(
+        &self,
+    ) -> impl Iterator<Item = &crate::coordinator::decisions::UnlinkedResume> {
+        self.unlinked_responses
+            .iter()
+            .filter(|item| self.stopped_task(&item.plan_id, &item.task_id))
+    }
+}
+
 pub fn load_project_run_summary(
     paths: &crate::ProjectPaths,
     sqlite: &SqliteStorage,

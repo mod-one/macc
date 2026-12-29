@@ -1,29 +1,15 @@
 //! Keep the current resume action visible above the original coordinator stop.
 use super::*;
 use macc_core::{
-    coordinator::decisions::{ResumeImpact, UnlinkedResume},
-    service::run_summary::CoordinatorRunSummary,
+    coordinator::decisions::ResumeImpact, service::run_summary::CoordinatorRunSummary,
 };
-
-fn unlinked(summary: &CoordinatorRunSummary) -> impl Iterator<Item = &UnlinkedResume> {
-    summary.unlinked_responses.iter().filter(|item| {
-        !item.plan_id.is_empty()
-            && !item.task_id.is_empty()
-            && summary.plan_id.as_ref() == Some(&item.plan_id)
-            && summary.task_id.as_ref() == Some(&item.task_id)
-            && matches!(
-                summary.status.as_str(),
-                "failed" | "blocked" | "paused" | "crashed"
-            )
-    })
-}
 
 pub(crate) fn has_unlinked(state: &AppState) -> bool {
     !state.is_coordinator_running()
         && state
             .coordinator_run_summary
             .as_ref()
-            .is_some_and(|summary| unlinked(summary).next().is_some())
+            .is_some_and(|summary| summary.unlinked_for_stop().next().is_some())
 }
 
 fn scope(impact: ResumeImpact) -> &'static str {
@@ -41,7 +27,11 @@ pub(crate) fn inspect_unlinked(state: &mut AppState) {
     let mut detail = String::from(
         "Unlinked responses\nNo recorded origin. These checks cannot be attributed to the displayed stop.",
     );
-    for item in state.coordinator_run_summary.iter().flat_map(unlinked) {
+    for item in state
+        .coordinator_run_summary
+        .iter()
+        .flat_map(CoordinatorRunSummary::unlinked_for_stop)
+    {
         detail.push_str(&format!(
             "\n\n{} · {} · {}\nPlan: {}\nResponse: {}\n",
             item.task_id,
@@ -74,17 +64,8 @@ pub(super) fn prepend(
     // The pinned row reports project activity and can belong to a different
     // plan. Only the stop's own response can replace its original advice.
     let summary = summary?;
-    let item = summary.resume_blocker.as_ref().filter(|item| {
-        summary.plan_id.as_ref() == Some(&item.plan_id)
-            && summary.task_id.as_ref() == Some(&item.task_id)
-            && summary.run_id == item.run_id
-            && summary.epoch == item.epoch
-            && matches!(
-                summary.status.as_str(),
-                "failed" | "blocked" | "paused" | "crashed"
-            )
-    });
-    let notice = unlinked(summary).next();
+    let item = summary.current_resume_blocker();
+    let notice = summary.unlinked_for_stop().next();
     let coordinator = item.is_some_and(|i| i.impact == ResumeImpact::Coordinator);
     let compact = area.height < 9 || area.width < 85;
     let width = usize::from(area.width.saturating_sub(3));

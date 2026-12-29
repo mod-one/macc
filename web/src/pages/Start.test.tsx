@@ -2,7 +2,8 @@ import { render, screen } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, expect, it, vi } from 'vitest';
 import type { ApiCoordinatorStatus } from '../api/models';
-import Start, { startPath } from './Start';
+import Start from './Start';
+import { startPath } from '../coordinatorState';
 
 const api = vi.hoisted(() => ({ status: vi.fn() }));
 vi.mock('../api/client', () => ({ getStatus: api.status }));

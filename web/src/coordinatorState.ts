@@ -6,6 +6,11 @@ export function coordinatorIsRunning(status: ApiCoordinatorStatus | null): boole
   return status.running ?? (status.last_run_status === 'running' || status.active > 0);
 }
 
+/** Landing route: live view while a coordinator or supervisor is at work. */
+export function startPath(status: ApiCoordinatorStatus | null): string {
+  return status && (coordinatorIsRunning(status) || status.supervisor_running) ? '/ops/live' : '/welcome';
+}
+
 export function coordinatorDisplay(status: ApiCoordinatorStatus | null) {
   if (!status) return { label: 'Unknown', tone: 'todo' as const };
   if (status.paused) return { label: 'Paused', tone: 'paused' as const, title: status.pause_reason ?? undefined };

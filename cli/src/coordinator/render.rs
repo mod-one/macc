@@ -1,4 +1,6 @@
+mod resume;
 use macc_core::service::coordinator_workflow::CoordinatorStatus;
+pub(crate) use resume::format_summary as resume_summary;
 use std::path::Path;
 
 pub(crate) fn print_status_summary(repo_root: &Path, status: &CoordinatorStatus) {
@@ -27,16 +29,25 @@ pub(crate) fn print_status_summary(repo_root: &Path, status: &CoordinatorStatus)
     } else {
         println!("Paused: no");
     }
-    if let Some(latest_error) = &status.latest_error {
-        println!("Latest error: {}", latest_error);
-    }
-    if let Some(summary) = &status.last_run_summary {
-        if let Some(note) = &summary.supervisor {
-            println!("Last result: {}", summary.headline);
-            println!("  Cause: {}", summary.cause);
-            print_supervisor_note(note);
-        } else {
-            print_previous_diagnosis(summary);
+    let resume = status
+        .last_run_summary
+        .as_ref()
+        .filter(|_| !status.running)
+        .and_then(resume_summary);
+    if let Some(text) = &resume {
+        print!("{text}");
+    } else {
+        if let Some(latest_error) = &status.latest_error {
+            println!("Latest error: {}", latest_error);
+        }
+        if let Some(summary) = &status.last_run_summary {
+            if let Some(note) = &summary.supervisor {
+                println!("Last result: {}", summary.headline);
+                println!("  Cause: {}", summary.cause);
+                print_supervisor_note(note);
+            } else {
+                print_previous_diagnosis(summary);
+            }
         }
     }
     if let Some(report) = &status.failure_report {
@@ -53,7 +64,7 @@ pub(crate) fn print_status_summary(repo_root: &Path, status: &CoordinatorStatus)
         if let Some(event_type) = &report.event_type {
             println!("  event: {}", event_type);
         }
-        if !report.suggested_fixes.is_empty() {
+        if resume.is_none() && !report.suggested_fixes.is_empty() {
             println!("  suggested fixes:");
             for fix in &report.suggested_fixes {
                 println!("    - {}", fix);

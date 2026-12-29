@@ -80,6 +80,18 @@ inspection passes. Continued contention returns `MACC-PRD-RESOURCE-WAIT`.
 Retry the launch check after publication without resubmitting the answer.
 Direct reconciliation of an obsolete checkpoint still fails.
 
+When a restart is refused, `macc status`, `macc coordinator status`, the TUI and
+the Web Console show whether the refusal blocks coordinator startup or only
+the affected worker. A current refusal takes precedence over advice from
+the original stop. An **Unlinked response** has no recorded incident origin.
+It remains separate even if its plan and task match the stop.
+
+For a retained diff, follow the Web Console link to the response details.
+To inspect and confirm the diff, run `macc tui` in the same project, open
+**[I] Inbox → [4] Reviews**, select the matching plan, task and response,
+then press **Enter**. Verify the checkpoint and SHA-256 before confirming.
+MACC revalidates the review when you confirm it.
+
 The TUI and checkpoint reports identify changed fields such as bindings,
 policy, repair evidence and individual source hashes. Older checkpoints may
 only identify the aggregate context digest. A repeat with the same retained
