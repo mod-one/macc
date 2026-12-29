@@ -20,6 +20,29 @@ pub(super) fn waiting(t: &Task) -> bool {
         || t.task_runtime.last_error_code.as_deref() == Some("E905")
 }
 
+/// Prefer an independent source repair over a restart. Keep the restart
+/// targets intact when there is no other root to repair.
+pub(super) fn defer_restarts(
+    root: &std::path::Path,
+    incident: &mut Incident,
+    published: &[String],
+) -> Vec<String> {
+    let parked = incident
+        .tasks
+        .iter()
+        .filter(|t| {
+            published.contains(&t.id)
+                || incident::in_flight_phase(t)
+                || phase_diagnostics::context_refresh_blocked(t)
+                || phase_diagnostics::checkpoint_drift(t)
+                || t.task_runtime.last_error_origin.as_deref() == Some("retained_checkout")
+                || super::checkpoint_recovery::native_retry(root, t)
+        })
+        .map(|t| t.id.clone())
+        .collect();
+    separate(incident, parked)
+}
+
 /// Return a narrower scope only when there is something to run. A pure
 /// waiting incident still needs its own diagnosis and observation proposals.
 pub(super) fn separate(
@@ -71,4 +94,33 @@ fn separate_independent_work_only() {
     assert_eq!(separate(&mut incident, Default::default()), ["A", "C"]);
     assert_eq!(incident.tasks.len(), 1);
     assert_eq!(incident.tasks[0].id, "B");
+}
+
+#[test]
+fn published_owner_and_queued_correction_do_not_preempt_an_independent_repair() {
+    let mut incident: Incident = serde_json::from_value(serde_json::json!({
+        "id":"i","run_id":"r","epoch":1,"reason":"blocked","recent_events":[],
+        "tasks":[
+            {"id":"published","state":"blocked","task_runtime":{"last_error_code":"E902"}},
+            {"id":"fix","state":"changes_requested"},
+            {"id":"child","state":"blocked","dependencies":["published"]},
+            {"id":"grandchild","state":"blocked","dependencies":["child"]},
+            {"id":"checkpoint","state":"blocked","task_runtime":{
+                "last_error_code":"E903","last_error_origin":"decision_context_refresh",
+                "decision_wait":"context_refresh","last_error_message":"DM_STALE: checkpoint"}},
+            {"id":"repair","state":"blocked","task_runtime":{"last_error_code":"E902"}}
+        ]
+    }))
+    .unwrap();
+    let published = ["published".to_owned()];
+    let mut restart_only = incident.clone();
+    restart_only.tasks.retain(|t| t.id != "repair");
+    assert!(defer_restarts(std::path::Path::new("."), &mut restart_only, &published).is_empty());
+    assert_eq!(restart_only.tasks.len(), 5);
+    assert_eq!(
+        defer_restarts(std::path::Path::new("."), &mut incident, &published),
+        ["checkpoint", "child", "fix", "grandchild", "published"]
+    );
+    assert_eq!(incident.tasks.len(), 1);
+    assert_eq!(incident.tasks[0].id, "repair");
 }

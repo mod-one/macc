@@ -7,6 +7,7 @@ pub(super) fn pending(job: &SupervisedResponse) -> Option<&ResponseResume> {
     }
     job.resume
         .iter()
+        .filter(|item| item.plan_id == job.plan_id)
         .filter(|item| {
             !matches!(
                 item.status.as_str(),

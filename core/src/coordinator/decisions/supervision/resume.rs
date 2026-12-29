@@ -9,6 +9,12 @@ pub struct ResponseResume {
     pub plan_id: String,
     pub task_id: String,
     pub graph_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_epoch: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_claim_id: Option<String>,
     pub status: String,
     pub checked_at: Option<String>,
     pub reason: Option<String>,
@@ -32,12 +38,26 @@ pub(super) fn targets(
     // Historical tracking remains readable after revocation. This is a scope
     // receipt, not authority to apply effects or dispatch work.
     let project_wide = store.project_instruction_for_response(job)?.is_some();
+    // Pin the stopped attempt at publication. A later observation may already
+    // see a different run. Never retrofit its identity onto a historical job.
+    let registry = if matches!(job.status.as_str(), "applied" | "no_change") {
+        None
+    } else {
+        crate::prd_queue::plan_registry::for_graph(&store.root, plan, &Default::default()).ok()
+    };
     for task in graph::tasks(&plan.graph)? {
         let Some(id) = task["id"].as_str() else {
             continue;
         };
         if project_wide || store.decision_applies(plan, &job.original, id)? {
+            let origin = registry
+                .as_ref()
+                .and_then(|r| r.find_task(id))
+                .map(|t| &t.task_runtime);
             result.push(ResponseResume {
+                origin_run_id: origin.and_then(|rt| rt.run_id.clone()),
+                origin_epoch: origin.and_then(|rt| rt.coordinator_epoch),
+                origin_claim_id: origin.and_then(|rt| rt.claim_id.clone()),
                 plan_id: plan.id.clone(),
                 task_id: id.into(),
                 graph_version: plan.graph_version,
@@ -54,27 +74,13 @@ pub fn refresh_supervised_resume(root: &Path) -> crate::Result<()> {
         return Ok(());
     }
     let mut store = Store::open(root)?;
-    store.refresh_supervisor_resumes()
+    store.refresh_supervisor_resumes(None)
 }
 
 /// Shared by CLI/TUI/Web launches, before creating a coordinator subprocess.
 pub fn check_applied_response_launch(root: &Path) -> crate::Result<()> {
-    let Some(store) = Store::inspect_registered(root)? else {
-        return Ok(());
-    };
-    let config = crate::load_canonical_config(&crate::ProjectPaths::from_root(root).config_path)?;
-    let cfg = config.automation.coordinator.as_ref();
-    let source = crate::prd_queue::current(root, cfg).path;
-    let reference = crate::config::CoordinatorConfigResolved::resolve(cfg).reference_branch;
-    for job in store
-        .supervisor_responses()?
-        .iter()
-        .filter(|job| matches!(job.status.as_str(), "applied" | "no_change"))
-    {
-        let plan = store.plan(&job.plan_id)?;
-        if plan.source == source && plan.reference_branch == reference {
-            return check_supervised_resume(root, &plan.id);
-        }
+    if let Some((_, plan)) = super::super::service::stored_plan_for_display(root)? {
+        check_supervised_resume(root, &plan.id)?;
     }
     Ok(())
 }
@@ -85,41 +91,121 @@ pub fn check_supervised_resume(root: &Path, plan_id: &str) -> crate::Result<()> 
         return Ok(());
     }
     let mut store = Store::open(root)?;
-    store.refresh_supervisor_resumes()?;
-    for job in store
-        .supervisor_responses()?
-        .iter()
-        .filter(|j| j.plan_id == plan_id && matches!(j.status.as_str(), "applied" | "no_change"))
-    {
-        if let Some(item) = job.resume.iter().find(|r| r.blocks_launch) {
-            let message = item
-                .reason
-                .clone()
-                .unwrap_or_else(|| "Retained work is not ready to resume".into());
-            if let (Some(id), Some(sha)) = (&item.checkpoint_id, &item.review_sha256) {
-                return Err(crate::MaccError::CheckpointWorktreeReview {
-                    id: id.clone(),
-                    sha: sha.clone(),
-                    message,
-                });
-            }
-            return Err(error(message));
+    store.refresh_supervisor_resumes(Some(plan_id))?;
+    let plan = store.plan(plan_id)?;
+    let failed = store.resume_failures(&plan)?;
+    if let Some(item) = failed.first() {
+        // The registry owner revalidates and parks unsafe roots before selection.
+        // Keep the actionable diagnostic if the entire remaining plan is affected.
+        if independent_work(&plan.graph, &registry_for_plan(root, &plan)?, &failed)? {
+            return Ok(());
         }
+        let message = item
+            .reason
+            .clone()
+            .unwrap_or_else(|| "Retained work is not ready to resume".into());
+        if let (Some(id), Some(sha)) = (&item.checkpoint_id, &item.review_sha256) {
+            return Err(crate::MaccError::CheckpointWorktreeReview {
+                id: id.clone(),
+                sha: sha.clone(),
+                message,
+            });
+        }
+        return Err(error(message));
     }
     Ok(())
 }
 
+fn independent_work(
+    graph: &Value,
+    registry: &TaskRegistry,
+    failed: &[ResponseResume],
+) -> crate::Result<bool> {
+    // Use the published edges even before the first sync of a revised PRD.
+    // In a DAG each independent branch has a first unfinished task whose
+    // prerequisites have all been delivered. It can itself need repair.
+    let satisfied = crate::coordinator::task_selector::effective_dependency_ids(
+        registry,
+        registry.external_merged_task_ids.iter(),
+    );
+    for node in graph::tasks(graph)? {
+        let task: crate::coordinator::model::PrdTaskInput =
+            serde_json::from_value(node.clone()).map_err(|e| error(e.to_string()))?;
+        if !failed.iter().any(|r| r.task_id == task.id)
+            && node.get("decision_disposition").is_none()
+            && !task
+                .gate
+                .as_ref()
+                .is_some_and(|gate| gate.is_human_approval())
+            && !registry
+                .find_task(&task.id)
+                .is_some_and(|t| t.satisfies_dependants() || t.state == "abandoned")
+            && task.dependencies.iter().all(|id| satisfied.contains(id))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn tracks_execution(job: &SupervisedResponse) -> bool {
+    matches!(job.status.as_str(), "applied" | "no_change")
+        && !job.proposal.as_ref().is_some_and(|p| {
+            p.action.retains_block() || p.action == SupervisorResponseAction::Clarify
+        })
+}
+
 impl Store {
-    fn refresh_supervisor_resumes(&mut self) -> crate::Result<()> {
-        for mut job in self
-            .supervisor_responses()?
+    fn response_current(&self, plan: &Plan, job: &SupervisedResponse) -> crate::Result<bool> {
+        if !job.original.is_owner_question() {
+            return Ok(true);
+        }
+        let p = policy(&self.root)?;
+        if job
+            .proposal
+            .as_ref()
+            .is_some_and(|proposal| proposal.patch.is_some())
+        {
+            return super::checkpoints::owner_publication(self, plan, job, &p);
+        }
+        Ok(self
+            .applicable_owner_answers(plan, &job.original.request.task_id)?
+            .iter()
+            .any(|answer| answer.id == job.decision_id))
+    }
+
+    pub(in crate::coordinator::decisions) fn resume_failures(
+        &self,
+        plan: &Plan,
+    ) -> crate::Result<Vec<ResponseResume>> {
+        let mut failures = Vec::new();
+        for job in self
+            .response_jobs(Some(&plan.id), true)?
             .into_iter()
-            .filter(|j| matches!(j.status.as_str(), "applied" | "no_change"))
-            .filter(|j| {
-                !j.proposal.as_ref().is_some_and(|p| {
-                    p.action.retains_block() || p.action == SupervisorResponseAction::Clarify
-                })
-            })
+            .filter(tracks_execution)
+        {
+            if !self.response_current(plan, &job)? {
+                continue;
+            }
+            for item in job.resume.into_iter().filter(|item| item.blocks_launch) {
+                if super::checkpoints::unchanged_since(
+                    self,
+                    plan,
+                    item.graph_version,
+                    &item.task_id,
+                )? {
+                    failures.push(item);
+                }
+            }
+        }
+        Ok(failures)
+    }
+
+    fn refresh_supervisor_resumes(&mut self, only_plan: Option<&str>) -> crate::Result<()> {
+        for mut job in self
+            .response_jobs(only_plan, false)?
+            .into_iter()
+            .filter(tracks_execution)
         {
             let observed = encode(&job)?;
             let plan = self.plan(&job.plan_id)?;
@@ -136,15 +222,29 @@ impl Store {
                             &Default::default(),
                         )
                     });
+            // Projection and ownership errors invalidate the whole selected plan.
+            if only_plan.is_some() {
+                if let Err(cause) = registry {
+                    return Err(cause);
+                }
+            }
+            let current = self.response_current(&plan, &job)?;
             for item in &mut job.resume {
                 let old = item.clone();
                 item.blocks_launch = false;
                 item.checkpoint_id = None;
                 item.review_sha256 = None;
-                if plan.graph_version != item.graph_version {
+                if !current
+                    || !super::checkpoints::unchanged_since(
+                        self,
+                        &plan,
+                        item.graph_version,
+                        &item.task_id,
+                    )?
+                {
                     item.status = "superseded".into();
                     item.reason =
-                        Some("A newer plan revision requires its own execution receipt".into());
+                        Some("The plan or its decision authority changed. A current execution receipt is required.".into());
                 } else if let Ok(registry) = &registry {
                     self.observe_resume(
                         &plan,
@@ -165,16 +265,14 @@ impl Store {
                 // Checkpoint inspection may enter native plan reconciliation. Do
                 // not hold the decision writer fence while acquiring its locks.
                 let _lock = self.mutation_lock()?;
-                let unchanged = self
-                    .supervisor_responses()?
-                    .into_iter()
-                    .find(|saved| saved.id == job.id)
-                    .map(|saved| encode(&saved))
-                    .transpose()?
-                    .as_deref()
-                    == Some(observed.as_str());
-                if unchanged && self.plan(&plan.id)?.graph_version == plan.graph_version {
+                let saved = self.supervised_response(&job.id)?;
+                let same_graph = self.plan(&plan.id)?.graph_version == plan.graph_version;
+                if same_graph && encode(&saved)? == observed {
                     self.save_supervised_response(&job)?;
+                } else if only_plan.is_some() && (!same_graph || saved.status != job.status) {
+                    return Err(error(
+                        "Supervised plan changed during restart checks; retry launch",
+                    ));
                 }
             }
         }
@@ -205,7 +303,7 @@ impl Store {
                 .is_some_and(|(issued, recorded)| {
                     chrono::DateTime::parse_from_rfc3339(issued).is_ok_and(|at| at >= recorded)
                 });
-            if context["graph_version"].as_u64() != Some(item.graph_version)
+            if context["graph_version"].as_u64() != Some(plan.graph_version)
                 || !after_answer
                 || receipt["context_digest"] != context["context_digest"]
             {
@@ -264,6 +362,7 @@ impl Store {
             &policy,
         ) {
             item.status = "blocked".into();
+            item.blocks_launch = true;
             item.reason = Some(cause.to_string());
             return Ok(());
         }
@@ -303,5 +402,42 @@ impl Store {
         item.status = "ready".into();
         item.reason = Some("Resume checks passed; worker has not been observed starting".into());
         Ok(())
+    }
+}
+
+mod display;
+pub(crate) use display::stop_blocker;
+pub use display::{ResumeBlocker, ResumeImpact};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failures_cover_only_their_dependency_closure() {
+        let (_, _, _, mut registry, _) = crate::coordinator::decisions::tests::fixture();
+        let item = ResponseResume {
+            task_id: "A".into(),
+            blocks_launch: true,
+            ..Default::default()
+        };
+        let mut graph = json!({"tasks":[{"id":"A"},{"id":"other","dependencies":["A"]},
+            {"id":"grandchild","dependencies":["other"]}]});
+        let failed = [item];
+        registry.tasks.retain(|t| t.id == "A");
+        assert!(!independent_work(&graph, &registry, &failed).unwrap());
+        graph["tasks"][1]["dependencies"] = json!([]);
+        assert!(independent_work(&graph, &registry, &failed).unwrap());
+        registry.tasks[0].state = "todo".into();
+        let mut b = registry.tasks[0].clone();
+        b.id = "other".into();
+        b.state = "blocked".into();
+        registry.tasks.push(b);
+        assert!(independent_work(&graph, &registry, &failed).unwrap());
+        let other = ResponseResume {
+            task_id: "other".into(),
+            blocks_launch: true,
+            ..Default::default()
+        };
+        assert!(!independent_work(&graph, &registry, &[failed[0].clone(), other]).unwrap());
     }
 }

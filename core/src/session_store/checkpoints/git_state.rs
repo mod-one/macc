@@ -41,25 +41,7 @@ fn names(bytes: &[u8]) -> Result<Vec<String>> {
         })
         .collect()
 }
-pub(super) fn snapshot(root: &Path) -> Result<GitState> {
-    snapshot_for(root, None)
-}
-pub(super) fn snapshot_for(
-    root: &Path,
-    repair: Option<&super::merge_repair::MergeRepair>,
-) -> Result<GitState> {
-    snapshot_inner(root, repair, None)
-}
-pub(super) fn snapshot_inner(
-    root: &Path,
-    repair: Option<&super::merge_repair::MergeRepair>,
-    parent: Option<&str>,
-) -> Result<GitState> {
-    if repair.is_none() && !git(root, &["ls-files", "--unmerged", "-z"])?.is_empty() {
-        return Err(error(
-            "Unresolved Git index entries require reconciliation before checkpoint restore",
-        ));
-    }
+fn verify_operations(root: &Path, allow_merge: bool) -> Result<()> {
     for operation in [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
@@ -76,7 +58,7 @@ pub(super) fn snapshot_inner(
                 operation,
             ],
         )?;
-        if !((repair.is_some() || parent.is_some()) && operation == "MERGE_HEAD")
+        if !(allow_merge && operation == "MERGE_HEAD")
             && Path::new(String::from_utf8_lossy(&location).trim()).exists()
         {
             return Err(error(format!(
@@ -84,6 +66,85 @@ pub(super) fn snapshot_inner(
             )));
         }
     }
+    Ok(())
+}
+/// Detect writes during the full content scan without hashing gigabytes while
+/// holding the session authority. Include index stages, deletions and new files.
+pub(super) fn stamp(root: &Path, allow_merge: bool) -> Result<String> {
+    verify_operations(root, allow_merge)?;
+    let mut bytes = git(root, &["ls-files", "--stage", "-z"])?;
+    for args in [
+        vec!["rev-parse", "HEAD"],
+        vec!["rev-parse", "--symbolic-full-name", "HEAD"],
+    ] {
+        bytes.extend(git(root, &args)?);
+    }
+    let mut paths = names(&git(
+        root,
+        &["ls-files", "-co", "--exclude-standard", "-z"],
+    )?)?;
+    paths.sort();
+    for path in paths {
+        if path.starts_with(".macc/") {
+            continue;
+        }
+        bytes.extend(path.as_bytes());
+        bytes.push(0);
+        file_identity(&root.join(path), &mut bytes)?;
+    }
+    Ok(digest(&bytes))
+}
+pub(super) fn file_identity(path: &Path, bytes: &mut Vec<u8>) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => {
+            bytes.extend(m.len().to_le_bytes());
+            bytes.extend(
+                format!("{:?}", m.modified().map_err(|e| error(e.to_string()))?).as_bytes(),
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                bytes.extend(m.ino().to_le_bytes());
+                bytes.extend(m.ctime().to_le_bytes());
+                bytes.extend(m.ctime_nsec().to_le_bytes());
+                bytes.extend(m.mode().to_le_bytes());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bytes.push(0),
+        Err(e) => return Err(error(e.to_string())),
+    }
+    Ok(())
+}
+
+pub(super) fn snapshot(root: &Path) -> Result<GitState> {
+    snapshot_for(root, None)
+}
+pub(super) fn snapshot_for(
+    root: &Path,
+    repair: Option<&super::merge_repair::MergeRepair>,
+) -> Result<GitState> {
+    snapshot_inner(root, repair, None)
+}
+#[cfg(test)]
+thread_local! {
+    pub(super) static ON_SCAN: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn snapshot_inner(
+    root: &Path,
+    repair: Option<&super::merge_repair::MergeRepair>,
+    parent: Option<&str>,
+) -> Result<GitState> {
+    #[cfg(test)]
+    if let Some(hook) = ON_SCAN.take() {
+        hook();
+    }
+    if repair.is_none() && !git(root, &["ls-files", "--unmerged", "-z"])?.is_empty() {
+        return Err(error(
+            "Unresolved Git index entries require reconciliation before checkpoint restore",
+        ));
+    }
+    verify_operations(root, repair.is_some() || parent.is_some())?;
     let revision = String::from_utf8_lossy(&git(root, &["rev-parse", "HEAD"])?)
         .trim()
         .to_string();
@@ -190,7 +251,7 @@ pub(super) fn changed_paths(root: &Path) -> Result<Vec<String>> {
 }
 pub(super) fn task_sources(root: &Path, task: &str) -> Result<(Value, BTreeMap<String, String>)> {
     let path = root.join("worktree.prd.json");
-    let raw = std::fs::read(&path)
+    let raw = std::fs::read(path)
         .map_err(|e| error(format!("Mandatory worktree.prd.json unavailable: {e}")))?;
     if raw.len() > 1024 * 1024 {
         return Err(error("Task PRD exceeds checkpoint input bound"));
@@ -231,9 +292,30 @@ pub(super) fn task_sources_from(
         "worktree.prd.json".into(),
         digest(prd.to_string().as_bytes()),
     );
+    for rel in reference_names(&prd["tasks"][0]) {
+        let path = reference_path(root, rel)
+            .map_err(|e| error(format!("Checkpoint source {rel}: {e}")))?;
+        let bytes = std::fs::read(path).map_err(|e| error(e.to_string()))?;
+        hashes.insert(rel.to_owned(), digest(&bytes));
+    }
+    Ok((prd, hashes))
+}
+
+pub(super) fn reference_path(root: &Path, rel: &str) -> std::io::Result<std::path::PathBuf> {
+    let source = root.join(rel).canonicalize()?;
+    if !source.starts_with(root.canonicalize()?) {
+        return Err(std::io::Error::other(
+            "Checkpoint source escapes the execution root",
+        ));
+    }
+    Ok(source)
+}
+
+pub(super) fn reference_names(selected: &Value) -> std::collections::BTreeSet<&str> {
+    let mut paths = std::collections::BTreeSet::new();
     // Only explicit source paths are opened; never follow arbitrary PRD prose.
     for key in ["source_refs", "spec_files", "references"] {
-        if let Some(refs) = prd["tasks"][0][key].as_array() {
+        if let Some(refs) = selected[key].as_array() {
             for reference in refs.iter().filter_map(Value::as_str) {
                 let rel = reference
                     .strip_prefix("spec:")
@@ -244,19 +326,11 @@ pub(super) fn task_sources_from(
                 if rel.contains("://") || rel.starts_with("prd:") || rel.starts_with("log:") {
                     continue;
                 }
-                let source = root
-                    .join(rel)
-                    .canonicalize()
-                    .map_err(|e| error(format!("Checkpoint source {rel}: {e}")))?;
-                if !source.starts_with(root.canonicalize().map_err(|e| error(e.to_string()))?) {
-                    return Err(error("Checkpoint source escapes the execution root"));
-                }
-                let bytes = std::fs::read(source).map_err(|e| error(e.to_string()))?;
-                hashes.insert(rel.into(), digest(&bytes));
+                paths.insert(rel);
             }
         }
     }
-    Ok((prd, hashes))
+    paths
 }
 
 pub(super) fn verify_repository(root: &Path, worktree: &Path) -> Result<()> {

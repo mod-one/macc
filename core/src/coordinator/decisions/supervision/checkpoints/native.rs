@@ -4,7 +4,7 @@ use super::*;
 pub(super) fn receipt(
     store: &Store,
     plan: &Plan,
-    task: &str,
+    task: Option<&str>,
     policy: &Policy,
 ) -> crate::Result<Option<Value>> {
     // submit/answer commit the graph and resolution in one SQLite transaction.
@@ -21,16 +21,14 @@ pub(super) fn receipt(
     };
     let publication: Value = decode(&publication)?;
     let d: Decision = decode(&decision)?;
+    let task = task.unwrap_or(&d.request.task_id);
     if d.plan_id != plan.id
         || d.requester_origin != "agent"
         || !matches!(d.request.kind.as_str(), "decision" | "clarification")
         || d.status != "resolved"
         || d != store.decision(&d.id)?
         || !store.decision_applies(plan, &d, task)?
-        || d.request.expires_at.as_ref().is_some_and(|s| {
-            chrono::DateTime::parse_from_rfc3339(s)
-                .map_or(true, |expiry| expiry <= chrono::Utc::now())
-        })
+        || publication::expired(&d)
     {
         return Ok(None);
     }
@@ -117,10 +115,14 @@ mod tests {
         store.project(tmp.path()).unwrap();
         let current = store.plan(&plan.id).unwrap();
         assert_eq!(
-            receipt(&store, &current, "A", &policy).unwrap().unwrap()["decision_version"],
+            receipt(&store, &current, Some("A"), &policy)
+                .unwrap()
+                .unwrap()["decision_version"],
             resolved.version
         );
-        assert!(receipt(&store, &current, "C", &policy).unwrap().is_none());
+        assert!(receipt(&store, &current, Some("C"), &policy)
+            .unwrap()
+            .is_none());
         store
             .revoke(
                 &d.id,
@@ -129,6 +131,8 @@ mod tests {
                 "Withdraw publication authority",
             )
             .unwrap();
-        assert!(receipt(&store, &current, "A", &policy).unwrap().is_none());
+        assert!(receipt(&store, &current, Some("A"), &policy)
+            .unwrap()
+            .is_none());
     }
 }

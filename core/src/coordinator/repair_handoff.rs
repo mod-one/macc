@@ -4,6 +4,8 @@ use crate::{MaccError, Result};
 use std::path::Path;
 
 mod advance;
+pub(crate) mod checkout;
+use checkout::checkout_content;
 mod merge;
 mod overlay;
 pub use advance::Advance;
@@ -14,13 +16,13 @@ pub const CANDIDATE_KEY: &str = "verified_repair_candidate";
 
 pub const RESUME_KEY: &str = "repair_resume";
 
-pub(super) fn git(path: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(path: &Path, args: &[&str]) -> Result<String> {
     let out = crate::git::run_git_output_mapped(path, args, "reconcile retained task work")?;
     if !out.status.success() {
-        return Err(MaccError::Validation(format!(
-            "Retained task reconciliation failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        )));
+        return Err(checkout::failure(
+            &out,
+            "Retained task reconciliation failed",
+        ));
     }
     let text = String::from_utf8(out.stdout).map_err(|e| {
         MaccError::Validation(format!(
@@ -120,6 +122,7 @@ fn reconcile_inner(
         std::time::Duration::ZERO,
         "retained task reconciliation",
     )?;
+    checkout::available(path, branch)?;
     let head = git(path, &["rev-parse", "HEAD"])?;
     if expected_head.is_some_and(|expected| expected != head) {
         return Err(MaccError::Validation(
@@ -177,10 +180,10 @@ fn reconcile_inner(
         Some(0) => return Ok(head),
         Some(1) => {}
         _ => {
-            return Err(MaccError::Validation(format!(
-                "Cannot inspect retained reference ancestry; work preserved at {backup}: {}",
-                String::from_utf8_lossy(&reference_present.stderr)
-            )))
+            return Err(checkout::failure(
+                &reference_present,
+                &format!("Cannot inspect retained reference ancestry; work preserved at {backup}"),
+            ))
         }
     }
     let merged = merge_tree(path, &snapshot, &target, &backup)?;
@@ -193,6 +196,12 @@ fn reconcile_inner(
             &["merge-base", "--is-ancestor", &head, &target],
             "inspect repair ancestry",
         )?;
+        if !matches!(ancestor.status.code(), Some(0 | 1)) {
+            return Err(checkout::failure(
+                &ancestor,
+                "Cannot inspect repair ancestry",
+            ));
+        }
         if ancestor.status.success() {
             target.clone()
         } else {
@@ -225,81 +234,50 @@ fn reconcile_inner(
             ],
         )?
     };
+    // Keep staging independent of unfinished worker edits, including partial staging.
+    let merged_index = merge_tree(path, &index, &target, &backup)?;
+    let mut _checkpoint_guard = None;
     checkout_content(path, &tree, &merged, &head, &backup, || {
+        if git(path, &["write-tree"])? != index_tree {
+            return Err(MaccError::Validation(
+                "Worker index changed before checkout".into(),
+            ));
+        }
+        if task.task_runtime.extra.contains_key("decision_wait")
+            || super::phase_diagnostics::context_refresh_blocked(task)
+        {
+            _checkpoint_guard = crate::session_store::checkpoints::recovery::handoff::prepare(
+                root,
+                task,
+                &base,
+                &tree,
+                &index_tree,
+                &merged_index,
+                &merged,
+            )?;
+        }
         before_checkout(&base)
     })?;
     // Once the new HEAD is visible to replay, its checkout and index must be ready.
-    git(path, &["read-tree", &base])?;
+    if git(path, &["write-tree"])? != index_tree
+        || git(path, &["branch", "--show-current"])? != branch
+        || git(path, &["rev-parse", "HEAD"])? != head
+    {
+        return Err(MaccError::Validation(format!(
+            "Worker index or content changed during checkout. Work preserved at {backup}"
+        )));
+    }
+    git(path, &["read-tree", &merged_index])?;
+    if crate::git::worktree_content_tree(path)? != merged {
+        return Err(MaccError::Validation(format!(
+            "Reconciled content changed. Work preserved at {backup}"
+        )));
+    }
     git(
         path,
         &["update-ref", &format!("refs/heads/{branch}"), &base, &head],
     )?;
     Ok(base)
-}
-
-fn checkout_content(
-    path: &Path,
-    tree: &str,
-    merged: &str,
-    head: &str,
-    backup: &str,
-    before_checkout: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    // Ignored local files are not in the snapshot; never overwrite one with a repair.
-    let ignored = git(
-        path,
-        &[
-            "ls-files",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-            "-z",
-        ],
-    )?;
-    let changed = git(
-        path,
-        &["diff", "--name-only", "--no-renames", "-z", tree, merged],
-    )?;
-    if ignored.split('\0').filter(|p| !p.is_empty()).any(|p| {
-        changed
-            .split('\0')
-            .filter(|p| !p.is_empty())
-            .any(|c| c == p || c.starts_with(&format!("{p}/")) || p.starts_with(&format!("{c}/")))
-    }) {
-        return Err(MaccError::Validation(format!(
-            "Repair overlaps ignored local files; work preserved at {backup}"
-        )));
-    }
-    if git(path, &["rev-parse", "HEAD"])? != head
-        || crate::git::worktree_content_tree(path)? != tree
-    {
-        return Err(MaccError::Validation(format!(
-            "Worker changed during reconciliation; work preserved at {backup}"
-        )));
-    }
-    // Two-tree checkout through a private index preserves untracked additions in
-    // the snapshot. Git refuses changed files; no reset/clean or forced checkout.
-    let scratch = path.join(".macc/repair-checkout-index");
-    let env_path = scratch.to_string_lossy();
-    let env = [("GIT_INDEX_FILE", env_path.as_ref())];
-    let apply = |args: &[&str]| -> Result<()> {
-        let out =
-            crate::git::run_git_output_with_env(path, args, &env, "apply reconciled task content")?;
-        if !out.status.success() {
-            return Err(MaccError::Validation(format!(
-                "Task reconciliation checkout refused; original work pinned at {backup}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            )));
-        }
-        Ok(())
-    };
-    // Publish any restart data while the original candidate is still intact.
-    before_checkout()?;
-    let applied = apply(&["read-tree", tree])
-        .and_then(|_| apply(&["update-index", "--refresh"]))
-        .and_then(|_| apply(&["read-tree", "-m", "-u", tree, merged]));
-    let _ = std::fs::remove_file(&scratch);
-    applied
 }
 
 /// Commits are dated by HEAD so equal input layers reuse their recovery refs.
@@ -351,17 +329,16 @@ fn backup_commit(
         "preserve retained task work",
     )?;
     if !out.status.success() {
-        return Err(MaccError::Validation(format!(
-            "Retained task reconciliation failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        )));
+        return Err(checkout::failure(
+            &out,
+            "Retained task reconciliation failed",
+        ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().into())
 }
 
-/// Everything a reconciliation attempt depends on: reference tip, worker
-/// HEAD, full worktree content and index. Equal inputs mean an earlier
-/// failure would repeat exactly, so it must not be retried automatically.
+/// Fingerprint durable merge inputs only. Temporary checkout failures
+/// are never memoized against a content fingerprint.
 pub(crate) fn reconcile_inputs(root: &Path, task: &Task, reference: &str) -> Option<String> {
     let path = Path::new(task.worktree_path()?);
     let target = git(
@@ -382,6 +359,9 @@ fn merge_tree(path: &Path, local: &str, target: &str, backup: &str) -> Result<St
         "merge retained task with repair",
     )?;
     if !out.status.success() {
+        if out.status.code() != Some(1) {
+            return Err(checkout::failure(&out, "Could not compute retained merge"));
+        }
         return Err(MaccError::Validation(format!(
             "Repair conflicts with retained task; worker unchanged, original work at {backup}. Resolve the three-way conflict before unblocking: {} {}",
             String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))));

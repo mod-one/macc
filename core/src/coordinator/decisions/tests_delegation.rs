@@ -79,14 +79,14 @@ fn inherited_stale_context_is_not_a_dependents_own_invocation_recovery() {
         .extra
         .insert("decision_wait".into(), serde_json::json!("context_refresh"));
     save(root, &registry);
-    for _ in 0..2 {
-        sync(root, &root.join("prd.json"), &mut registry).unwrap();
+    for pass in 0..2 {
+        let changes = sync_with_blocks(root, &root.join("prd.json"), &mut registry).unwrap();
         let child = registry.find_task("C").unwrap();
-        assert_eq!(
-            child.state, "blocked",
-            "only dependency reconciliation may release this block"
-        );
-        assert_eq!(child.task_runtime.last_error_code.as_deref(), Some("E905"));
+        // Only dependency reconciliation may release this stale block.
+        assert_eq!(changes.contains(&child.id), pass == 0);
+        assert_eq!(child.state, "todo");
+        assert!(child.task_runtime.last_error_code.is_none());
+        assert!(!child.task_runtime.extra.contains_key("decision_wait"));
         assert!(!child
             .task_runtime
             .extra

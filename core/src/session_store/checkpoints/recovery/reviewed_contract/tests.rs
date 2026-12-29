@@ -49,7 +49,44 @@ impl Fixture {
         scope: dm::InstructionScope,
         future: bool,
     ) -> Self {
-        let (root, id, _) = super::super::tests::setup();
+        Self::with_source(instruction, ask_before_finish, scope, future, None)
+    }
+
+    fn with_source(
+        instruction: bool,
+        ask_before_finish: bool,
+        scope: dm::InstructionScope,
+        future: bool,
+        owner: Option<&dm::OwnerQuestion>,
+    ) -> Self {
+        Self::with_candidate(
+            instruction,
+            ask_before_finish,
+            scope,
+            future,
+            owner,
+            |_| {},
+            |_, _| {},
+        )
+    }
+
+    fn with_candidate(
+        instruction: bool,
+        ask_before_finish: bool,
+        scope: dm::InstructionScope,
+        future: bool,
+        owner: Option<&dm::OwnerQuestion>,
+        edit_graph: impl FnOnce(&mut Value),
+        candidate: impl FnOnce(&Path, &Path),
+    ) -> Self {
+        let phase = if owner.is_some() { "dev" } else { "fix" };
+        let (root, id, _) = super::super::tests::setup_with_prd(|graph| {
+            edit_graph(graph);
+            if owner.is_some() {
+                graph["tasks"][0]["device_phase"] =
+                    json!({"mode":"session","platform":"android","covers":["B"]});
+            }
+        });
         let paths = crate::ProjectPaths::from_root(root.path());
         let mut config = crate::load_canonical_config(&paths.config_path).unwrap();
         let cfg = config
@@ -85,6 +122,7 @@ impl Fixture {
         let preview = reconcile(root.path(), &id, None).unwrap();
         reconcile(root.path(), &id, preview["current_sha256"].as_str()).unwrap();
         let worker = root.path().join(".macc/worktree/worker-01");
+        candidate(root.path(), &worker);
         let spec = json!({"id":"future-tool","performer":{"command":"fake","session":{"enabled":true,"scope":"task_role_tool","create":{"command":"fake","args":["new","{session_id}"]}}}});
         let request = ContextRequest {
             identity: crate::coordinator::session_identity::identity(
@@ -100,7 +138,7 @@ impl Fixture {
                 },
             )
             .unwrap(),
-            phase: "fix".into(),
+            phase: phase.into(),
         };
         let prepared = prepare(root.path(), &request).unwrap();
         let lease = if ask_before_finish {
@@ -155,7 +193,7 @@ impl Fixture {
             root.path(),
             &FinishRequest {
                 key: lease.key.clone(),
-                phase: "fix".into(),
+                phase: phase.into(),
                 result: "interrupted".into(),
                 acknowledged: ask_before_finish,
             },
@@ -181,9 +219,16 @@ impl Fixture {
                 .unwrap();
             assert_eq!(status, "available");
         }
+        // The stopped run is part of the task revision seen by the supervisor.
+        snapshot
+            .registry
+            .extra
+            .insert("decision_plan_id".into(), json!(plan.id));
         let task = &mut snapshot.registry.tasks[0];
+        task.task_runtime.run_id = Some("stopped".into());
+        task.task_runtime.coordinator_epoch = Some(7);
         task.tool = Some("future-tool".into());
-        task.task_runtime.current_phase = Some("fix".into());
+        task.task_runtime.current_phase = Some(phase.into());
         if instruction {
             task.task_runtime.set_last_error_details(
                 "E904",
@@ -208,11 +253,28 @@ impl Fixture {
                 .extra
                 .contains_key("decision_wait"));
         } else {
-            let d = pending.unwrap_or_else(|| store.submit(&plan, serde_json::from_value(json!({
+            let d = if let Some(q) = owner {
+                let rt = &mut task.task_runtime;
+                rt.set_last_error_details("E902", "performer", "Acceptance incomplete");
+                rt.completion_kind = Some("error_with_changes".into());
+                rt.current_phase = None;
+                rt.claim_id = Some("retained-dev".into());
+                let mut binding = checkpoint.decision_context.clone().unwrap();
+                binding["attempt_id"] = json!("retained-dev");
+                binding["phase"] = json!(phase);
+                rt.extra.insert("decision_context".into(), binding);
+                q.submit(
+                    root.path(),
+                    &dm::digest(&dm::task_contract(&plan.graph["tasks"][0])),
+                )
+                .unwrap()
+            } else {
+                pending.unwrap_or_else(|| store.submit(&plan, serde_json::from_value(json!({
             "idempotency_key":"retained-contract", "task_id":"A","risk":"high", "kind":"decision",
             "question":"Which implementation contract should be used?", "investigated":["Read the retained correction"],
             "recommendation":"Retain work while reconciling its contract"
-        })).unwrap(), "worker", "agent", &p).unwrap());
+        })).unwrap(), "worker", "agent", &p).unwrap())
+            };
             store
             .answer_details(
                 &d.id,
@@ -228,10 +290,12 @@ impl Fixture {
                 &p,
             )
             .unwrap();
-            dm::pending_for_task(root.path(), "A")
-                .unwrap()
-                .unwrap()
-                .apply(&mut task.task_runtime);
+            if owner.is_none() {
+                dm::pending_for_task(root.path(), "A")
+                    .unwrap()
+                    .unwrap()
+                    .apply(&mut task.task_runtime);
+            }
             storage.save_snapshot(&snapshot).unwrap();
         }
         let response = store
@@ -266,14 +330,35 @@ impl Fixture {
         let response = &self.response;
         let plan = &self.plan;
         let proposal = dm::SupervisorResponseProposal {
-            classification: None, verification: None,
-            acknowledgement:response.digest.clone(),interpretation:"Revised notes retain qualification obligations".into(),
-            action:dm::SupervisorResponseAction::Replan, configuration:None,deferred_verifications:vec![],clarification:None,
-            patch:Some(dm::Patch {plan_id:plan.id.clone(),base_graph_version:plan.graph_version,idempotency_key:response.job.id.clone(),
-                reason:"Reviewed correction contract".into(),decision_refs:vec![],metadata_changes:Default::default(),
-                operations:vec![dm::Operation::UpdateTask {task_id:"A".into(),changes:std::collections::BTreeMap::from([
-                    ("notes".into(),json!("Use the current setup, keep supported-environment validation outstanding"))
-                ])}]}),
+            classification: None,
+            verification: None,
+            acknowledgement: response.digest.clone(),
+            interpretation: "Revised notes retain qualification obligations".into(),
+            action: dm::SupervisorResponseAction::Replan,
+            configuration: None,
+            deferred_verifications: vec![],
+            clarification: None,
+            patch: Some(dm::Patch {
+                plan_id: plan.id.clone(),
+                base_graph_version: plan.graph_version,
+                idempotency_key: response.job.id.clone(),
+                reason: "Reviewed correction contract".into(),
+                decision_refs: vec![],
+                metadata_changes: Default::default(),
+                operations: vec![dm::Operation::UpdateTask {
+                    task_id: "A".into(),
+                    changes: std::collections::BTreeMap::from([
+                        if response.job.original.is_owner_question() {
+                            (
+                                "acceptance_criteria".into(),
+                                json!([{"id":"AC1","text":"Validate"},"Verify retention and sender veto"]),
+                            )
+                        } else {
+                            ("notes".into(),json!("Use the current setup, keep supported-environment validation outstanding"))
+                        },
+                    ]),
+                }],
+            }),
         };
         self.store
             .complete_supervisor_response(&response.job.id, "supervisor", &proposal)
@@ -623,6 +708,7 @@ fn newer_contract_is_not_covered_by_an_old_supervisor_approval() {
 #[test]
 fn authorized_contract_does_not_accept_post_checkpoint_worker_edits() {
     let mut fixture = Fixture::new();
+    let stopped = fixture.storage().load_snapshot().unwrap();
     fixture.approve();
     std::fs::write(fixture.worker.join("evidence.txt"), "later operator edit").unwrap();
     let rows = fixture.rows();
@@ -651,6 +737,63 @@ fn authorized_contract_does_not_accept_post_checkpoint_worker_edits() {
         .as_deref()
         .unwrap()
         .contains("Contract revision authorized: true"));
+    let db = fixture.storage();
+    db.upsert_coordinator_run(&crate::coordinator_storage::CoordinatorRun {
+        run_id: "stopped".into(),
+        epoch: 7,
+        pid: 1,
+        hostname: "test".into(),
+        started_at: "2026-12-01T10:00:00Z".into(),
+        last_tick_at: None,
+        stopped_at: Some("2026-12-01T11:00:00Z".into()),
+        status: "blocked".into(),
+        version: "test".into(),
+        stop_reason: Some("Original stop".into()),
+    })
+    .unwrap();
+    let paths = crate::ProjectPaths::from_root(fixture.root.path());
+    let blocker = |registry: &crate::coordinator::model::TaskRegistry| {
+        crate::service::run_summary::load_project_run_summary(&paths, &db, registry)
+            .unwrap()
+            .unwrap()
+            .resume_blocker
+    };
+    // B has not been synchronized yet. It must still be able to launch.
+    let displayed = blocker(&stopped.registry).unwrap();
+    assert_eq!(displayed.job_id, response.id);
+    assert_eq!(displayed.impact, dm::ResumeImpact::Worker);
+    assert!(displayed.needs_review);
+    let mut other = stopped.registry.clone();
+    other
+        .extra
+        .insert("decision_plan_id".into(), json!("other-plan"));
+    assert!(blocker(&other).is_none());
+    for field in ["run", "epoch", "claim"] {
+        let mut other = stopped.registry.clone();
+        let rt = &mut other.tasks[0].task_runtime;
+        match field {
+            "run" => rt.run_id = Some("later".into()),
+            "epoch" => rt.coordinator_epoch = Some(8),
+            _ => rt.claim_id = Some("new-attempt".into()),
+        }
+        assert!(blocker(&other).is_none(), "{field}");
+    }
+    dm::check_applied_response_launch(fixture.root.path()).unwrap();
+    // Once B is delivered only A remains. Preserve the typed review prompt.
+    let mut snapshot = fixture.storage().load_snapshot().unwrap();
+    snapshot
+        .registry
+        .tasks
+        .push(crate::coordinator::model::Task {
+            id: "B".into(),
+            state: "merged".into(),
+            ..Default::default()
+        });
+    fixture.storage().save_snapshot(&snapshot).unwrap();
+    assert_eq!(
+        blocker(&snapshot.registry).unwrap().impact,
+        dm::ResumeImpact::Coordinator
+    );
     assert!(matches!(
         dm::check_supervised_resume(fixture.root.path(), &fixture.plan.id),
         Err(crate::MaccError::CheckpointWorktreeReview { .. })
@@ -664,4 +807,91 @@ fn authorized_contract_does_not_accept_post_checkpoint_worker_edits() {
         std::fs::read_to_string(fixture.worker.join("evidence.txt")).unwrap(),
         "later operator edit"
     );
+}
+
+#[path = "restart_tests.rs"]
+mod restart_tests;
+
+fn keep_question() -> dm::OwnerQuestion {
+    dm::OwnerQuestion {
+        task_id: "A".into(),
+        topic: "keep".into(),
+        question: "Who may keep a message?".into(),
+        context: "Retention scope missing".into(),
+        investigated: vec!["Read the contract".into()],
+        recommendation: "Confirm participant scope".into(),
+    }
+}
+
+#[test]
+fn applied_owner_replan_recovers_stopped_device_dev_and_keeps_all_evidence() {
+    let question = keep_question();
+    let mut f = Fixture::with_source(
+        false,
+        false,
+        dm::InstructionScope::Task,
+        false,
+        Some(&question),
+    );
+    let before = git_state::snapshot(&f.worker).unwrap();
+    f.propose_replan();
+    f.approve();
+    let root = f.root.path();
+    dm::check_supervised_resume(root, &f.plan.id).unwrap();
+    let plan = f.store.plan(&f.plan.id).unwrap();
+    let mut snapshot = f.storage().load_snapshot().unwrap();
+    let task = snapshot.registry.find_task("A").unwrap();
+    let answer = f.store.retained_owner_answer(&plan, task).unwrap().unwrap();
+    let mut foreign = task.clone();
+    foreign.task_runtime.claim_id = Some("new-attempt".into());
+    assert!(f
+        .store
+        .retained_owner_answer(&plan, &foreign)
+        .unwrap()
+        .is_none());
+    let current = dm::digest(&dm::task_contract(&plan.graph["tasks"][0]));
+    assert_eq!(question.submit(root, &current).unwrap().id, answer.id);
+    assert!(dm::pending_for_task(root, "A").unwrap().is_none());
+    dm::sync(root, &root.join("prd.json"), &mut snapshot.registry).unwrap();
+    let task = snapshot.registry.find_task("A").unwrap();
+    assert_eq!(task.state, "todo", "{:?}", task.task_runtime);
+    assert_eq!(task.current_phase(), "dev");
+    assert_eq!(task.worktree_path(), f.worker.to_str());
+    assert_eq!(
+        before.digest,
+        git_state::snapshot(&f.worker).unwrap().digest
+    );
+    let (db, a) = db::active(root).unwrap();
+    let current = latest(&db, &a.project_id, "A", "performer")
+        .unwrap()
+        .unwrap();
+    assert_ne!(current.id, f.checkpoint.id);
+    assert_eq!(
+        current.reason,
+        "reviewed_supervisor_contract_reconciliation"
+    );
+    assert_eq!(current.phase, "dev");
+    // The following dispatch checks generated-file ownership again.
+    crate::coordinator::helpers::write_worktree_prd_for_task(
+        &root.join("prd.json"),
+        "A",
+        &f.worker,
+    )
+    .unwrap();
+    super::super::super::verify_launch(root, "A", "dev", &f.worker).unwrap();
+    let (prd, hashes) = git_state::task_sources(&f.worker, "A").unwrap();
+    assert_eq!(current.source_hashes, hashes);
+    assert_eq!(prd["android_validation"], true);
+    assert_eq!(
+        prd["validation_contracts"]["A"]["acceptance_criteria"][1],
+        "Verify retention and sender veto"
+    );
+    assert_eq!(
+        prd["validation_contracts"]["B"]["acceptance_criteria"][0],
+        "Isolated"
+    );
+    f.storage().save_snapshot(&snapshot).unwrap();
+    let rows = f.rows();
+    dm::sync(root, &root.join("prd.json"), &mut snapshot.registry).unwrap();
+    assert_eq!(f.rows(), rows);
 }

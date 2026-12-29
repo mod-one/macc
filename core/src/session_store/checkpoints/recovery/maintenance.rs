@@ -33,6 +33,13 @@ pub(super) fn delivered(task: &crate::coordinator::model::Task) -> bool {
     matches!(task.state.as_str(), "merged" | "done")
 }
 
+pub(super) fn ensure_undelivered(task: &crate::coordinator::model::Task) -> Result<()> {
+    if delivered(task) {
+        return Err(error("Checkpoint recovery cannot reopen a delivered task"));
+    }
+    Ok(())
+}
+
 pub fn maintain(root: &Path) -> Result<usize> {
     if !root.join(".macc/memory.db").exists()
         || !authority(root)?.is_some_and(|a| a.mode == "sqlite")

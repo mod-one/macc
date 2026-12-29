@@ -18,10 +18,19 @@ fn git(root: &Path, args: &[&str]) {
 }
 
 pub(crate) fn setup() -> (tempfile::TempDir, String, ContextRequest) {
+    setup_with_prd(|_| {})
+}
+
+pub(super) fn setup_with_prd(
+    edit: impl FnOnce(&mut Value),
+) -> (tempfile::TempDir, String, ContextRequest) {
     let tmp = super::super::tests::fixture();
     let root = tmp.path();
     let prd = root.join("prd.json");
-    std::fs::copy(root.join("worktree.prd.json"), &prd).unwrap();
+    let mut graph: Value =
+        serde_json::from_slice(&std::fs::read(root.join("worktree.prd.json")).unwrap()).unwrap();
+    edit(&mut graph);
+    std::fs::write(&prd, graph.to_string()).unwrap();
     git(root, &["add", "prd.json"]);
     git(root, &["commit", "-qm", "Initial PRD"]);
     crate::save_canonical_config(
@@ -60,7 +69,7 @@ pub(crate) fn setup() -> (tempfile::TempDir, String, ContextRequest) {
     (tmp, prepared.checkpoint_id.unwrap(), request)
 }
 
-fn request_for(root: &Path, worker: &Path) -> ContextRequest {
+pub(super) fn request_for(root: &Path, worker: &Path) -> ContextRequest {
     phase_request(root, worker, "dev")
 }
 fn phase_request(root: &Path, worker: &Path, phase: &str) -> ContextRequest {

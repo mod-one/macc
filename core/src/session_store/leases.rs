@@ -96,23 +96,40 @@ pub(crate) fn worktree_leased(root: &Path, worktree: &str) -> Result<bool> {
         return Ok(false);
     }
     let (db, _) = db::readonly(root)?;
-    Ok(blocking_lease(&db, worktree)?.is_some())
+    Ok(
+        checkpoints::reservation::worker_busy(root, Path::new(worktree))?
+            || blocking_lease(&db, worktree, None)?.is_some(),
+    )
 }
 
 /// Read-only checkpoint checks ignore only leases eligible for native recovery.
 /// A live process, PID reuse or a dead owner before expiry still excludes takeover.
 pub(super) fn checkpoint_idle(db: &rusqlite::Connection, worktree: &str) -> Result<()> {
-    if let Some((pid, expires)) = blocking_lease(db, worktree)? {
+    capture_idle(db, worktree, None)
+}
+
+pub(super) fn capture_idle(
+    db: &rusqlite::Connection,
+    worktree: &str,
+    task: Option<&str>,
+) -> Result<()> {
+    if let Some((pid, expires)) = blocking_lease(db, worktree, task)? {
         return Err(error(format!("{} Checkpoint requires an idle retained worktree; active lease exists (owner pid={pid}, expires_at={expires}); stop the verified owner or wait for dead-owner expiry before recovery", crate::prd_queue::reporting::RESOURCE_WAIT)));
     }
     Ok(())
 }
 
-fn blocking_lease(db: &rusqlite::Connection, worktree: &str) -> Result<Option<(i64, i64)>> {
+fn blocking_lease(
+    db: &rusqlite::Connection,
+    worktree: &str,
+    task: Option<&str>,
+) -> Result<Option<(i64, i64)>> {
     let mut query = sql(db.prepare(
-        "SELECT owner_process_id,expires_at FROM session_leases WHERE owner_worktree_id=?1",
+        "SELECT owner_process_id,expires_at FROM session_leases l
+         JOIN logical_sessions s ON s.id=l.logical_session_id
+         WHERE l.owner_worktree_id=?1 OR s.task_id=?2",
     ))?;
-    let rows = sql(query.query_map([worktree], |r| {
+    let rows = sql(query.query_map(params![worktree, task], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
     }))?;
     for row in rows {
@@ -127,6 +144,7 @@ pub fn acquire(root: &Path, request: &AcquireRequest) -> Result<LeaseGrant> {
     let _guard = super::authority_lock::checkpoint_lock(root, "session-acquire")?;
     let (mut db, a) = db::active(root)?;
     validate_import_identity(root, &request.identity)?;
+    checkpoints::reservation::check_identity(root, &request.identity)?;
     if request.generate_provider_id {
         let create = &request.identity["execution_config"]["performer"]["session"]["create"];
         if create["command"].as_str().is_none_or(|s| s.is_empty()) || !create["args"].is_array() {

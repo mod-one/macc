@@ -78,7 +78,8 @@ fn published_sources(
         (before, &transition.before_graph),
         (after, &transition.after_graph),
     ] {
-        let expected = projected(graph, &checkpoint.task_id)?;
+        let expected =
+            crate::coordinator::helpers::project_task_contract(graph, &checkpoint.task_id)?;
         let (task, hashes) = git_state::task_sources_from(
             Path::new(&checkpoint.worktree),
             &checkpoint.task_id,
@@ -98,21 +99,6 @@ fn published_sources(
         )));
     }
     Ok(Some(transition.receipt))
-}
-
-fn projected(graph: &Value, id: &str) -> Result<Value> {
-    let task = graph["tasks"]
-        .as_array()
-        .and_then(|tasks| tasks.iter().find(|t| t["id"] == id))
-        .ok_or_else(|| error("Reviewed checkpoint task is missing from its historical graph"))?;
-    let typed: crate::coordinator::model::PrdTaskInput =
-        serde_json::from_value(task.clone()).map_err(|e| error(e.to_string()))?;
-    Ok(json!({
-        "source_repositories":graph.get("source_repositories").cloned().unwrap_or_else(|| json!({})),
-        "integration_policy":graph.get("integration_policy").cloned().unwrap_or_else(|| json!({})),
-        "global_constraints":graph.get("global_constraints").cloned().unwrap_or_else(|| json!([])),
-        "lot":graph.get("lot").cloned().unwrap_or(Value::Null),"tasks":[typed]
-    }))
 }
 
 #[cfg(test)]

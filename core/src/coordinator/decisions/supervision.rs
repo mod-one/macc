@@ -9,13 +9,15 @@ mod checkpoints;
 mod diagnosis;
 pub(crate) use checkpoints::reviewed_checkpoint_transition;
 mod instruction_wait;
+mod owner_resume;
 mod processing;
 mod proposals;
 mod recovery;
 mod resume;
+pub(crate) use resume::stop_blocker;
 pub use resume::{
     check_applied_response_launch, check_supervised_resume, refresh_supervised_resume,
-    ResponseResume,
+    ResponseResume, ResumeBlocker, ResumeImpact,
 };
 #[cfg(test)]
 mod tests;
@@ -211,10 +213,25 @@ pub(super) fn enqueue(
 
 impl Store {
     pub fn supervisor_responses(&self) -> crate::Result<Vec<SupervisedResponse>> {
+        self.response_jobs(None, false)
+    }
+
+    fn response_jobs(
+        &self,
+        plan: Option<&str>,
+        blocked_only: bool,
+    ) -> crate::Result<Vec<SupervisedResponse>> {
         let mut stmt = sql(self.db.prepare(
-            "SELECT value FROM metadata WHERE key LIKE 'supervisor-response:%' ORDER BY rowid",
+            "SELECT value FROM metadata AS m WHERE key LIKE 'supervisor-response:%'
+             AND (?1 IS NULL OR json_extract(m.value,'$.plan_id')=?1)
+             AND (NOT ?2 OR EXISTS (
+                 SELECT 1 FROM json_each(m.value,'$.resume') AS r
+                 WHERE json_extract(r.value,'$.blocks_launch')=1
+             )) ORDER BY m.rowid",
         ))?;
-        let rows = sql(stmt.query_map([], |r| r.get::<_, String>(0)))?;
+        let rows = sql(stmt.query_map(rusqlite::params![plan, blocked_only], |r| {
+            r.get::<_, String>(0)
+        }))?;
         rows.map(|r| decode(&sql(r)?)).collect()
     }
     fn supervised_response(&self, id: &str) -> crate::Result<SupervisedResponse> {

@@ -102,7 +102,18 @@ pub(super) fn validate(
     if previous.source_hashes != c.source_hashes && !fresh_review {
         reasons.push("mandatory PRD or specification sources changed");
     }
-    if !git_state::descends_from(Path::new(&c.worktree), &previous.source_revision) {
+    // A verified, not-yet-consumed handoff is an exact checkout. A
+    // descendant alone is insufficient until a new invocation starts.
+    if previous.reason == recovery::handoff::VERIFIED {
+        if previous.source_revision != c.source_revision
+            || previous.worktree != c.worktree
+            || previous.branch != c.branch
+            || previous.worktree_dirty_digest != c.worktree_dirty_digest
+            || previous.worktree_content_digest != c.worktree_content_digest
+        {
+            reasons.push("the verified Git handoff changed before dispatch");
+        }
+    } else if !git_state::descends_from(Path::new(&c.worktree), &previous.source_revision) {
         reasons.push("current Git HEAD does not descend from the checkpoint revision");
     }
 
@@ -119,6 +130,7 @@ pub(crate) fn verify_launch(root: &Path, task: &str, phase: &str, worker: &Path)
         return Ok(());
     }
     let _guard = super::authority_lock::checkpoint_lock(root, "checkpoint-launch")?;
+    reservation::check(root, task, worker)?;
     let (db, a) = db::active(root)?;
     if !ready(&db)? {
         return Ok(());

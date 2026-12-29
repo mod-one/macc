@@ -1,7 +1,10 @@
 //! Reviewed recovery of checkpoint/dispatch context drift. No provider-specific behavior.
 mod active;
+pub(crate) mod handoff;
 mod infrastructure;
+mod inspection;
 pub use infrastructure::{authority_timeout, merge_checkpoint_failure};
+pub(crate) use inspection::retry_inputs;
 mod assignment;
 pub(crate) use assignment::retry_worker;
 pub use assignment::{guard_fresh_retry, prelaunch_block, queued_prelaunch, recover_prelaunch};
@@ -51,6 +54,7 @@ pub(crate) fn idle_worktrees(
     let guard = lock(root)?;
     let (db, _) = db::active(root)?;
     for worktree in worktrees {
+        reservation::check_worker(root, worktree)?;
         super::lifecycle::idle(&db, &worktree.to_string_lossy())?;
     }
     Ok(Some(guard))
@@ -62,7 +66,8 @@ pub fn reconcile(root: &Path, id: &str, expected: Option<&str>) -> Result<Value>
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ReconcileMode {
+enum ReconcileMode<'a> {
+    Integrated(&'a str),
     Operator,
     Automatic,
     AuthorizedContract,
@@ -72,22 +77,14 @@ fn reconcile_mode(
     root: &Path,
     id: &str,
     expected: Option<&str>,
-    mode: ReconcileMode,
+    mode: ReconcileMode<'_>,
 ) -> Result<Value> {
-    let _guard = lock(root)?;
-    let (mut db, a) = db::active(root)?;
-    let previous = load(&db, id)?;
-    if previous.project_id != a.project_id {
-        return Err(error("Foreign checkpoint"));
-    }
-    let latest = latest(&db, &a.project_id, &previous.task_id, &previous.role)?;
-    if latest.as_ref().is_some_and(|c| c.id != id) {
-        return Err(error(format!(
-            "{CODE}: checkpoint superseded; preview `macc session-store reconcile {}`",
-            latest.unwrap().id
-        )));
-    }
-    super::lifecycle::idle(&db, &previous.worktree)?;
+    let inspection::Inspection {
+        previous,
+        context,
+        reviewed,
+        pending,
+    } = inspection::scan(root, id, expected.is_some(), mode)?;
     let context::Context {
         mut current,
         detached_worker,
@@ -95,30 +92,39 @@ fn reconcile_mode(
         binding,
         materialization_required,
         published_task,
-    } = context::resolve(root, &previous)?;
-    super::lifecycle::idle(&db, &current.worktree)?;
-    let reviewed = if mode == ReconcileMode::AuthorizedContract {
-        if previous.worktree_dirty_digest != current.worktree_dirty_digest
-            || previous.worktree_content_digest != current.worktree_content_digest
-        {
-            return Err(error("Retained worker bytes changed; preview and confirm the exact diff before contract reconciliation"));
+    } = context;
+    let automatic = matches!(
+        mode,
+        ReconcileMode::Automatic | ReconcileMode::Integrated(_)
+    );
+    // Recheck the exact receipt against the fresh scan with the task and
+    // checkout reserved. Ancestor status alone cannot authorize a new HEAD.
+    let mut handoff_sha = None;
+    if let ReconcileMode::Integrated(expected_receipt) = mode {
+        let proof = handoff::verify(root, id, &json!(previous), &json!(current), false)?;
+        let handoff::Progress::Integrated(proof) = proof else {
+            return Err(error(format!(
+                "{CODE}: Git handoff no longer matches the checkout"
+            )));
+        };
+        if proof.sha256 != expected_receipt {
+            return Err(error(format!(
+                "{CODE}: Git handoff changed during checkpoint recovery"
+            )));
         }
-        Some(
-            reviewed_contract::authorization(root, &previous, &current)?.ok_or_else(|| {
-                error(
-                    "Reviewed checkpoint contract authorization changed; no reconciliation applied",
-                )
-            })?,
-        )
-    } else {
-        None
-    };
-    let automatic = mode == ReconcileMode::Automatic;
+        current.validation["git_handoff"] = json!(proof);
+        handoff_sha = Some(expected_receipt);
+    }
+    if let Some(receipt) = &reviewed {
+        current.validation["contract_receipt_sha256"] =
+            json!(digest(receipt.to_string().as_bytes()));
+    }
     let native_decision = reviewed
         .as_ref()
         .is_some_and(|r| r["authority"] == "native_decision");
     current.id = uuid::Uuid::new_v4().to_string();
     current.reason = match mode {
+        ReconcileMode::Integrated(_) => handoff::VERIFIED,
         ReconcileMode::Automatic => "automatic_context_reconciliation",
         ReconcileMode::Operator => "operator_reconciliation",
         ReconcileMode::AuthorizedContract if native_decision => {
@@ -128,7 +134,7 @@ fn reconcile_mode(
     }
     .into();
     current.blocking_issues.push(match mode {
-        ReconcileMode::Automatic => "Execution context aligned without changing requirements; all criteria and existing objections require revalidation",
+        ReconcileMode::Automatic | ReconcileMode::Integrated(_) => "Execution context aligned without changing requirements; all criteria and existing objections require revalidation",
         ReconcileMode::Operator => "Operator accepted current sources; all criteria and existing objections require revalidation",
         ReconcileMode::AuthorizedContract => "Exact authorized plan revision reconciled; retained work is not accepted and still requires qualification under the revised contract",
     }.into());
@@ -167,6 +173,7 @@ fn reconcile_mode(
             .to_string()
             .as_bytes(),
     );
+    let (guard, mut db) = pending.publication(root, id, reviewed.as_ref())?;
     let validation_state: String = sql(db.query_row(
         "SELECT validation_state FROM task_checkpoints WHERE id=?1",
         [id],
@@ -184,6 +191,7 @@ fn reconcile_mode(
     let diagnostic = json!({"detached_worker":detached_worker,"code":CODE,"task_id":previous.task_id,"checkpoint_id":id,"previous_worktree":previous.worktree,"execution_worktree":current.worktree,"previous_source_hashes":previous.source_hashes,"current_source_hashes":current.source_hashes,"requires_contract_review":requires_review,"needs_context_update":needs_context_update,"materialization_required":materialization_required,"changed_fields":super::dispatch::changed_fields(&previous,&current),"changed_task_fields":changed_fields(&previous.mandatory_task,&current.mandatory_task),
         "published_contract":published_task.as_ref().map(|published| json!({"worker_assigned":false,"differs_from_worker_prd":published["tasks"][0]!=current.mandatory_task["tasks"][0],"changed_task_fields":changed_fields(&current.mandatory_task,published),"notice":"The task has no worker assignment, so the worker's worktree.prd.json was compared; it is not updated from the published contract"}))});
     if expected.is_none() {
+        drop(guard);
         return Ok(
             json!({"previous":previous,"current":current,"current_sha256":sha,"applied":false,"validation_state":validation_state,"diagnostic":diagnostic}),
         );
@@ -191,15 +199,22 @@ fn reconcile_mode(
     if expected != Some(sha.as_str()) {
         return Err(error("Reconciliation source changed; preview again"));
     }
+    let limits = policy::load(root)?.checkpoints;
+    if policy.checkpoints.max_content_bytes != limits.max_content_bytes
+        || policy.checkpoints.max_finish_content_bytes != limits.max_finish_content_bytes
+    {
+        return Err(error(
+            "Checkpoint content limits changed during capture; preview again",
+        ));
+    }
     let tx = sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
     super::lifecycle::idle(&tx, &previous.worktree)?;
     super::lifecycle::idle(&tx, &current.worktree)?;
     if let Some(payload) = payload {
-        let paths = crate::ProjectPaths::from_root(Path::new(&current.worktree));
-        crate::atomic_write(
-            &paths,
-            &paths.root.join("worktree.prd.json"),
-            &serde_json::to_vec_pretty(&payload).map_err(|e| error(e.to_string()))?,
+        crate::coordinator::helpers::write_scoped_contract(
+            &payload,
+            &current.task_id,
+            Path::new(&current.worktree),
         )?;
     }
     schema::insert(
@@ -212,15 +227,17 @@ fn reconcile_mode(
         "UPDATE task_checkpoints SET validation_state='reconciled' WHERE id=?1",
         [id],
     ))?;
-    sql(tx.execute("UPDATE logical_sessions SET status='rotated' WHERE project_id=?1 AND task_id=?2 AND role=?3 AND status='available'",params![a.project_id,current.task_id,current.role]))?;
+    sql(tx.execute("UPDATE logical_sessions SET status='rotated' WHERE project_id=?1 AND task_id=?2 AND role=?3 AND status='available'",params![current.project_id,current.task_id,current.role]))?;
     db::event(
         &tx,
         id,
         "checkpoint_reconciled",
-        json!({"code":CODE,"replacement_checkpoint":current.id,"reviewed_sha256":sha,"automatic":mode != ReconcileMode::Operator,"diagnostic":diagnostic,"contract_transition":reviewed,
+        json!({"code":CODE,"replacement_checkpoint":current.id,"git_handoff_sha256":handoff_sha,"reviewed_sha256":sha,"automatic":mode != ReconcileMode::Operator,"diagnostic":diagnostic,"contract_transition":reviewed,
             "supervised_contract":reviewed.as_ref().filter(|_| !native_decision)}),
     )?;
     sql(tx.commit())?;
+    drop(pending);
+    drop(guard);
     tracing::info!(code=CODE,task_id=%current.task_id,checkpoint=%current.id,worktree=%current.worktree,"Checkpoint execution context reconciled");
     Ok(json!({"current_sha256":sha,"checkpoint":current.id,"applied":true,"diagnostic":diagnostic}))
 }
@@ -283,14 +300,15 @@ pub fn ensure_task_ready(root: &Path, task_id: &str) -> Result<()> {
         }
         // The wait flag is cleared when sync requeues the task, before the next
         // worker starts. Its publication receipt cannot authorize later edits.
-        if preview["diagnostic"]["needs_context_update"] == true
-            && matches!(
-                preview["previous"]["reason"].as_str(),
-                Some(
-                    "native_decision_contract_reconciliation"
-                        | "reviewed_supervisor_contract_reconciliation"
-                )
-            )
+        if preview["previous"]["reason"] == handoff::VERIFIED
+            || (preview["diagnostic"]["needs_context_update"] == true
+                && (matches!(
+                    preview["previous"]["reason"].as_str(),
+                    Some(
+                        "native_decision_contract_reconciliation"
+                            | "reviewed_supervisor_contract_reconciliation"
+                    )
+                ) || handoff::recorded(root, &id)?.is_some()))
         {
             return ensure_decision_context_ready(root, task_id);
         }
@@ -442,7 +460,10 @@ pub fn preserve_task_work(root: &Path, task: &str) -> Result<Value> {
     for id in task_checkpoint_ids(&db, &a.project_id, task)? {
         let previous = load(&db, &id)?;
         super::lifecycle::idle(&db, &previous.worktree)?;
-        let current = context::resolve_mode(root, &previous, true)?.current;
+        reservation::check(root, task, Path::new(&previous.worktree))?;
+        let inputs = context::inputs(root, &previous)?;
+        reservation::check_worker(root, &inputs.target)?;
+        let current = context::resolve(root, &previous, inputs, true)?.current;
         super::lifecycle::idle(&db, &current.worktree)?;
         if previous.source_hashes != current.source_hashes {
             return Err(error(format!(
@@ -554,6 +575,14 @@ fn decision_context_ready(
         }
         active::ids(root, &db, &a.project_id, task, true)?
     };
+    if !apply && !ids.is_empty() {
+        if let Some(cause) = maintenance::registry(root)?
+            .find_task(task)
+            .and_then(crate::coordinator::repair_handoff::checkout::busy)
+        {
+            return Err(cause);
+        }
+    }
     let mut plans = Vec::new();
     let mut historical_reviews = Vec::new();
     let mut assignment = None;
@@ -561,6 +590,12 @@ fn decision_context_ready(
         let preview = reconcile(root, &id, None)?;
         let before = &preview["previous"];
         let after = &preview["current"];
+        let handoff = match handoff::verify(root, &id, before, after, apply)? {
+            handoff::Progress::Integrated(proof) => Some(proof.sha256),
+            handoff::Progress::Unchanged => None,
+            handoff::Progress::Pending if apply => return decision_context_ready(root, task, true),
+            handoff::Progress::Pending => continue,
+        };
         let reviewed = if before["source_hashes"] != after["source_hashes"]
             || before["decision_context"]["contract_digest"]
                 != after["decision_context"]["contract_digest"]
@@ -570,7 +605,9 @@ fn decision_context_ready(
             false
         };
         for field in ["worktree", "branch", "source_revision", "source_hashes"] {
-            if field == "source_hashes" && reviewed {
+            if (field == "source_hashes" && reviewed)
+                || (field == "source_revision" && handoff.is_some())
+            {
                 continue;
             }
             if preview["previous"][field] != preview["current"][field] {
@@ -612,8 +649,9 @@ fn decision_context_ready(
                 "{CODE}: task {task} checkpoint {id}: the worker's worktree.prd.json no longer matches the unchanged published contract; inspect local changes before reconciliation"
             )));
         }
-        if before["worktree_dirty_digest"] != after["worktree_dirty_digest"]
-            || before["worktree_content_digest"] != after["worktree_content_digest"]
+        if handoff.is_none()
+            && (before["worktree_dirty_digest"] != after["worktree_dirty_digest"]
+                || before["worktree_content_digest"] != after["worktree_content_digest"])
         {
             let files = after["changed_files"]
                 .as_array()
@@ -665,14 +703,14 @@ fn decision_context_ready(
             }
             assignment = Some(candidate);
         }
-        plans.push((id, preview, reviewed));
+        plans.push((id, preview, reviewed, handoff));
     }
     if !apply {
         return Ok(None);
     }
     // Keep historical review payloads intact. A new review must recapture the
     // corrected code and get a new provider context; its old receipt grants nothing.
-    for (_, preview, _) in &plans {
+    for (_, preview, _, _) in &plans {
         if preview["previous"]["role"] == "performer" && preview["previous"]["phase"] == "fix" {
             let _guard = lock(root)?;
             let (db, a) = db::active(root)?;
@@ -692,13 +730,15 @@ fn decision_context_ready(
         }
         sql(tx.commit())?;
     }
-    for (id, preview, reviewed) in plans {
+    for (id, preview, reviewed, handoff) in plans {
         if preview["diagnostic"]["needs_context_update"] == true {
             reconcile_mode(
                 root,
                 &id,
                 preview["current_sha256"].as_str(),
-                if reviewed {
+                if let Some(sha) = handoff.as_deref() {
+                    ReconcileMode::Integrated(sha)
+                } else if reviewed {
                     ReconcileMode::AuthorizedContract
                 } else {
                     ReconcileMode::Automatic

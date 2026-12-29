@@ -234,6 +234,20 @@ pub(super) fn append_task_lifecycle_event_with_session(
     Ok(())
 }
 
+pub(super) fn record_phase_dispatch(root: &Path, task: &str, phase: &str) {
+    if let Err(error) = append_task_lifecycle_event_with_session(
+        root,
+        "phase_dispatched",
+        task,
+        phase,
+        "started",
+        "Native phase execution started",
+        None,
+    ) {
+        tracing::warn!(task, phase, %error, "Cannot record native phase dispatch");
+    }
+}
+
 fn append_performer_log(worktree: &Path, task_id: &str, line: &str) {
     let safe: String = task_id
         .chars()
@@ -664,7 +678,14 @@ impl coordinator_runtime::PhaseExecutor for NativePhaseExecutor<'_> {
                 ),
             );
             let mut warned = false;
+            let mut dispatched = false;
             let output = phase_output(&self.attempts_started, &mut command, self.cancelled, || {
+                // The first pulse follows successful spawn. Preparation and a
+                // retained phase label alone cannot prove a new attempt.
+                if !dispatched {
+                    dispatched = true;
+                    record_phase_dispatch(self.repo_root, task_id, mode);
+                }
                 if let Err(error) = storage.record_worker_heartbeat(
                     task_id,
                     task.task_runtime.claim_id.as_deref().unwrap_or_default(),

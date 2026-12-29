@@ -156,6 +156,39 @@ pub(super) fn read_response(
 }
 
 impl Response {
+    pub(super) fn repeated_answers(
+        &self,
+        root: &Path,
+        incident: &Incident,
+    ) -> Result<Vec<macc_core::coordinator::decisions::Decision>> {
+        let groups = group::split(self.resume_checks.clone(), &self.diagnosis.task_ids)?;
+        let questions = groups
+            .into_iter()
+            .filter_map(|(id, values)| {
+                let task = incident.tasks.iter().find(|t| t.id == id)?;
+                match group::parse(task, values).ok()? {
+                    group::Group::Owner(q, _) => Some(q),
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>();
+        if questions.is_empty() || !macc_core::coordinator::decisions::policy(root)?.enabled {
+            return Ok(vec![]);
+        }
+        let (store, plan) = macc_core::coordinator::decisions::active_plan(root)?;
+        let mut answers = Vec::new();
+        for question in questions {
+            if let Some(answer) = store
+                .applicable_owner_answers(&plan, &question.task_id)?
+                .into_iter()
+                .find(|d| question.matches_answer(d))
+            {
+                answers.push(answer);
+            }
+        }
+        Ok(answers)
+    }
+
     pub(super) fn bind(
         self,
         bindings: &DiagnosisSnapshot,
@@ -176,6 +209,7 @@ impl Response {
         }
         let mut accepted = Vec::new();
         let mut questions = Vec::new();
+        let mut answered = std::collections::BTreeSet::new();
         let mut rejected = std::collections::BTreeSet::new();
         for (id, group) in groups {
             let task = incident
@@ -186,6 +220,13 @@ impl Response {
             match group::register(bindings, root, config, task, group) {
                 Ok(group::Registered::Checks(entries)) => accepted.extend(entries),
                 Ok(group::Registered::Owner(wait)) => questions.push(wait),
+                Ok(group::Registered::Answered(decision)) => {
+                    diagnosis.summary.push_str(&format!(
+                        " {id} already has owner decision {} v{}. Keep the retained work until native recovery or a fresh diagnosis establishes the next action.",
+                        decision.id, decision.version
+                    ));
+                    answered.insert(id);
+                }
                 Err(error) => {
                     diagnosis
                         .summary
@@ -202,6 +243,32 @@ impl Response {
                 return Err(MaccError::Validation(diagnosis.summary));
             }
         }
+        if !answered.is_empty() {
+            // A duplicate neither grants retry authority nor invalidates other roots.
+            let mut parked = answered.clone();
+            super::scope::include_dependants(incident, &mut parked);
+            diagnosis.task_ids.retain(|id| !parked.contains(id));
+            diagnosis.related_task_ids.extend(parked);
+            if diagnosis.task_ids.is_empty() {
+                if let Some(mut native) =
+                    super::owner_wait::resume_after_publication(root, incident)?
+                {
+                    native.task_ids.retain(|id| answered.contains(id));
+                    if !native.task_ids.is_empty()
+                        && diagnosis.external_prerequisites.is_empty()
+                        && !diagnosis.macc_repair_required
+                    {
+                        return Ok(native);
+                    }
+                }
+                diagnosis.restart_only = false;
+                diagnosis.repairable = false;
+                diagnosis.requires_human = !diagnosis.external_prerequisites.is_empty();
+            } else if diagnosis.repairable && diagnosis.external_prerequisites.is_empty() {
+                diagnosis.requires_human = false;
+            }
+        }
+        accepted.retain(|(proposal, _)| diagnosis.task_ids.contains(&proposal.task_id));
         questions.retain(|q| diagnosis.task_ids.contains(&q.task_id));
         let (resume_checks, ids): (Vec<_>, Vec<_>) = accepted.into_iter().unzip();
         // Do not wait for an operator restart after a successful diagnosis.

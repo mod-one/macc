@@ -51,6 +51,50 @@ impl Plan {
             .collect()
     }
 }
+/// Checkpoints and dispatch must walk exactly the same dependency closure.
+pub(super) fn contract_binding(graph: &Value, node: &Value) -> (String, BTreeMap<String, Value>) {
+    let mut dependency_contracts = std::collections::BTreeMap::new();
+    let mut pending = node["dependencies"].as_array().cloned().unwrap_or_default();
+    while let Some(id) = pending.pop() {
+        let Some(id) = id.as_str() else {
+            continue;
+        };
+        if dependency_contracts.contains_key(id) {
+            continue;
+        }
+        if let Ok(dependency) = task(graph, id) {
+            dependency_contracts.insert(id.to_owned(), contract(dependency));
+            pending.extend(
+                dependency["dependencies"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    let contract_digest = if dependency_contracts.is_empty() {
+        digest(&contract(node))
+    } else {
+        digest(&json!([contract(node), dependency_contracts]))
+    };
+    (contract_digest, dependency_contracts)
+}
+
+pub(super) fn contract_digest(graph: &Value, id: &str) -> crate::Result<String> {
+    Ok(contract_binding(graph, task(graph, id)?).0)
+}
+
+pub(super) fn same_scope(before: &Value, after: &Value, task: &str) -> crate::Result<bool> {
+    use crate::coordinator::helpers::project_task_contract;
+    if self::task(before, task).is_err() || self::task(after, task).is_err() {
+        return Ok(false);
+    }
+    Ok(
+        contract_digest(before, task)? == contract_digest(after, task)?
+            && project_task_contract(before, task)? == project_task_contract(after, task)?,
+    )
+}
+
 pub(crate) fn contract(task: &Value) -> Value {
     let mut v = task.clone();
     if let Some(o) = v.as_object_mut() {
@@ -597,7 +641,15 @@ impl Store {
     ) -> crate::Result<Plan> {
         let _fence = self.mutation_lock()?;
         let mut plan = self.plan(&patch.plan_id)?;
-        let actor = self.graph_authority(&plan, patch, Some(source_digest), actor, proof)?;
+        let authorization_policy = policy(&self.root)?;
+        let actor = self.graph_authority(
+            &authorization_policy,
+            &plan,
+            patch,
+            Some(source_digest),
+            actor,
+            proof,
+        )?;
         let actor = actor.as_str();
         let diff = self.projection_diff(root, &plan)?;
         if diff["source_digest"] != source_digest {
@@ -615,14 +667,15 @@ impl Store {
             "graph.source.reconciled",
             &json!({"actor":actor,"source_digest":source_digest,"graph":diff["actual"]}),
         )?;
-        if let Some(proof) = proof {
-            event(
-                &tx,
-                &plan.id,
-                "graph.authorized",
-                &json!({"attestation":proof,"patch_digest":digest(patch)}),
-            )?;
-        }
+        record_graph_authority(
+            &tx,
+            &plan,
+            patch,
+            actor,
+            proof,
+            Some(source_digest),
+            &authorization_policy,
+        )?;
         commit_graph(&tx, &mut plan, patch, graph, actor)?;
         sql(tx.commit())?;
         Ok(plan)
@@ -646,7 +699,9 @@ impl Store {
     ) -> crate::Result<Plan> {
         let _fence = self.mutation_lock()?;
         let plan = self.plan(plan_id)?;
-        let actor = self.graph_authority(&plan, patch, None, actor, proof)?;
+        let authorization_policy = policy(&self.root)?;
+        let actor =
+            self.graph_authority(&authorization_policy, &plan, patch, None, actor, proof)?;
         let actor = actor.as_str();
         let fingerprint = digest(patch);
         let previous: Option<String> = sql(self
@@ -677,18 +732,41 @@ impl Store {
         if current.graph_version != patch.base_graph_version {
             return Err(error("Concurrent graph patch committed; rebase required"));
         }
-        if let Some(proof) = proof {
-            event(
-                &tx,
-                &current.id,
-                "graph.authorized",
-                &json!({"attestation":proof,"patch_digest":digest(patch)}),
-            )?;
-        }
+        record_graph_authority(
+            &tx,
+            &current,
+            patch,
+            actor,
+            proof,
+            None,
+            &authorization_policy,
+        )?;
         commit_graph(&tx, &mut current, patch, graph, actor)?;
         sql(tx.commit())?;
         Ok(current)
     }
+}
+
+// Only direct editor paths have passed graph_authority. Decision
+// publications prove their authority through their own resolution instead.
+pub(super) fn record_graph_authority(
+    tx: &rusqlite::Transaction<'_>,
+    plan: &Plan,
+    patch: &Patch,
+    actor: &str,
+    proof: Option<&Attestation>,
+    source: Option<&str>,
+    policy: &Policy,
+) -> crate::Result<()> {
+    event(
+        tx,
+        &plan.id,
+        "graph.authorized",
+        &json!({
+            "actor":actor, "patch_digest":digest(patch), "policy_digest":digest(policy),
+            "source_digest":source, "attestation":proof, "at":chrono::Utc::now().timestamp()
+        }),
+    )
 }
 
 pub(super) fn commit_graph(
@@ -702,7 +780,7 @@ pub(super) fn commit_graph(
         return Err(error("Graph proposal is stale; rebase before applying"));
     }
     current.graph_version += 1;
-    current.graph = graph;
+    let previous = std::mem::replace(&mut current.graph, graph);
     current.source_digest = digest(&current.graph);
     save_plan(tx, current)?;
     sql(tx.execute(
@@ -750,7 +828,9 @@ pub(super) fn commit_graph(
                     .filter_map(|o| o.proposed_patch.as_ref()),
             )
             .any(|p| p.base_graph_version != current.graph_version);
-        if changed || stale_patch || !patch.metadata_changes.is_empty() {
+        let owner_scope_changed = decision.is_owner_question()
+            && !same_scope(&previous, &current.graph, &decision.request.task_id)?;
+        if changed || owner_scope_changed || stale_patch || !patch.metadata_changes.is_empty() {
             decision.version += 1;
             decision.status = "superseded".into();
             current.decision_epoch += 1;

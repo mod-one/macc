@@ -284,30 +284,8 @@ impl Store {
                 bindings.push(decision);
             }
         }
-        let mut dependency_contracts = std::collections::BTreeMap::new();
-        let mut pending = node["dependencies"].as_array().cloned().unwrap_or_default();
-        while let Some(id) = pending.pop() {
-            let Some(id) = id.as_str() else {
-                continue;
-            };
-            if dependency_contracts.contains_key(id) {
-                continue;
-            }
-            if let Ok(dependency) = super::graph::task(&plan.graph, id) {
-                dependency_contracts.insert(id.to_owned(), super::graph::contract(dependency));
-                pending.extend(
-                    dependency["dependencies"]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default(),
-                );
-            }
-        }
-        let contract_digest = if dependency_contracts.is_empty() {
-            digest(&super::graph::contract(node))
-        } else {
-            digest(&json!([super::graph::contract(node), dependency_contracts]))
-        };
+        let (contract_digest, dependency_contracts) =
+            super::graph::contract_binding(&plan.graph, node);
         let mut evidence = std::collections::BTreeMap::new();
         for d in &bindings {
             for reference in d

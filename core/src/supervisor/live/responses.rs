@@ -15,12 +15,12 @@ pub(super) fn load(paths: &ProjectPaths) -> Result<Option<SupervisorLive>> {
         return Ok(None);
     };
     let jobs = store.supervisor_responses()?;
-    let selected = jobs.iter().filter(|job| visible(job)).max_by_key(|job| {
-        (
-            matches!(job.status.as_str(), "processing" | "applying"),
-            job.recorded_at.as_str(),
-        )
-    });
+    let registry = crate::coordinator::decisions::registry(&paths.root).ok();
+    let active_plan = registry
+        .as_ref()
+        .and_then(|r| r.extra.get("decision_plan_id"))
+        .and_then(Value::as_str);
+    let selected = select(&jobs, active_plan);
     selected
         .map(|job| {
             let (activity, notice) = match ResponseActivity::read(&paths.root, job) {
@@ -35,12 +35,42 @@ pub(super) fn load(paths: &ProjectPaths) -> Result<Option<SupervisorLive>> {
                 .and_then(|a| std::fs::read(a.log_dir.join("agent-status.json")).ok())
                 .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
             let mut live = from_job(job, activity.as_ref(), agent.as_ref(), current.as_ref());
+            if let Some(item) = resume::pending(job).filter(|item| item.blocked()) {
+                live.resume_impact = store.resume_impact(job, item).unwrap_or_else(|error| {
+                    tracing::warn!(%error, "Cannot verify response launch scope");
+                    None
+                });
+                if let Some(impact) = live.resume_impact {
+                    use crate::coordinator::decisions::ResumeImpact;
+                    live.activity = Some(match impact {
+                        ResumeImpact::Coordinator => "Coordinator start blocked by this plan",
+                        ResumeImpact::Worker => "Worker blocked. Independent tasks may run",
+                    }.into());
+                }
+            }
             if let Some(notice) = notice {
                 live.reason = Some(match live.reason { Some(reason) => format!("{reason}; {notice}"), None => notice });
             }
             Ok(live)
         })
         .transpose()
+}
+
+fn select<'a>(
+    jobs: &'a [SupervisedResponse],
+    plan: Option<&str>,
+) -> Option<&'a SupervisedResponse> {
+    jobs.iter()
+        .filter(|job| visible(job))
+        .filter(|job| resume::pending(job).is_none() || plan.is_none_or(|id| job.plan_id == id))
+        .max_by_key(|job| {
+            (
+                matches!(job.status.as_str(), "processing" | "applying"),
+                plan.is_some_and(|id| job.plan_id == id),
+                resume::pending(job).is_some_and(|r| r.blocked()),
+                job.recorded_at.as_str(),
+            )
+        })
 }
 
 fn visible(job: &SupervisedResponse) -> bool {
@@ -89,6 +119,9 @@ fn from_job(
     let mut task_ids = job.original.request.affected_tasks.clone();
     task_ids.push(job.original.request.task_id.clone());
     task_ids.retain(|id| !id.is_empty());
+    if let Some(item) = resume {
+        task_ids = vec![item.task_id.clone()];
+    }
     task_ids.sort();
     task_ids.dedup();
     let activity_label = match status {
@@ -102,7 +135,9 @@ fn from_job(
         "awaiting_approval" => "Waiting for approval of the proposed effects",
         "waiting_observation" => "Response retained; current execution is not verified",
         "interrupted" => "Response execution interrupted; waiting for native recovery",
-        "resume_blocked" | "resume_needs_review" => "Plan effects applied; worker restart blocked",
+        "resume_blocked" | "resume_needs_review" => {
+            "Recorded resume issue. Current launch impact unverified"
+        }
         "resume_pending" => "Plan effects applied; resume checks not yet complete",
         "resume_ready" => "Plan effects applied; resume checks passed, worker start not observed",
         "worker_started" => "Worker started; revised context acknowledgement not yet observed",
@@ -120,6 +155,8 @@ fn from_job(
         last_heartbeat: agent_text("last_heartbeat").or_else(|| agent_text("observed_at")),
         running, active, status: status.into(), attempt: u64::from(job.attempts),
         incident_id: String::new(), task_ids,
+        resume_run_id: resume.and_then(|item|item.origin_run_id.clone()),
+        resume_impact: None,
         tool: activity.map(|a| a.tool.clone()), model: activity.map(|a| a.model.clone()), effort: activity.map(|a| a.effort.clone()),
         activity: Some(if job.status == "no_change" {
             activity_label.replace("Plan effects applied", "Response context retained")
@@ -138,7 +175,7 @@ fn from_job(
             "queued" | "processing" | "analyzing" | "validating" | "applying" => "Follow the response activity; do not resend the same instruction",
             "awaiting_approval" => "Open Inbox and review the proposed effects",
             "resume_needs_review" => "Open the response delivery details and review the retained-work diff; the plan decision does not need to be repeated",
-            "resume_blocked" => "Open the response delivery details and resolve the recorded resume cause before retrying",
+            "resume_blocked" => "Inspect response delivery details and resolve the restart blocker. The answer is recorded. Do not resend it.",
             "resume_pending" | "resume_ready" | "worker_started" => "Follow the response delivery details; applied effects are not proof of worker completion",
             "interrupted" | "waiting_observation" if running => "Inspect the retained response logs; a new supervisor has not yet verified or reclaimed this invocation",
             "interrupted" | "waiting_observation" => "Inspect the response logs, then start the supervisor; the response and retained work are preserved",

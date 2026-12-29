@@ -10,6 +10,7 @@ mod memory_context;
 pub mod merge_repair;
 mod model;
 pub mod recovery;
+pub(super) mod reservation;
 #[cfg(test)]
 mod resume_tests;
 pub mod review;

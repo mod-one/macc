@@ -40,6 +40,7 @@ pub(super) enum Group {
 pub(super) enum Registered {
     Checks(Vec<(Proposal, String)>),
     Owner(Wait),
+    Answered(macc_core::coordinator::decisions::DecisionRef),
 }
 
 pub(super) fn register(
@@ -59,6 +60,13 @@ pub(super) fn register(
         }
         Group::Owner(question, independent_repair) => {
             let d = bindings.ask_owner(root, config, task, &question)?;
+            let decision = macc_core::coordinator::decisions::DecisionRef {
+                id: d.id.clone(),
+                version: d.version,
+            };
+            if question.matches_answer(&d) {
+                return Ok(Registered::Answered(decision));
+            }
             if d.status != "pending_human" {
                 return Err(invalid(format!(
                     "Decision {} is already {}. Refresh the diagnosis using the recorded response.",
@@ -67,10 +75,7 @@ pub(super) fn register(
             }
             Ok(Registered::Owner(Wait {
                 task_id: task.id.clone(),
-                decision: macc_core::coordinator::decisions::DecisionRef {
-                    id: d.id,
-                    version: d.version,
-                },
+                decision,
                 question: d.request.question,
                 independent_repair,
             }))
@@ -205,4 +210,88 @@ fn supervisor_cannot_grant_a_fix_or_report_success_in_a_replay_request() {
         let error = register(&snapshot, dir.path(), None, &task, vec![payload]).unwrap_err();
         assert!(error.to_string().contains("Invalid resume check proposals"));
     }
+}
+
+#[test]
+fn answered_duplicate_is_neither_a_protocol_failure_nor_permission_to_retry() {
+    use macc_core::coordinator::{decisions as dm, state::coordinator_state_registry_save};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for args in [
+        vec!["init", "-b", "main"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    ] {
+        assert!(
+            macc_core::git::run_git_output_mapped(root, &args, "owner fixture")
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    let paths = macc_core::ProjectPaths::from_root(root);
+    std::fs::create_dir_all(&paths.macc_dir).unwrap();
+    let mut cfg = macc_core::config::CanonicalConfig::default();
+    let config = CoordinatorConfig {
+        prd_file: Some("prd.json".into()),
+        reference_branch: Some("main".into()),
+        decisions: Some(dm::Policy {
+            enabled: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    cfg.automation.coordinator = Some(config.clone());
+    std::fs::write(paths.config_path, cfg.to_yaml().unwrap()).unwrap();
+    let graph = json!({"tasks":[{"id":"A","state":"blocked"},{"id":"B","state":"failed"},
+        {"id":"C","state":"blocked","dependencies":["A"]}]});
+    std::fs::write(root.join("prd.json"), graph.to_string()).unwrap();
+    coordinator_state_registry_save(root, &Default::default(), &graph).unwrap();
+    let incident: Incident = serde_json::from_value(json!({"id":"i","run_id":"run","epoch":1,
+        "reason":"blocked","recent_events":[],"tasks":graph["tasks"]}))
+    .unwrap();
+    let snapshot = DiagnosisSnapshot::capture(root, Some(&config), &incident.tasks);
+    let bind = |ids: &[&str]| {
+        let response:Response = serde_json::from_value(json!({"summary":"Clarify expiry","task_ids":ids,
+          "repairable":true,"requires_human":true,"resume_checks":[{"action":"request_owner_decision","task_id":"A",
+          "topic":"expiry","question":"Who can extend expiry?", "context":"Scope is ambiguous",
+          "investigated":["Read both rules"],"recommendation":"Keep limits"}]})).unwrap();
+        let answered = response.repeated_answers(root, &incident).unwrap();
+        let diagnosis = response
+            .bind(&snapshot, root, Some(&config), &incident)
+            .unwrap();
+        assert_eq!(answered.is_empty(), diagnosis.owner_wait.is_some());
+        diagnosis
+    };
+    let decision = bind(&["A"]).owner_wait.unwrap().decision;
+    let (mut store, plan) = dm::active_plan(root).unwrap();
+    store
+        .answer_structured(
+            &decision.id,
+            decision.version,
+            "Only the author",
+            None,
+            "owner",
+            false,
+            &dm::policy(root).unwrap(),
+        )
+        .unwrap();
+    let only = bind(&["A"]);
+    assert!(only.summary.contains(&decision.id));
+    assert!(
+        only.owner_wait.is_none() && !only.requires_human && !only.repairable && !only.restart_only
+    );
+    let mixed = bind(&["A", "B", "C"]);
+    assert_eq!(mixed.task_ids, ["B"]);
+    assert!(mixed.repairable && !mixed.requires_human && mixed.owner_wait.is_none());
+    assert_eq!(store.decisions(&plan.id).unwrap().len(), 1);
 }

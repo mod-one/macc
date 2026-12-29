@@ -304,6 +304,23 @@ impl PendingDecision {
     }
 }
 
+/// A legacy dependency diagnostic could copy its root's refresh marker.
+/// Remove only that sentinel, preserving any real decision binding.
+pub(crate) fn clear_inherited_refresh(
+    runtime: &mut crate::coordinator::model::TaskRuntime,
+) -> bool {
+    if runtime
+        .extra
+        .get("decision_wait")
+        .and_then(serde_json::Value::as_str)
+        != Some("context_refresh")
+    {
+        return false;
+    }
+    clear_wait_binding(runtime);
+    true
+}
+
 /// Catch requests created after the cycle's initial reconciliation.
 pub fn refresh_waits(
     root: &Path,
@@ -312,18 +329,7 @@ pub fn refresh_waits(
     let mut changed = false;
     for task in &mut registry.tasks {
         if task.task_runtime.last_error_code.as_deref() == Some("E905") {
-            // A dependency explanation is not this task's native invocation.
-            // Repair legacy projected sentinels without touching real requests.
-            if task
-                .task_runtime
-                .extra
-                .get("decision_wait")
-                .and_then(serde_json::Value::as_str)
-                == Some("context_refresh")
-            {
-                clear_wait_binding(&mut task.task_runtime);
-                changed = true;
-            }
+            changed |= clear_inherited_refresh(&mut task.task_runtime);
             continue;
         }
         if task.state == "blocked" && !task.task_runtime.extra.contains_key("decision_wait") {

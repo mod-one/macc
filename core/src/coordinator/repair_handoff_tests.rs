@@ -645,3 +645,96 @@ async fn only_scoped_resolution_can_reach_worker() {
         "combined"
     );
 }
+
+#[test]
+fn cached_legacy_checkout_lock_does_not_suppress_identical_retry() {
+    let (tmp, mut task) = fixture();
+    let root = tmp.path();
+    let worker = std::path::PathBuf::from(task.worktree_path().unwrap());
+    let lock = worker.join(".macc/repair-checkout-index.lock");
+    std::fs::write(&lock, "foreign").unwrap();
+    std::fs::write(root.join("new.txt"), "new").unwrap();
+    git(root, &["add", "new.txt"]).unwrap();
+    git(root, &["commit", "-qm", "advance main"]).unwrap();
+    let inputs = reconcile_inputs(root, &task, "main").unwrap();
+    let msg = format!(
+        "Task reconciliation checkout refused: fatal: Unable to create '{}': File exists",
+        lock.display()
+    );
+    let rt = &mut task.task_runtime;
+    rt.set_last_error_details("E901", "worktree_ownership", &msg);
+    rt.extra.insert(
+        "retained_reconciliation_error".into(),
+        serde_json::json!(msg),
+    );
+    rt.extra.insert(
+        "retained_reconciliation_inputs".into(),
+        serde_json::json!(inputs),
+    );
+    let base =
+        crate::coordinator::retained_reconciliation::reconcile(root, &mut task, "main", None, true);
+    assert_eq!(
+        base,
+        Some(git(root, &["rev-parse", "HEAD"]).unwrap()),
+        "{:?}",
+        task.task_runtime
+    );
+    assert!(!task
+        .task_runtime
+        .extra
+        .contains_key("retained_reconciliation_error"));
+    assert_eq!(
+        std::fs::read_to_string(worker.join("new.txt")).unwrap(),
+        "new"
+    );
+    assert_eq!(std::fs::read_to_string(lock).unwrap(), "foreign");
+}
+
+#[test]
+fn unavailable_reference_is_bounded_without_spending_checkpoint_attempts() {
+    use crate::coordinator::retained_reconciliation as retained;
+    let (tmp, mut task) = fixture();
+    let root = tmp.path();
+    for count in [1, 2, 3, 3] {
+        assert!(retained::reconcile(root, &mut task, "missing", None, false).is_none());
+        assert_eq!(
+            task.task_runtime.extra["retained_reconciliation_attempts"],
+            count
+        );
+        assert!(!task
+            .task_runtime
+            .extra
+            .contains_key("context_refresh_attempts"));
+    }
+    git(root, &["branch", "missing", "HEAD"]).unwrap();
+    assert!(retained::reconcile(root, &mut task, "missing", None, false).is_some());
+    assert!(!task
+        .task_runtime
+        .extra
+        .contains_key("retained_reconciliation_attempts"));
+}
+
+#[test]
+fn unchanged_refusal_is_cached_only_for_the_same_worker_binding() {
+    use crate::coordinator::retained_reconciliation as retained;
+    let (tmp, mut task) = fixture();
+    let root = tmp.path();
+    let branch = task.branch().unwrap().to_string();
+    task.ensure_worktree().branch = Some("ai/wrong".into());
+    assert!(retained::reconcile(root, &mut task, "main", None, true).is_none());
+    assert!(retained::cached_failure(root, &task, "main", None));
+    let stopped = task.clone();
+    assert!(retained::reconcile(root, &mut task, "main", None, true).is_none());
+    assert_eq!(task, stopped);
+    assert_eq!(
+        task.task_runtime.extra["retained_reconciliation_attempts"],
+        1
+    );
+    task.ensure_worktree().branch = Some(branch);
+    assert!(!retained::cached_failure(root, &task, "main", None));
+    assert!(retained::reconcile(root, &mut task, "main", None, true).is_some());
+    assert!(!task
+        .task_runtime
+        .extra
+        .contains_key("retained_reconciliation_inputs"));
+}

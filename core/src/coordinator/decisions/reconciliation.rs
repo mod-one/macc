@@ -324,7 +324,9 @@ impl Store {
             .as_ref()
             .ok_or_else(|| error("Resolve every archive conflict explicitly before applying"))?;
         let mut plan = self.plan(plan_id)?;
-        let actor = self.graph_authority(&plan, patch, None, actor, proof)?;
+        let authorization_policy = policy(&self.root)?;
+        let actor =
+            self.graph_authority(&authorization_policy, &plan, patch, None, actor, proof)?;
         let graph = self.preview_patch(&plan, patch, &registry(&self.root)?)?;
         let tx = sql(self
             .db
@@ -334,6 +336,15 @@ impl Store {
             plan_id,
             "archive.reconciled",
             &json!({"actor":actor,"attestation":proof,"review":review,"signed_evidence":bundle}),
+        )?;
+        super::graph::record_graph_authority(
+            &tx,
+            &plan,
+            patch,
+            &actor,
+            proof,
+            None,
+            &authorization_policy,
         )?;
         super::graph::commit_graph(&tx, &mut plan, patch, graph, &actor)?;
         sql(tx.commit())?;

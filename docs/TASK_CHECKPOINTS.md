@@ -93,6 +93,55 @@ retained content requires an explicit current-digest-bound worktree review;
 the original checkpoint and source history remain intact. A successful preview
 does not publish the reconciliation or start a worker.
 
+Dispatch and recovery use the same scoped PRD for each graph revision.
+Device sessions include the validation contracts for the task, dependencies
+and covered tasks, plus the Android flag where applicable. When reconciliation
+writes the revised PRD it also updates the generated-file ownership record
+that dispatch checks before launch.
+
+Both preview and apply release the project session lock for content hashing,
+retained-file comparisons and inventory preparation. Apply reserves the task
+and both the original and assigned worktrees until publication completes.
+This lets another task read its checkpoint during a long scan. A conflicting
+launch or lease request returns `MACC-PRD-RESOURCE-WAIT` without waiting under
+the project lock. The operating system releases reservations on process exit.
+
+Apply captures fresh content even after a successful preview. Before writing,
+MACC reacquires the project lock and checks the active checkpoint and validation
+state, leases, attempt ownership, plan and decision binding, contract, Git HEAD,
+index and file identities. This includes explicit specification references
+ignored by Git. A changed input invalidates the capture and requires a fresh
+preview. No checkpoint is published on a failed check.
+
+When the reference advances during a decision recovery, MACC pins the worker
+content and staged index separately. Before checkout it records the expected
+commit, original and merged trees, and both index versions for the retained
+claim. Each checkout uses a new private index directory. MACC never removes
+a Git lock. A busy worker index or interrupted Git checkout defers the
+handoff until the next sync without spending a repair attempt. Sync updates
+dependent tasks with the current root cause in the same pass.
+
+A restart can finish a partial checkout when each path matches its recorded
+original or intended version and the branch, index and claim still match.
+Unexpected edits require reconciliation. Preview leaves the checkout intact.
+The Git handoff receipt binds the originating checkpoint and decision context,
+the reviewed contract receipt digest, the task, branch, worker, claim and both
+Git revisions. A new checkpoint is published against the final checkout
+before the task is requeued. Its reconciliation event references the exact
+handoff receipt. If startup finds the new HEAD with the old checkpoint, it
+may finish that publication only for the recorded index and retained files.
+If the checkpoint was already published, startup reuses it without granting
+credit for a worker launch. A different descendant cannot substitute for the
+verified revision.
+
+The registry records the verified checkpoint and its originating claim.
+When dispatch allocates a new claim, it transfers ownership in the same
+registry write only if the previous claim, task, phase, branch, worktree and
+revision match. Preflight checks that binding and the retained index and
+files again. Changing the claim separately invalidates the handoff. The
+worker must acknowledge the new checkpoint and decision context before its
+work can be accepted.
+
 `SIGKILL`, machine loss or a failed checkpoint write cannot produce a trustworthy
 post-invocation record. Existing lease quarantine remains mandatory. Once the
 retained worktree is idle, preparation deterministically reconciles changed Git

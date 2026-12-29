@@ -1,4 +1,6 @@
+use super::refresh::{Budget, Stage};
 use super::*;
+use crate::session_store::checkpoints::recovery;
 use crate::{
     coordinator::{model::TaskRegistry, RuntimeStatus, WorkflowState},
     Result,
@@ -39,7 +41,25 @@ pub fn publication_lock(root: &Path) -> Result<Option<crate::fs_lock::AdvisoryLo
     }
     Ok(Some(Store::open(root)?.mutation_lock()?))
 }
+/// Synchronize decision state and its dependency explanations as one unit.
 pub fn sync(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Result<()> {
+    sync_with_blocks(root, prd, registry).map(|_| ())
+}
+
+/// The native registry writer also reports the affected task IDs.
+pub(crate) fn sync_with_blocks(
+    root: &Path,
+    prd: &Path,
+    registry: &mut TaskRegistry,
+) -> Result<Vec<String>> {
+    apply_decisions(root, prd, registry)?;
+    Ok(crate::coordinator::task_selector::reconcile_task_blocks(
+        registry,
+        &crate::coordinator::helpers::now_iso_coordinator(),
+    ))
+}
+
+fn apply_decisions(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Result<()> {
     let p = policy(root)?;
     if !p.enabled {
         for task in &mut registry.tasks {
@@ -72,6 +92,8 @@ pub fn sync(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Result<()> 
     store.project(root)?;
     let published_prd = PublishedPrd::for_plan(&store, &plan)?;
     let decisions = store.applicable_decisions(&plan)?;
+    let resume_failures = store.resume_failures(&plan)?;
+    let budget = Budget::new(root, &reference, &plan, &p);
     let reconciled_here: std::collections::BTreeSet<_> = decisions
         .iter()
         .map(|d| {
@@ -212,63 +234,88 @@ pub fn sync(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Result<()> 
                     .last_error_message
                     .as_deref()
                     .is_some_and(|s| s.contains("DM_STALE")));
+        // An applied answer may have already cleared decision_wait before a
+        // subsequent launch check detects drift. A stale observation alone
+        // must never grant a retry or replace an unrelated failure.
+        let preview = (refresh || task.state == "todo" || task.is_active())
+            && resume_failures.iter().any(|item| item.task_id == task.id);
+        if !active && !task.is_human_approval_gate() && (refresh || preview) {
+            if budget.throttled(task) {
+                continue;
+            }
+            if preview {
+                if !budget.run(task, Stage::Decision, |task| {
+                    store
+                        .context(&plan, &task.id, "resume-preview", task.current_phase(), &p)
+                        .map(|_| ())
+                }) {
+                    continue;
+                }
+                if !refresh
+                    && !budget.run(task, Stage::Checkpoint, |task| {
+                        recovery::preview_decision_context(root, &task.id)
+                    })
+                {
+                    continue;
+                }
+            }
+        }
         if refresh && !active && !task.is_human_approval_gate() {
-            let revision = json!([plan.id, plan.graph_version, plan.decision_epoch]);
-            let count =
-                if task.task_runtime.extra.get("context_refresh_revision") == Some(&revision) {
-                    task.task_runtime
-                        .extra
-                        .get("context_refresh_attempts")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
-            if count >= 3 {
-                task.set_workflow_state(WorkflowState::Blocked);
-                task.task_runtime.extra.remove("native_context_refresh");
-                task.task_runtime.set_last_error_details("E903","decision_context_refresh","DM_STALE: native context refresh retry budget exhausted; inspect checkpoint recovery diagnostics");
+            let published_target = crate::coordinator::phase_diagnostics::decision_wait_id(task)
+                .and_then(|id| {
+                    decisions
+                        .iter()
+                        .find(|d| d.id == id && d.request.task_id == task.id)
+                })
+                .and_then(PublishedPrd::for_decision);
+            let publication = published_target.as_ref().or(published_prd.as_ref());
+            if crate::coordinator::retained_reconciliation::cached_failure(
+                root,
+                task,
+                &reference,
+                publication,
+            ) {
                 continue;
             }
-            if let Err(error) =
-                crate::session_store::checkpoints::recovery::resume_task_context(root, task)
-            {
-                task.set_workflow_state(WorkflowState::Blocked);
-                task.task_runtime.extra.remove("native_context_refresh");
-                super::waiting::record_refresh_failure(task, &error);
+            if !budget.run(task, Stage::Checkpoint, |task| {
+                if let Some(cause) = crate::coordinator::repair_handoff::checkout::busy(task) {
+                    return Err(cause);
+                }
+                recovery::resume_task_context(root, task)
+            }) {
                 continue;
             }
-            task.task_runtime
-                .extra
-                .insert("context_refresh_attempts".into(), json!(count + 1));
-            task.task_runtime
-                .extra
-                .insert("context_refresh_revision".into(), revision);
             if task.has_worktree_attached() {
-                let published_target =
-                    crate::coordinator::phase_diagnostics::decision_wait_id(task)
-                        .and_then(|id| {
-                            decisions
-                                .iter()
-                                .find(|d| d.id == id && d.request.task_id == task.id)
-                        })
-                        .and_then(PublishedPrd::for_decision);
                 let Some(base) = crate::coordinator::retained_reconciliation::reconcile(
                     root,
                     task,
                     &reference,
-                    published_target.as_ref().or(published_prd.as_ref()),
+                    publication,
                     true,
                 ) else {
                     if crate::coordinator::conflict_repair::repairing(task) {
+                        refresh::clear(task);
                         // The resolved decision is consumed: the task now runs
                         // its conflict-resolution phase, then resumes.
                         super::waiting::clear_wait_binding(&mut task.task_runtime);
+                    } else {
+                        task.task_runtime
+                            .extra
+                            .entry("decision_wait".into())
+                            .or_insert_with(|| json!("context_refresh"));
                     }
                     continue;
                 };
+                // The checkout, checkpoint and registry are three separate durable
+                // writes. Confirm the final revision even on a replay with no Git delta.
+                if !budget.run(task, Stage::Finalize, |task| {
+                    recovery::handoff::finalize(root, task, &base)
+                }) {
+                    continue;
+                }
                 task.task_runtime.extra.insert(crate::coordinator::repair_handoff::RESUME_KEY.into(),json!({"base":base,"evidence":"Durable decision resolved; resume with current context"}));
             }
+            refresh::clear(task);
             let next_state = crate::coordinator::retained_reconciliation::resume_state(root, task);
             task.set_workflow_state(next_state);
             task.task_runtime.set_status(RuntimeStatus::Idle);

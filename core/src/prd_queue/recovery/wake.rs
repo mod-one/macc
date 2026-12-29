@@ -237,9 +237,7 @@ pub(super) fn eligible_wake(root: &Path) -> Result<Option<Wake>> {
     if !super::projection::projection_acknowledged(root, &ticket)? {
         return Ok(None);
     }
-    if let Ok((_, plan)) = decisions::read_active_plan(root) {
-        decisions::check_supervised_resume(root, &plan.id)?;
-    }
+    decisions::check_applied_response_launch(root)?;
     if !ticket.operator_requested
         && ticket.resolved_decisions(root)?.is_empty()
         && !cfg

@@ -1061,6 +1061,17 @@ fn check_parked_diagnosis(
     std::fs::write(&active, r#"{"tasks":[{"id":"OTHER"}]}"#).unwrap();
     let mut snapshot = state::coordinator_state_registry_load(root, &Default::default()).unwrap();
     snapshot["decision_plan_id"] = json!(wait.plan_id);
+    let dependent = snapshot["tasks"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|t| t["id"] == "B")
+        .unwrap();
+    dependent["state"] = json!("blocked");
+    dependent["task_runtime"] = json!({
+        "last_error_code":"E905", "last_error_origin":"dependency",
+        "last_error_message":"Dependency A is blocked", "blocked_dependency_path":["B","A"]
+    });
     let progress: prd_queue::Progress = serde_json::from_value(json!({
         "entries":prd_queue::validate(root, &files).unwrap(), "status":"running","next":1,
         "continuity":{"floor":0, "delivered":[], "switching":false, "parked":{"0":snapshot}}
@@ -1120,6 +1131,15 @@ fn check_parked_diagnosis(
     assert_eq!(retained["task_runtime"]["decision_wait_status"], "resolved");
     assert_eq!(retained["task_runtime"]["decision_wait"], wait.id);
     assert!(retained["task_runtime"]["decision_wait_action"].is_null());
+    let dependent = saved["continuity"]["parked"]["0"]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "B")
+        .unwrap();
+    assert_eq!(dependent["state"], "todo");
+    assert!(dependent["task_runtime"]["last_error_code"].is_null());
+    assert!(dependent["task_runtime"]["blocked_dependency_path"].is_null());
     replay();
     assert_eq!(prd_queue::load(root).unwrap().next, 1);
     let active_registry =

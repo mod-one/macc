@@ -722,6 +722,15 @@ mod tests {
         })
         .await
         .expect("a silent child keeps its attempt alive");
+        let events = reader.recent_events(20).unwrap();
+        let starts: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type == "phase_dispatched")
+            .collect();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].task_id.as_deref(), Some("TEST"));
+        assert_eq!(starts[0].phase.as_deref(), Some("test"));
+        assert!(starts[0].run_id.is_some() && starts[0].coordinator_epoch.is_some());
         tokio::time::timeout(
             Duration::from_secs(1),
             state.phase_job.as_mut().unwrap().cancel_and_wait(),

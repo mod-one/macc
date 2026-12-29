@@ -6,7 +6,7 @@ use crate::config::{CoordinatorConfig, CoordinatorConfigResolved};
 use crate::coordinator::{
     decisions as dm, helpers,
     model::{ExternalBlockResolution, Task, TaskRegistry},
-    repair_handoff, retained_reconciliation, state, task_selector,
+    repair_handoff, retained_reconciliation, state,
     types::CoordinatorEnvConfig,
     RuntimeStatus,
 };
@@ -280,12 +280,18 @@ pub fn replay_at_startup(
         if current != original {
             return Err(error("The task registry changed during replay. Restart to check the current block and phase"));
         }
+        // The receipt is durable even if decision sync later fails or is interrupted.
+        if !released.is_empty() {
+            crate::coordinator::task_selector::reconcile_task_blocks(
+                &mut registry,
+                &helpers::now_iso_coordinator(),
+            );
+        }
         state::coordinator_state_registry_save(root, &args, &registry.to_value()?)?;
     }
     if !released.is_empty() {
-        // Persist receipts before dependent projections. Startup can recover after either write.
+        // Decision recovery can change the root again after the receipt.
         dm::sync(root, prd, &mut registry)?;
-        task_selector::reconcile_task_blocks(&mut registry, &helpers::now_iso_coordinator());
         super::wake::record(root, prd, config, &mut registry, &released)?;
         state::coordinator_state_registry_save(root, &args, &registry.to_value()?)?;
     }

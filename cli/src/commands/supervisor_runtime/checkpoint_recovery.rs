@@ -18,6 +18,13 @@ pub(super) fn preview(
 ) -> Result<Option<Vec<String>>> {
     run(paths, incident, dir, false)
 }
+pub(super) fn native_retry(root: &Path, task: &macc_core::coordinator::model::Task) -> bool {
+    use macc_core::session_store::checkpoints::recovery;
+    recovery::prelaunch_block(task)
+        || recovery::authority_timeout(root, task)
+        || recovery::merge_checkpoint_failure(root, task)
+}
+
 fn run(
     paths: &ProjectPaths,
     incident: &Incident,
@@ -31,11 +38,7 @@ fn run(
         .iter()
         .filter(|t| macc_core::supervisor::incident::repair_candidate(t))
     {
-        if apply
-            && (recovery::prelaunch_block(task)
-                || recovery::authority_timeout(&paths.root, task)
-                || recovery::merge_checkpoint_failure(&paths.root, task))
-        {
+        if apply && native_retry(&paths.root, task) {
             roots.push(task);
             continue;
         }
@@ -75,7 +78,16 @@ fn run(
         &serde_json::json!(diagnostics),
     )?;
     let mut ids = Vec::new();
+    let mut failures = Vec::new();
+    let mut first_error = None;
+    // A transfer can mutate an assignment. Exclude consumers before doing
+    // any work, independently of the order in the incident.
+    let mut pending = roots.iter().map(|t| t.id.clone()).collect();
+    super::scope::include_dependants(incident, &mut pending);
     for task in roots {
+        if task.dependencies.iter().any(|id| pending.contains(id)) {
+            continue;
+        }
         if !apply
             && macc_core::coordinator::phase_diagnostics::checkpoint_drift(task)
             && !macc_core::coordinator::phase_diagnostics::context_refresh_blocked(task)
@@ -135,15 +147,51 @@ fn run(
                 recovery::SIZE_LIMIT => "Inspect the checkpoint size, mandatory task bytes and configured budget in the error.",
                 _ => "Review the reported contract, retained files and worktree ownership before reconciling.",
             };
-            super::report::write_json(
-                &dir.join("checkpoint-recovery-blocked.json"),
-                &serde_json::json!({"code":code,"task_id":task.id,"error":message,"work_preserved":true,"next_action":next_action}),
-            )?;
-            return Err(error);
+            failures.push(serde_json::json!({"code":code,"task_id":task.id,"error":message,"work_preserved":true,"next_action":next_action}));
+            let mut report = failures[0].clone();
+            report["failures"] = serde_json::json!(failures);
+            super::report::write_json(&dir.join("checkpoint-recovery-blocked.json"), &report)?;
+            // diagnostic_code defaults to drift for unknown errors. Only an
+            // explicit task refusal allows another recovery to proceed.
+            if !local_refusal(&error) {
+                return Err(error);
+            }
+            first_error.get_or_insert(error);
+            continue;
         }
         ids.push(task.id.clone());
     }
+    if ids.is_empty() {
+        return Err(first_error.unwrap_or_else(|| {
+            macc_core::MaccError::Validation("Checkpoint recovery found a dependency cycle".into())
+        }));
+    }
     Ok(Some(ids))
+}
+
+fn local_refusal(error: &macc_core::MaccError) -> bool {
+    use macc_core::{session_store::checkpoints::recovery, MaccError};
+    match error {
+        MaccError::CheckpointWorktreeReview { .. } => true,
+        MaccError::Validation(message) => {
+            let code = message
+                .strip_prefix("Session store: ")
+                .unwrap_or(message)
+                .split_once(':')
+                .map(|(code, _)| code);
+            matches!(
+                code,
+                Some(
+                    recovery::CODE
+                        | recovery::WORKTREE_DRIFT
+                        | recovery::SIZE_LIMIT
+                        | "DM_PENDING"
+                        | "DM_STALE"
+                )
+            )
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -495,6 +543,34 @@ mod tests {
         let dir = paths.macc_dir.join("checkpoint-test");
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(recover(&paths, &incident, &dir).unwrap().unwrap(), ["A"]);
+    }
+
+    #[test]
+    fn retained_conflict_does_not_veto_independent_native_retry() {
+        let (_temp, paths, mut incident) = fixture(true);
+        let mut b = macc_core::coordinator::model::Task {
+            id: "B".into(),
+            state: "blocked".into(),
+            ..Default::default()
+        };
+        b.task_runtime
+            .set_last_error_details("E903", "checkpoint", "MACC_SESSION_AUTHORITY_BUSY");
+        let mut child = b.clone();
+        child.id = "C".into();
+        child.dependencies = vec!["A".into()];
+        incident.tasks.insert(0, child);
+        incident.tasks.push(b);
+        let storage = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+        let mut snapshot = storage.load_snapshot().unwrap();
+        snapshot.registry.tasks = incident.tasks.clone();
+        storage.save_snapshot(&snapshot).unwrap();
+        let dir = paths.macc_dir.join("log/mixed-checkpoints");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(recover(&paths, &incident, &dir).unwrap().unwrap(), ["B"]);
+        assert!(dir.join("checkpoint-recovery-blocked.json").exists());
+        assert!(!local_refusal(&macc_core::MaccError::Validation(
+            "Session store: database unavailable".into()
+        )));
     }
 
     #[test]

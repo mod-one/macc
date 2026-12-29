@@ -375,3 +375,132 @@ fn current_escalation_is_visible_before_long_initial_diagnosis() {
         "{screen}"
     );
 }
+
+fn with_stop_response(
+    state: &mut AppState,
+    impact: macc_core::coordinator::decisions::ResumeImpact,
+) {
+    let summary = state.coordinator_run_summary.as_mut().unwrap();
+    summary.plan_id = Some("plan-a".into());
+    summary.epoch = 4;
+    summary.resume_blocker = Some(macc_core::coordinator::decisions::ResumeBlocker {
+        job_id: "job-a".into(),
+        plan_id: "plan-a".into(),
+        run_id: "previous".into(),
+        epoch: 4,
+        task_id: "BOOT-VERIFY".into(),
+        impact,
+        reason: "BOOT-VERIFY checkpoint context changed".into(),
+        needs_review: false,
+    });
+}
+
+#[test]
+fn current_resume_failure_precedes_original_stop_and_replaces_stale_advice() {
+    let (_project, mut state) = state_with_worker_and_intervention();
+    with_stop_response(
+        &mut state,
+        macc_core::coordinator::decisions::ResumeImpact::Coordinator,
+    );
+    let live = state
+        .observations
+        .latest
+        .as_mut()
+        .unwrap()
+        .intervention
+        .as_mut()
+        .unwrap();
+    live.kind = macc_core::supervisor::live::SupervisorWorkKind::Response;
+    live.plan_id = Some("other-plan".into());
+    live.status = "analyzing".into();
+    live.active = true;
+    live.reason = Some("Separate response".into());
+    state.coordinator_run_summary.as_mut().unwrap().supervisor = Some(
+        serde_json::from_value(serde_json::json!({
+            "status":"escalated", "diagnosis":"Old escalation", "next_action":"Ask the owner again"
+        }))
+        .unwrap(),
+    );
+    let screen = text(&render(&state, 180, 55));
+    let result = screen.split("LAST RESULT").nth(1).unwrap();
+    assert!(
+        result.find("checkpoint context changed").unwrap()
+            < result.find("Original coordinator stop").unwrap()
+    );
+    assert!(
+        result.contains("Inspect response in Inbox")
+            && !result.contains("Separate response")
+            && result.contains("requires a Windows runner"),
+        "{result}"
+    );
+    assert!(
+        !result.contains("Ask the owner again")
+            && !result.contains("Review the verification request")
+    );
+}
+
+#[test]
+fn another_resume_cannot_replace_the_selected_run_advice() {
+    let (_project, mut s) = state_with_worker_and_intervention();
+    for (run, task) in [("other", "BOOT-VERIFY"), ("previous", "OTHER")] {
+        let live = s
+            .observations
+            .latest
+            .as_mut()
+            .unwrap()
+            .intervention
+            .as_mut()
+            .unwrap();
+        live.kind = macc_core::supervisor::live::SupervisorWorkKind::Response;
+        live.resume_run_id = Some(run.into());
+        live.task_ids = vec![task.into()];
+        live.status = "resume_blocked".into();
+        let screen = text(&render(&s, 150, 45));
+        assert!(!screen.contains("LAST RESULT ·"));
+        assert!(screen.contains("Review the verification request"));
+    }
+}
+
+#[test]
+fn resume_scope_and_action_fit_small_terminals() {
+    use macc_core::coordinator::decisions::ResumeImpact::*;
+    let (_project, mut s) = state_with_worker_and_intervention();
+    for (impact, label) in [
+        (Worker, "Worker only"),
+        (Coordinator, "Coordinator start blocked"),
+    ] {
+        with_stop_response(&mut s, impact);
+        for (width, height) in [(80, 24), (100, 30), (120, 36)] {
+            let screen = text(&render(&s, width, height));
+            assert!(
+                screen.contains(label) && screen.contains("Inspect response in Inbox"),
+                "{screen}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mismatched_stop_scope_preserves_advice() {
+    let (_project, mut s) = state_with_worker_and_intervention();
+    for mismatch in ["plan", "task", "run", "epoch", "unknown"] {
+        with_stop_response(
+            &mut s,
+            macc_core::coordinator::decisions::ResumeImpact::Worker,
+        );
+        let summary = s.coordinator_run_summary.as_mut().unwrap();
+        match mismatch {
+            "plan" => summary.plan_id = Some("other".into()),
+            "task" => summary.task_id = Some("other".into()),
+            "run" => summary.run_id = "other".into(),
+            "epoch" => summary.epoch += 1,
+            _ => summary.plan_id = None,
+        }
+        let screen = text(&render(&s, 150, 45));
+        assert!(
+            screen.contains("Review the verification request")
+                && !screen.contains("Inspect response in Inbox"),
+            "{screen}"
+        );
+    }
+}

@@ -1,30 +1,140 @@
 //! Task-local reconciliation failures must not abort the coordinator refresh loop.
-use super::{model::Task, RuntimeStatus, WorkflowState};
+use super::{
+    decisions::PublishedPrd, model::Task, repair_handoff::checkout, RuntimeStatus, WorkflowState,
+};
+use std::path::Path;
 
 const ERROR_KEY: &str = "retained_reconciliation_error";
 /// Fingerprint of the inputs of the last failed reconciliation.
 const INPUTS_KEY: &str = "retained_reconciliation_inputs";
+const ATTEMPTS_KEY: &str = "retained_reconciliation_attempts";
+
+fn clear_failure(task: &mut Task) {
+    for key in [ERROR_KEY, INPUTS_KEY, ATTEMPTS_KEY] {
+        task.task_runtime.extra.remove(key);
+    }
+}
+
+/// Older versions charged refresh attempts before checkout, then replaced
+/// the lock diagnostic with a generic budget message. The saved reconciliation
+/// failure still identifies those attempts even after that replacement.
+pub(crate) fn discard_cached_checkout_wait(task: &mut Task) -> bool {
+    let cached = task
+        .task_runtime
+        .extra
+        .get(ERROR_KEY)
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(checkout::legacy_wait);
+    if cached {
+        clear_failure(task);
+    }
+    cached
+}
+
+/// Git contention never spends a phase, repair or decision-refresh attempt.
+/// Keep the interrupted invocation binding so the next sync can finish it.
+pub(crate) fn defer_checkout(task: &mut Task, cause: &crate::MaccError) {
+    task.set_workflow_state(WorkflowState::Blocked);
+    let rt = &mut task.task_runtime;
+    let message = cause.to_string();
+    rt.set_status(RuntimeStatus::Idle);
+    rt.clear_last_error_details();
+    rt.extra.remove("native_context_refresh");
+    rt.last_error = Some(message.clone());
+    rt.set_last_error_details("E903", "retained_checkout", message);
+    clear_failure(task);
+}
+
+/// Complete Git inputs identify a deterministic conflict on the first failure.
+/// If Git cannot produce a tree, bound attempts against the remaining evidence
+/// (including an absent reference) without charging checkpoint recovery.
+fn failure_inputs(
+    root: &Path,
+    task: &Task,
+    reference: &str,
+    published_prd: Option<&PublishedPrd>,
+    allow_conflict_repair: bool,
+) -> (String, u64) {
+    use super::repair_handoff::{git, reconcile_inputs};
+    let (stamp, limit) = match reconcile_inputs(root, task, reference) {
+        Some(trees) => (trees, 1),
+        None => {
+            let target = git(
+                root,
+                &["rev-parse", "--verify", &format!("refs/heads/{reference}")],
+            )
+            .ok();
+            let evidence = crate::session_store::checkpoints::recovery::retry_inputs(root, task);
+            (super::decisions::digest(&(target, evidence)), 3)
+        }
+    };
+    let branch = task
+        .worktree_path()
+        .and_then(|path| crate::git::current_branch(Path::new(path)).ok());
+    let journal = std::fs::read(super::worktree_recovery::journal_path(root, &task.id)).ok();
+    let fingerprint = super::decisions::digest(&(
+        reference,
+        stamp,
+        task.worktree_path(),
+        task.branch(),
+        branch,
+        &task.task_runtime.claim_id,
+        task.current_phase(),
+        journal,
+        published_prd.map(PublishedPrd::commit),
+        allow_conflict_repair,
+    ));
+    (fingerprint, limit)
+}
+
+fn failures(task: &Task, inputs: &str) -> u64 {
+    let extra = &task.task_runtime.extra;
+    if extra.get(INPUTS_KEY).and_then(serde_json::Value::as_str) != Some(inputs) {
+        return 0;
+    }
+    extra
+        .get(ATTEMPTS_KEY)
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default()
+}
+
+pub(crate) fn cached_failure(
+    root: &Path,
+    task: &Task,
+    reference: &str,
+    published_prd: Option<&PublishedPrd>,
+) -> bool {
+    if task.workflow_state() != Some(WorkflowState::Blocked)
+        || task.task_runtime.last_error_origin.as_deref() != Some("worktree_ownership")
+        || !task.task_runtime.extra.contains_key(ERROR_KEY)
+        || checkout::busy(task).is_some()
+    {
+        return false;
+    }
+    let (inputs, limit) = failure_inputs(root, task, reference, published_prd, true);
+    failures(task, &inputs) >= limit
+}
 
 pub(crate) fn reconcile(
-    root: &std::path::Path,
+    root: &Path,
     task: &mut Task,
     reference: &str,
-    published_prd: Option<&super::decisions::PublishedPrd>,
+    published_prd: Option<&PublishedPrd>,
     allow_conflict_repair: bool,
 ) -> Option<String> {
-    // A failed attempt is retried only when its inputs changed (reference
-    // tip, worker HEAD, worktree content) or after an explicit unblock moved
-    // the task out of Blocked: an identical retry can only fail identically.
-    let inputs = super::repair_handoff::reconcile_inputs(root, task, reference);
+    // Only durable conflicts can be suppressed by equal Git inputs. A legacy
+    // scratch lock is not part of the candidate and is never reused.
+    discard_cached_checkout_wait(task);
+    if let Some(cause) = checkout::busy(task) {
+        defer_checkout(task, &cause);
+        return None;
+    }
+    let (inputs, limit) =
+        failure_inputs(root, task, reference, published_prd, allow_conflict_repair);
+    let count = failures(task, &inputs);
     if task.workflow_state() == Some(WorkflowState::Blocked)
         && task.task_runtime.extra.contains_key(ERROR_KEY)
-        && inputs.is_some()
-        && task
-            .task_runtime
-            .extra
-            .get(INPUTS_KEY)
-            .and_then(serde_json::Value::as_str)
-            == inputs.as_deref()
+        && count >= limit
     {
         return None;
     }
@@ -37,9 +147,12 @@ pub(crate) fn reconcile(
         |_| Ok(()),
     ) {
         Ok(base) => {
-            task.task_runtime.extra.remove(ERROR_KEY);
-            task.task_runtime.extra.remove(INPUTS_KEY);
+            clear_failure(task);
             Some(base)
+        }
+        Err(error) if checkout::temporary(&error) => {
+            defer_checkout(task, &error);
+            None
         }
         Err(error) => {
             let actual = task
@@ -57,8 +170,7 @@ pub(crate) fn reconcile(
                     let paths = attempt.paths.join(", ");
                     match super::conflict_repair::start(task, attempt) {
                         Ok(()) => {
-                            task.task_runtime.extra.remove(ERROR_KEY);
-                            task.task_runtime.extra.remove(INPUTS_KEY);
+                            clear_failure(task);
                             let _ = super::helpers::append_coordinator_event_with_severity(
                                 root,
                                 "conflict_repair",
@@ -85,18 +197,18 @@ pub(crate) fn reconcile(
                 != Some(super::loop_breaker::normalize(&message));
             task.set_workflow_state(WorkflowState::Blocked);
             task.task_runtime.set_status(RuntimeStatus::Idle);
+            task.task_runtime.clear_last_error_details();
+            task.task_runtime.extra.remove("native_context_refresh");
+            task.task_runtime.last_error = Some(message.clone());
             task.task_runtime
                 .set_last_error_details("E901", "worktree_ownership", &message);
             task.task_runtime
                 .extra
                 .insert(ERROR_KEY.into(), serde_json::json!(message));
-            match &inputs {
-                Some(inputs) => task
-                    .task_runtime
-                    .extra
-                    .insert(INPUTS_KEY.into(), serde_json::json!(inputs)),
-                None => task.task_runtime.extra.remove(INPUTS_KEY),
-            };
+            let count = count.saturating_add(1).min(limit);
+            let extra = &mut task.task_runtime.extra;
+            extra.insert(INPUTS_KEY.into(), serde_json::json!(inputs));
+            extra.insert(ATTEMPTS_KEY.into(), serde_json::json!(count));
             if changed {
                 tracing::warn!(task_id=%task.id,phase=?task.task_runtime.current_phase,error=%error,"Retained task reconciliation blocked; unrelated tasks remain eligible");
                 let _ = super::helpers::append_coordinator_event_with_severity(
@@ -118,9 +230,11 @@ fn has_interrupted_invocation(task: &Task) -> bool {
     let rt = &task.task_runtime;
     rt.current_phase.as_deref() != Some("merge")
         && rt.extra.contains_key("decision_wait")
-        && (rt.last_error_origin.as_deref() == Some("decisions")
-            || (rt.last_error_origin.as_deref() == Some("decision_context_refresh")
-                && rt.extra.contains_key("checkpoint_previous_decision"))
+        && (matches!(
+            rt.last_error_origin.as_deref(),
+            Some("decisions" | "retained_checkout" | "worktree_ownership")
+        ) || (rt.last_error_origin.as_deref() == Some("decision_context_refresh")
+            && rt.extra.contains_key("checkpoint_previous_decision"))
             || (rt.last_error_origin.as_deref() == Some("precondition")
                 && rt.extra.contains_key("suspended_phase")
                 && super::phase_diagnostics::decision_wait_id(task).is_some()))
@@ -144,7 +258,7 @@ pub(crate) fn retained_phase(task: &Task) -> &str {
 }
 
 /// A repaired validation/publication failure must not restart implementation.
-pub fn resume_state(root: &std::path::Path, task: &mut Task) -> WorkflowState {
+pub fn resume_state(root: &Path, task: &mut Task) -> WorkflowState {
     if has_interrupted_invocation(task) {
         if let Some(phase) = interrupted_phase(task) {
             task.task_runtime.current_phase = Some(phase.to_owned());

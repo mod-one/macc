@@ -190,6 +190,16 @@ mod tests {
             "resolved"
         );
         assert_eq!(dm::registry(root).unwrap().tasks[0].state, "blocked");
+        store
+            .revoke(&answered.id, answered.version, "owner", "Withdraw answer")
+            .unwrap();
+        let renewed = snap.ask_owner(root, Some(&c), &next, &question).unwrap();
+        assert_ne!(renewed.id, answered.id);
+        assert_eq!(renewed.status, "pending_human");
+        assert_eq!(
+            snap.ask_owner(root, Some(&c), &next, &question).unwrap().id,
+            renewed.id
+        );
     }
 
     #[test]

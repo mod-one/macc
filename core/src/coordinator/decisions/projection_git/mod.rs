@@ -200,7 +200,7 @@ pub(crate) struct PublishedPrd {
 }
 
 impl PublishedPrd {
-    pub(super) fn commit(&self) -> &str {
+    pub(crate) fn commit(&self) -> &str {
         &self.commit
     }
 

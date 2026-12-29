@@ -79,6 +79,10 @@ impl Store {
         {
             return Ok(false);
         }
+        if let Some(answer) = self.retained_owner_answer(plan, task)? {
+            PendingDecision::for_task(&answer, &task.id).record_binding(&mut task.task_runtime);
+            return Ok(true);
+        }
         let revision = retained_revision(task);
         let target: Option<String> = sql(self.db.query_row(
             "SELECT payload FROM events WHERE plan_id=?1 AND kind=?2 AND json_extract(payload,'$.task_id')=?3 AND json_extract(payload,'$.retained_revision')=?4 ORDER BY seq DESC LIMIT 1",

@@ -47,11 +47,17 @@ pub(super) async fn combine(
         ],
         "preview retained changes",
     )?;
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return Err(checkout::failure(
+            &output,
+            &format!("Cannot preview {stage} merge at {backup}"),
+        ));
+    }
     let data = String::from_utf8(output.stdout)
         .map_err(|_| MaccError::Validation("Non-UTF8 merge path".into()))?;
     let mut fields = data.split('\0');
     let tree = fields.next().unwrap_or_default();
-    if !matches!(output.status.code(), Some(0 | 1)) || tree.is_empty() {
+    if tree.is_empty() {
         return Err(MaccError::Validation(format!(
             "Cannot preview {stage} merge at {backup}: {}",
             String::from_utf8_lossy(&output.stderr)
@@ -122,20 +128,8 @@ pub(super) async fn combine(
         return Err(fail());
     }
     // Import only the reviewed paths, never the temporary checkout's Git metadata.
-    let scratch = tempfile::tempdir().map_err(crate::persistent::error)?;
-    let index = scratch.path().join("resolution-index");
-    let run = |args: &[&str]| -> Result<String> {
-        let out = crate::git::run_git_output_with_env(
-            path,
-            args,
-            &[("GIT_INDEX_FILE", &index.to_string_lossy())],
-            "import resolution",
-        )?;
-        if !out.status.success() {
-            return Err(fail());
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    };
+    let index = checkout::PrivateIndex::new(path)?;
+    let run = |args: &[&str]| index.run(path, args);
     run(&["read-tree", tree])?;
     for (name, mode) in paths.iter().zip(modes) {
         let file = temp.join(name);

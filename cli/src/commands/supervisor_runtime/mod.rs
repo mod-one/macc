@@ -21,6 +21,7 @@ mod report;
 mod responses;
 mod restart_observation;
 mod resume_checks;
+mod resume_observer;
 mod review_protocol_recovery;
 mod scope;
 mod scoped_prd_recovery;
@@ -76,8 +77,9 @@ async fn run_monitor(
     policy: &StopPolicy,
 ) -> Result<()> {
     let config = canonical.automation.supervisor.clone().unwrap_or_default();
+    let mut observer = resume_observer::Observer::default();
     loop {
-        match monitor(paths.clone(), policy).await {
+        match monitor(paths.clone(), policy, &mut observer).await {
             Ok(()) => return Ok(()),
             Err(error) => {
                 record_failure(&paths, &config, &error.to_string())?;
@@ -89,7 +91,11 @@ async fn run_monitor(
     }
 }
 
-async fn monitor(paths: ProjectPaths, policy: &StopPolicy) -> Result<()> {
+async fn monitor(
+    paths: ProjectPaths,
+    policy: &StopPolicy,
+    observer: &mut resume_observer::Observer,
+) -> Result<()> {
     workspace::reconcile(&paths.root)?;
     let ledger_path = paths.root.join(".macc/state/supervisor-interventions.json");
     let mut ledger: policy::Ledger = if ledger_path.exists() {
@@ -121,11 +127,8 @@ async fn monitor(paths: ProjectPaths, policy: &StopPolicy) -> Result<()> {
                 false
             }
         };
-        if let Err(error) =
-            macc_core::coordinator::decisions::refresh_supervised_resume(&paths.root)
-        {
-            tracing::warn!(%error, "Supervisor effects applied; execution tracking requires inspection");
-        }
+        let root = paths.root.clone();
+        observer.tick(move || macc_core::coordinator::decisions::refresh_supervised_resume(&root));
         let canonical = macc_core::load_canonical_config(&paths.config_path)?;
         let config = canonical.automation.supervisor.clone().unwrap_or_default();
         let storage = CoordinatorStoragePaths::from_project_paths(&paths);

@@ -199,6 +199,7 @@ fn retry_worker_locked(
     }
     if let Some((db, _)) = &store {
         for worker in &workers {
+            reservation::check(root, &task.id, worker)?;
             super::super::lifecycle::idle(db, &worker.to_string_lossy())?;
         }
     }

@@ -96,6 +96,10 @@ pub(crate) fn replay_parked(
         if !observed && !reconciled {
             continue;
         }
+        crate::coordinator::task_selector::reconcile_task_blocks(
+            &mut snapshot,
+            &crate::coordinator::helpers::now_iso_coordinator(),
+        );
         // Never hold the progress fence across probes or decision-store locks.
         let guard = progress_store::lock(root)?;
         let mut latest = load(root)?;

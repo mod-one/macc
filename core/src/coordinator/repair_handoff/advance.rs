@@ -71,22 +71,8 @@ impl Advance {
         // pinning the actual index and worktree. The new base owns that path.
         let (local, staged) = if generated_config {
             let without_copy = |tree: &str| -> Result<String> {
-                let scratch = tempfile::tempdir().map_err(crate::persistent::error)?;
-                let file = scratch.path().join("index");
-                let run = |args: &[&str]| -> Result<String> {
-                    let out = crate::git::run_git_output_with_env(
-                        path,
-                        args,
-                        &[("GIT_INDEX_FILE", &file.to_string_lossy())],
-                        "normalize supervisor config",
-                    )?;
-                    if !out.status.success() {
-                        return Err(MaccError::Validation(format!(
-                            "Cannot isolate generated configuration. Original at {backup}"
-                        )));
-                    }
-                    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-                };
+                let index = checkout::PrivateIndex::new(path)?;
+                let run = |args: &[&str]| index.run(path, args);
                 run(&["read-tree", tree])?;
                 run(&[
                     "restore",
@@ -208,6 +194,9 @@ impl Advance {
             ) {
                 if git(path, &["write-tree"])? == self.next_index {
                     git(path, &["read-tree", &self.index])?;
+                }
+                if checkout::temporary(&error) {
+                    return Err(error);
                 }
                 return Err(MaccError::Validation(format!(
                     "Reconciliation deferred: {error}. Original at {}",

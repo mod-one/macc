@@ -261,9 +261,7 @@ pub fn wake_observed_single(paths: &ProjectPaths) -> Result<Option<String>> {
     if !crate::coordinator::resume_check::wake::ready(&paths.root, &config, &registry)? {
         return Ok(None);
     }
-    if let Ok((_, plan)) = decisions::read_active_plan(&paths.root) {
-        decisions::check_supervised_resume(&paths.root, &plan.id)?;
-    }
+    decisions::check_applied_response_launch(&paths.root)?;
     let (startup, supervision) = start_recovered(paths, &config, launch)?;
     Ok(Some(format!("{startup}{supervision}")))
 }

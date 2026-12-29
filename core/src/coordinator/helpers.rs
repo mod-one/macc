@@ -1130,7 +1130,9 @@ pub fn append_structured_event_record(
                     .task_runtime
                     .run_id
                     .as_ref()
-                    .filter(|id| !id.is_empty())
+                    // A native launch receipt belongs to its coordinator epoch.
+                    // The worker can still carry the previous dev claim.
+                    .filter(|id| !id.is_empty() && event.coordinator_epoch.is_none())
                 {
                     run_id_val = id.clone();
                 }
@@ -1288,28 +1290,29 @@ pub fn scoped_prd_for_task(prd_file: &Path, task_id: &str) -> Result<serde_json:
             e
         ))
     })?;
-    let typed_prd = serde_json::from_value::<PrdInput>(prd.clone()).map_err(|e| {
+    project_task_contract(&prd, task_id).map_err(|e| {
         MaccError::Validation(format!(
-            "Failed to parse typed PRD {} for worktree: {}",
-            prd_file.display(),
-            e
+            "Invalid task contract in {}: {e}",
+            prd_file.display()
         ))
-    })?;
+    })
+}
+
+/// Project published and historical graphs with the same device and dependency rules.
+pub(crate) fn project_task_contract(
+    prd: &serde_json::Value,
+    task_id: &str,
+) -> Result<serde_json::Value> {
+    let typed_prd = serde_json::from_value::<PrdInput>(prd.clone())
+        .map_err(|e| MaccError::Validation(format!("Failed to parse typed PRD: {e}")))?;
     let selected = typed_prd
         .tasks
         .into_iter()
         .find(|task| task.id == task_id)
-        .ok_or_else(|| {
-            MaccError::Validation(format!(
-                "Task '{}' not found in PRD {}",
-                task_id,
-                prd_file.display()
-            ))
-        })?;
+        .ok_or_else(|| MaccError::Validation(format!("Task '{task_id}' not found in PRD")))?;
     let selected = serde_json::to_value(selected).map_err(|e| {
         MaccError::Validation(format!(
-            "Failed to serialize typed PRD task '{}' for worktree: {}",
-            task_id, e
+            "Failed to serialize typed PRD task '{task_id}': {e}"
         ))
     })?;
     let mut payload = serde_json::json!({
@@ -1320,7 +1323,7 @@ pub fn scoped_prd_for_task(prd_file: &Path, task_id: &str) -> Result<serde_json:
         "tasks": [selected],
     });
     if payload["tasks"][0]["device_phase"]["mode"] == "session" {
-        payload["validation_contracts"] = validation_contract(&prd, task_id);
+        payload["validation_contracts"] = validation_contract(prd, task_id);
         if super::device_validation::android_session(&payload["tasks"][0]) {
             payload["android_validation"] = true.into();
         }
@@ -1334,10 +1337,20 @@ pub fn write_worktree_prd_for_task(
     worktree_path: &Path,
 ) -> Result<()> {
     let payload = scoped_prd_for_task(prd_file, task_id)?;
+    write_scoped_contract(&payload, task_id, worktree_path)
+}
+
+/// Dispatch and reconciliation must advance the generated-file ownership
+/// record together with the exact contract they verified.
+pub(crate) fn write_scoped_contract(
+    payload: &serde_json::Value,
+    task_id: &str,
+    worktree_path: &Path,
+) -> Result<()> {
     let name = "worktree.prd.json";
     let out_path = worktree_path.join(name);
     let paths = crate::ProjectPaths::from_root(worktree_path);
-    let bytes = serde_json::to_vec_pretty(&payload)
+    let bytes = serde_json::to_vec_pretty(payload)
         .map_err(|e| MaccError::Validation(format!("Failed to serialize scoped PRD: {e}")))?;
     crate::project_ownership::validate_path(&paths, name)?;
     let existing = crate::plan::read_existing(&out_path);

@@ -3,7 +3,7 @@
 use super::*;
 use std::{collections::BTreeMap, path::PathBuf};
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MergeRepair {
     pub worktree: PathBuf,
@@ -52,6 +52,7 @@ pub fn capture(root: &Path, request: &MergeRepair) -> Result<Value> {
     context.validate()?;
     let _guard = lock(root)?;
     let (db, _) = db::active(root)?;
+    reservation::check(root, &context.task_id, &context.worktree)?;
     let active: bool = sql(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM session_leases WHERE owner_worktree_id=?1)",
         [context.worktree.to_string_lossy().as_ref()],

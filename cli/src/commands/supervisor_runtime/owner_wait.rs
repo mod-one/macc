@@ -129,9 +129,31 @@ pub fn pending_roots(root: &Path, incident: &Incident) -> Result<BTreeSet<String
         .collect())
 }
 
+/// A published owner response for the stopped invocation is a native handoff.
+/// The coordinator still performs the checkpoint and worktree reconciliation.
+pub(super) fn resume_after_publication(
+    root: &Path,
+    incident: &Incident,
+) -> Result<Option<Diagnosis>> {
+    if !incident.tasks.iter().any(eligible) || !dm::policy(root)?.enabled {
+        return Ok(None);
+    }
+    let (store, plan) = dm::active_plan(root)?;
+    let mut ids = Vec::new();
+    for task in incident.tasks.iter().filter(|t| eligible(t)) {
+        if store.retained_owner_answer(&plan, task)?.is_some() {
+            ids.push(task.id.clone());
+        }
+    }
+    Ok((!ids.is_empty()).then(|| Diagnosis {
+        summary:format!("Owner decision applied for {}. Resume retained work under the published contract. Acceptance remains open.", ids.join(", ")),
+        restart_only:true,task_ids:ids,..Default::default()
+    }))
+}
+
 fn eligible(task: &Task) -> bool {
     task.state == "blocked"
-        && task.current_phase() == "dev"
+        && matches!(task.current_phase(), "dev" | "review" | "fix" | "test")
         && task.task_runtime.last_error_code.as_deref() == Some("E902")
         && task.task_runtime.completion_kind.as_deref() == Some("error_with_changes")
         && task.has_worktree_attached()

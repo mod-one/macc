@@ -356,17 +356,17 @@ pub fn graph_challenge(
 impl Store {
     pub(super) fn graph_authority(
         &self,
+        p: &Policy,
         plan: &Plan,
         patch: &Patch,
         source: Option<&str>,
         actor: &str,
         proof: Option<&Attestation>,
     ) -> crate::Result<String> {
-        let p = policy(&self.root)?;
         if p.trust_mode != "secure_approval" {
             return Ok(actor.into());
         }
-        verify_attestation(&self.root,&p,proof.ok_or_else(||error("Secure graph changes require an isolated attestation; preview an exact graph challenge first"))?,"graph.mutate",&digest(&graph_challenge(plan,patch,source,&p)),chrono::Utc::now().timestamp())
+        verify_attestation(&self.root,p,proof.ok_or_else(||error("Secure graph changes require an isolated attestation; preview an exact graph challenge first"))?,"graph.mutate",&digest(&graph_challenge(plan,patch,source,p)),chrono::Utc::now().timestamp())
     }
 }
 pub(super) fn transport_authority(

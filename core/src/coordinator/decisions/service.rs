@@ -61,7 +61,7 @@ pub fn read_active_plan(root: &Path) -> Result<(Store, Plan)> {
     Ok((store, plan))
 }
 
-fn stored_plan_for_display(root: &Path) -> Result<Option<(Store, Plan)>> {
+pub(super) fn stored_plan_for_display(root: &Path) -> Result<Option<(Store, Plan)>> {
     let Some(store) = Store::inspect_registered(root)? else {
         return Ok(None);
     };

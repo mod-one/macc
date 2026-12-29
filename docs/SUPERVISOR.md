@@ -48,8 +48,13 @@ See [resuming a blocked task](resume-checks/README.md) for supervisor-authored r
 8. Restart the managed coordinator, wait for readiness and observe the repaired
    roots making progress (or a successful completed run) before reporting
    `recovered`. At least one root must progress and none may be blocked; others
-   can stay queued behind the concurrency limit. A live launcher alone is
-   insufficient. With `auto_restart: false`, report `repair_integrated` and show
+   can stay queued behind the concurrency limit. The observer checks every
+   selected root for new failures before waiting on a retained E902. It matches
+   the managed child and requires a live performer or a dispatch event from the
+   new run and epoch. Native test, review, fix and merge attempts record
+   `phase_dispatched` when execution begins, even if they reuse an earlier
+   worker claim. A retained state or a phase preparation alone is insufficient.
+   With `auto_restart: false`, report `repair_integrated` and show
    the manual start command.
 
 Restart without repair: when the engine failed or crashed while every incident
@@ -526,8 +531,68 @@ supervisor may also identify an independent repair and list its exact files.
 With repair and independent AI verification enabled, MACC validates this scope
 in isolation and records `independent-repair.json`. Changes stay in the
 supervisor worktree. Publication, worker handoff and acceptance remain blocked.
-After the answer is reconciled, the watchdog refreshes the diagnosis against
-the current contract. The normal verification and handoff rules still apply.
+If the answer publishes a revised contract while the coordinator is stopped,
+MACC matches the publication to the retained attempt, phase and checkpoint.
+With automatic restart enabled and restart budget available, the supervisor
+requests a coordinator restart. The coordinator verifies the retained work
+and resumes the phase under the revised contract. The original owner answer
+still identifies the same topic after unrelated publications. MACC checks the
+authority and exact operation of every intervening publication. It compares
+the task, its transitive dependencies and covered acceptance criteria at each
+step. Reverting a change cannot restore an expired or invalidated answer.
+An unrelated editor change needs a journaled authorization under the current
+policy. If an older entry lacks this proof, MACC withholds automatic reuse.
+A change to the worker contract needs its own task-scoped decision receipt.
+
+An agent repeating a resolved question gets one opportunity to reassess the
+recorded answer. Another duplicate leaves the task under native recovery
+and independent repairs can proceed. It creates no Inbox item, protocol
+correction or automatic permission to retry. A revoked answer cannot satisfy
+a renewed question about the same topic.
+All acceptance tests, independent verification and handoff rules still apply.
+
+Coordinator Live shows the supervisor’s current activity separately from the
+last coordinator stop. A response replaces the stop’s advice only when the
+plan, task, run, coordinator epoch and retained claim match. Older responses
+without a verifiable incident remain available in the Inbox. The original
+stop stays below the current cause and action.
+
+`start_blocked` means the response prevents this plan from starting.
+`worker_blocked` means the affected worker cannot resume and independent
+work can proceed. When the scope cannot be verified, the supervisor row keeps
+the recorded status, such as `resume_blocked`. Launch checks use the active
+PRD, including newly published tasks. If a retained checkpoint fails but an
+independent branch remains, native sync rechecks the affected task before
+dispatch. Unresolved drift blocks that task (E903) and its dependants (E905).
+Registry sync updates each dependency chain before saving. When a root returns
+to `todo`, dependants lose its old E905 explanation in the same snapshot.
+Other blockers still apply. Dispatch waits for each prerequisite to be satisfied.
+If every remaining branch is affected, launch returns the checkpoint diagnostic.
+An invalid plan projection still prevents launch.
+
+Automatic sync counts failed decision previews, checkpoint refreshes and
+post-checkout validations separately. Three failures at the same step with
+unchanged inputs suspend that step. A changed assignment, plan, policy or
+checkpoint, or new worker evidence, allows another check. Reinstating a wait
+marker or renewing a session heartbeat does not renew the budget. A successful step clears its own failures.
+Git reconciliation caches a refusal immediately when it can identify the
+full candidate and target. When Git cannot read a tree or reference, it
+allows up to three failures against the remaining evidence. Temporary Git
+locks and session authority contention do not consume checkpoint attempts.
+These limits do not grant any additional worker, repair or review attempts.
+
+The supervisor prioritizes independent repairs over restart-only work. It records
+the deferred tasks in `deferred-roots.json` and checks restart progress against
+the tasks it actually requeued. During native recovery, a task-specific refusal
+is recorded in `checkpoint-recovery-blocked.json`. Independent checkpoints can
+still resume. A shared storage failure stops the recovery.
+
+The supervisor runs one resume preview
+at a time in the background, including across monitor retries. Watchdog checks
+continue during the scan. The coordinator checks the current state synchronously
+before launch.
+Check the retained work and the response details before retrying.
+You do not need to submit the same answer again.
 
 An older unbound manual packet that merely repeats an acceptance criterion
 can be retired when its exact recorded version still matches the failed delivery

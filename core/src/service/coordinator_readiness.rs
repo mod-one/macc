@@ -1,6 +1,20 @@
 //! Wait for the managed runtime, not merely successful fork/exec of its launcher.
 use crate::{MaccError, ProjectPaths, Result};
 use std::time::{Duration, Instant};
+
+/// The managed PID belongs to the shell. Only its ready child owns a run.
+pub fn ready_child(paths: &ProjectPaths, pid: i32) -> Option<i64> {
+    let ready = paths
+        .macc_dir
+        .join(format!("state/managed-command-results/run-{pid}.ready"));
+    std::fs::read_to_string(ready)
+        .ok()?
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|pid| *pid > 0)
+}
+
 pub fn wait(paths: &ProjectPaths, pid: i32, timeout: Duration) -> Result<()> {
     let timeout = timeout.max(super::preparation::startup_timeout(&paths.root)?);
     let deadline = Instant::now() + timeout;
@@ -18,18 +32,8 @@ pub fn wait(paths: &ProjectPaths, pid: i32, timeout: Duration) -> Result<()> {
                 &format!("Coordinator failed during startup (exit {})", code.trim()),
             ));
         }
-        let ready = paths.root.join(format!(
-            ".macc/state/managed-command-results/run-{pid}.ready"
-        ));
-        if let Ok(child) = std::fs::read_to_string(ready) {
-            if child
-                .trim()
-                .parse::<i64>()
-                .ok()
-                .is_some_and(crate::coordinator::helpers::is_pid_running)
-            {
-                return Ok(());
-            }
+        if ready_child(paths, pid).is_some_and(crate::coordinator::helpers::is_pid_running) {
+            return Ok(());
         }
         if Instant::now() >= deadline {
             return Err(startup_error(
@@ -58,7 +62,6 @@ pub fn performer_started(task: &crate::coordinator::model::Task, run_id: &str, e
 /// Observe only events belonging to this launcher's child, within the CLI latency budget.
 pub(crate) fn observe_resume(paths: &ProjectPaths, pid: i32, timeout: Duration) -> Result<String> {
     let results = paths.macc_dir.join("state/managed-command-results");
-    let ready = results.join(format!("run-{pid}.ready"));
     let exit = results.join(format!("run-{pid}.exit"));
     let deadline = Instant::now() + timeout;
     let reader = crate::coordinator_storage::CoordinatorReader::for_project(paths)?;
@@ -73,11 +76,9 @@ pub(crate) fn observe_resume(paths: &ProjectPaths, pid: i32, timeout: Duration) 
                 &format!("Run stopped (exit {})", code.trim()),
             ));
         }
-        let child = std::fs::read_to_string(&ready)
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok());
+        let child = ready_child(paths, pid);
         if let Some(tick) = crate::coordinator::tick_progress::read(&paths.root)?.filter(|tick| {
-            Some(tick.pid) == child
+            Some(i64::from(tick.pid)) == child
                 && tick.process_identity.is_some()
                 && tick.process_identity
                     == crate::process_ownership::process_identity(tick.pid.into())

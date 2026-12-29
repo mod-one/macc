@@ -16,6 +16,7 @@ pub fn prepare(root: &Path, request: &ContextRequest) -> Result<PreparedContext>
             acknowledgement: None,
         });
     }
+    reservation::check_identity(root, &request.identity)?;
     let policy = policy::load(root)?;
     let mut c = make(root, &a, request, "invocation_started")?;
     c.validation["max_content_bytes"] = json!(policy.checkpoints.max_content_bytes);

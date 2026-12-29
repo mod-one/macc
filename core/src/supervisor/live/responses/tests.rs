@@ -89,7 +89,7 @@ fn applied_effects_with_blocked_resume_keep_the_row_without_claiming_activity() 
     assert!(!live.active);
     assert_eq!(
         live.activity.as_deref(),
-        Some("Plan effects applied; worker restart blocked")
+        Some("Recorded resume issue. Current launch impact unverified")
     );
     assert!(live.reason.unwrap().contains("CORE: Review"));
     job.resume[0].status = "context_acknowledged".into();
@@ -199,4 +199,27 @@ fn response_selection_does_not_hide_an_active_repair_behind_a_failed_job() {
         super::super::select(Some(response), Some(repair.clone())),
         Some(repair)
     );
+}
+
+#[test]
+fn active_plan_blocker_precedes_unrelated_or_ready_responses() {
+    let mut blocked = job("applied");
+    blocked.resume = vec![crate::coordinator::decisions::ResponseResume {
+        task_id: "CHILD".into(),
+        plan_id: blocked.plan_id.clone(),
+        status: "blocked".into(),
+        ..Default::default()
+    }];
+    let mut other = blocked.clone();
+    other.plan_id = "another".into();
+    other.resume[0].plan_id = other.plan_id.clone();
+    other.recorded_at = "2026-12-05".into();
+    let mut ready = blocked.clone();
+    ready.recorded_at = "2026-12-06".into();
+    ready.resume[0].status = "ready".into();
+    let jobs = [blocked, other, ready];
+    let selected = select(&jobs, Some("plan-1")).unwrap();
+    assert_eq!(selected.plan_id, "plan-1");
+    assert_eq!(from_job(selected, None, None, None).task_ids, vec!["CHILD"]);
+    assert_eq!(resume::pending(selected).unwrap().status, "blocked");
 }

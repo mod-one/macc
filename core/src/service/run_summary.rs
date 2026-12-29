@@ -33,6 +33,11 @@ pub struct CoordinatorRunSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
+    /// Independently scoped to the displayed stop, irrespective of live supervisor activity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_blocker: Option<crate::coordinator::decisions::ResumeBlocker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scoped_prd: Option<crate::coordinator::scoped_prd::Incident>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor: Option<SupervisorAnnotation>,
@@ -108,6 +113,17 @@ pub fn load_project_run_summary(
         .as_deref()
         .and_then(|id| registry.find_task(id))
     {
+        summary.resume_blocker = crate::coordinator::decisions::stop_blocker(
+            &paths.root,
+            registry,
+            task,
+            &summary.run_id,
+            summary.epoch,
+        )
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "Cannot verify response scope for the last coordinator stop");
+            None
+        });
         refresh_resolved_decision(paths, task, &mut summary)?;
         refresh_provider_error(sqlite, task, &mut summary)?;
         if crate::coordinator::phase_diagnostics::retained_apply_failure(task) {
@@ -353,11 +369,24 @@ pub fn load_latest_run_summary(
     Ok(Some(CoordinatorRunSummary {
         run_id: latest.run_id.clone(),
         epoch: latest.epoch,
+        plan_id: blocked_task
+            .filter(|t| {
+                t.task_runtime.run_id.as_deref() == Some(&latest.run_id)
+                    && t.task_runtime.coordinator_epoch == Some(latest.epoch)
+            })
+            .and_then(|_| {
+                registry
+                    .extra
+                    .get("decision_plan_id")?
+                    .as_str()
+                    .map(str::to_owned)
+            }),
         task_revision: blocked_task
             .map(crate::coordinator::control::task_revision)
             .transpose()?,
         scoped_prd: None,
         checkpoint_prelaunch,
+        resume_blocker: None,
         supervisor: None,
         status: latest.status.clone(),
         severity: severity.to_string(),

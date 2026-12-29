@@ -690,6 +690,7 @@ pub fn apply_dispatch_pid(task: &mut Value, pid: Option<i64>) {
 }
 
 fn apply_dispatch_claim_typed(task: &mut Task, update: &DispatchClaimUpdate) {
+    crate::session_store::checkpoints::recovery::handoff::transfer_claim(task, update);
     let tool_changed = task
         .task_tool()
         .or(task.task_runtime.last_session_tool.as_deref())

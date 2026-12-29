@@ -556,11 +556,8 @@ pub fn sync_registry_from_prd_native(
             ));
         }
     }
-    let reconciled_blocks = crate::coordinator::task_selector::reconcile_task_blocks(
-        &mut registry,
-        &now_iso_coordinator(),
-    );
-    crate::coordinator::decisions::sync(repo_root, prd_file, &mut registry)?;
+    let reconciled_blocks =
+        crate::coordinator::decisions::sync_with_blocks(repo_root, prd_file, &mut registry)?;
     registry.recompute_resource_locks(&now_iso_coordinator());
     let changed = registry != stored;
     if changed {
@@ -1208,6 +1205,11 @@ async fn advance_owned(
                     &mut state.merge_join_set,
                     merge_timeout,
                     move || {
+                        super::phase_runner::record_phase_dispatch(
+                            &repo,
+                            &task_for_worker,
+                            "merge",
+                        );
                         coordinator_runtime::merge_task_with_policy_native(
                             &repo,
                             &task_for_worker,

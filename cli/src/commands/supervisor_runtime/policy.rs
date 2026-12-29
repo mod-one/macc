@@ -385,7 +385,7 @@ pub fn next_action(pending: &Pending, report: &Intervention, max_attempts: u32) 
         }
     }
     if report.status == "ready_to_resume" {
-        return Some("Worker recovery completed. Start `macc coordinator run` when ready.".into());
+        return Some("Start `macc coordinator run` to validate and resume retained work.".into());
     }
     if report.status == super::tool_pool::WAITING_TOOL {
         return Some("No action needed: the supervisor retries when a tool is available (see detail). Add another tool to `tools.enabled` to give it a fallback.".into());
@@ -440,7 +440,13 @@ pub fn next_action(pending: &Pending, report: &Intervention, max_attempts: u32) 
     }
     let human = report.diagnosis.as_ref().is_some_and(|d| d.requires_human)
         || report.detail.contains(super::repair::HUMAN_DECISION);
-    let action = if report.detail.contains("MACC-REPAIR-CONFLICT") {
+    let action = if report
+        .detail
+        .contains(macc_core::session_store::checkpoints::recovery::CODE)
+        && report.restart_only
+    {
+        "Inspect checkpoint recovery and the retained diff before resuming. Do not repeat a resolved decision.".into()
+    } else if report.detail.contains("MACC-REPAIR-CONFLICT") {
         format!("Inspect the conflicting paths and recovery refs above. Resolve the outstanding conflict in the owning worktree, preserve the other edits, then run `{RETRY}`.")
     } else if report.detail.contains("Reconciliation deferred") {
         format!("Check reconciliation.json, branch ownership and the retained index. Retry with `{RETRY}` once the reference and worktrees are stable.")

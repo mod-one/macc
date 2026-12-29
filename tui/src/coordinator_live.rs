@@ -1,5 +1,6 @@
 use super::*;
 mod live_table;
+mod resume;
 pub(super) fn draw(f: &mut Frame, state: &AppState, body_area: Rect) {
     let theme = theme();
     let snapshot = state.observations.latest.as_ref();
@@ -377,7 +378,12 @@ pub(super) fn draw(f: &mut Frame, state: &AppState, body_area: Rect) {
         let mut logs_lines = Vec::new();
         let panel_title;
         if !coordinator_active {
-            panel_title = "LAST RESULT";
+            let blocked_resume = resume::prepend(
+                state.coordinator_run_summary.as_ref(),
+                body_chunks[2],
+                &mut logs_lines,
+            );
+            panel_title = blocked_resume.unwrap_or("LAST RESULT");
             if let Some(summary) = state.coordinator_run_summary.as_ref() {
                 let severity_style = match summary.severity.as_str() {
                     "error" => Style::default().fg(theme.bad).add_modifier(Modifier::BOLD),
@@ -410,7 +416,11 @@ pub(super) fn draw(f: &mut Frame, state: &AppState, body_area: Rect) {
                         Style::default().fg(theme.muted),
                     ),
                 ]));
-                if let Some(note) = &summary.supervisor {
+                if let Some(note) = summary
+                    .supervisor
+                    .as_ref()
+                    .filter(|_| blocked_resume.is_none())
+                {
                     if let Some(lines) = crate::supervisor::escalation(note, body_area.width.into())
                     {
                         logs_lines.push(Line::styled(
@@ -503,10 +513,11 @@ pub(super) fn draw(f: &mut Frame, state: &AppState, body_area: Rect) {
                         Span::raw(summary.dependent_task_ids.join(", ")),
                     ]));
                 }
-                if !summary
-                    .supervisor
-                    .as_ref()
-                    .is_some_and(|s| s.status == "escalated" && s.next_action.is_some())
+                if blocked_resume.is_none()
+                    && !summary
+                        .supervisor
+                        .as_ref()
+                        .is_some_and(|s| s.status == "escalated" && s.next_action.is_some())
                 {
                     logs_lines.push(Line::from(vec![
                         Span::styled("Next: ", Style::default().fg(theme.accent)),

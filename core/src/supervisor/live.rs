@@ -52,6 +52,11 @@ pub struct SupervisorLive {
     pub status: String,
     pub attempt: u64,
     pub incident_id: String,
+    /// Original coordinator run for a retained response. Distinct from a repair incident.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_impact: Option<crate::coordinator::decisions::ResumeImpact>,
     /// Diagnosed root tasks, or the incident's candidates before diagnosis.
     pub task_ids: Vec<String>,
     pub tool: Option<String>,
@@ -216,6 +221,8 @@ fn from_report(report: &Value, running: bool) -> Option<SupervisorLive> {
             .get("attempt")
             .and_then(Value::as_u64)
             .unwrap_or(0),
+        resume_run_id: None,
+        resume_impact: None,
         incident_id: text("/incident/id").unwrap_or_default(),
         task_ids,
         tool: text("/tool"),

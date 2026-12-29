@@ -3,7 +3,7 @@ use macc_core::supervisor::live::{SupervisorLive, SupervisorWorkKind};
 use macc_core::ProjectPaths;
 use serde_json::Value;
 /// Keep the action on screen even when the previous diagnosis is several pages.
-fn compact(reason: &str, limit: usize) -> String {
+pub(crate) fn compact(reason: &str, limit: usize) -> String {
     let line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
     if let Some((end, _)) = line.char_indices().nth(limit) {
         format!("{}…", &line[..end])
@@ -68,6 +68,15 @@ pub fn status_strip(paths: &ProjectPaths) -> Option<String> {
     ))
 }
 
+fn status_label(work: &SupervisorLive) -> &str {
+    use macc_core::coordinator::decisions::ResumeImpact;
+    match work.resume_impact {
+        Some(ResumeImpact::Coordinator) => "start_blocked",
+        Some(ResumeImpact::Worker) => "worker_blocked",
+        None => &work.status,
+    }
+}
+
 fn work_status(health: &str, work: &SupervisorLive) -> String {
     let label = if work.active {
         "active"
@@ -78,7 +87,7 @@ fn work_status(health: &str, work: &SupervisorLive) -> String {
     };
     format!(
         "Supervisor: {health} | {label}: {} · {}",
-        work.status,
+        status_label(work),
         work.subject()
     )
 }
@@ -117,7 +126,7 @@ pub fn row_cells(live: &SupervisorLive, now: chrono::DateTime<chrono::Utc>) -> [
         marker.into(),
         WORKER_LABEL.into(),
         live.subject(),
-        live.status.clone(),
+        status_label(live).into(),
         live.tool.clone().unwrap_or_else(|| "-".into()),
         live.model.clone().unwrap_or_else(|| "-".into()),
         live.effort.clone().unwrap_or_else(|| "-".into()),
@@ -164,6 +173,16 @@ pub fn detail(
         },
         DetailKind::Info,
     )];
+    if live.kind == SupervisorWorkKind::Response {
+        if let Some(plan) = &live.plan_id {
+            let run = live
+                .resume_run_id
+                .as_ref()
+                .map(|id| format!(" · run {id}"))
+                .unwrap_or_default();
+            lines.push(("Plan:       ", format!("{plan}{run}"), DetailKind::Info));
+        }
+    }
     if let Some(notice) = &live.cleanup_notice {
         lines.push(("Worktree:   ", notice.clone(), DetailKind::Info));
     }
@@ -263,6 +282,8 @@ mod tests {
             status: if active { "validating" } else { "escalated" }.into(),
             attempt: 1,
             incident_id: "run-1-2".into(),
+            resume_run_id: None,
+            resume_impact: None,
             task_ids: vec!["WEB-BFF-002".into()],
             tool: Some("claude".into()),
             model: Some("review-model".into()),
@@ -372,6 +393,28 @@ mod tests {
             .iter()
             .any(|(_, text, _)| text.contains("not proof of progress")));
         assert!(!lines.iter().any(|(label, _, _)| *label == "Repairing:  "));
+    }
+
+    #[test]
+    fn response_status_distinguishes_launch_scope_and_unknown_history() {
+        use macc_core::coordinator::decisions::ResumeImpact;
+        let mut live = sample(false);
+        live.kind = SupervisorWorkKind::Response;
+        live.status = "resume_blocked".into();
+        live.plan_id = Some("plan-a".into());
+        live.resume_run_id = Some("run-a".into());
+        for (impact, label) in [
+            (None, "resume_blocked"),
+            (Some(ResumeImpact::Coordinator), "start_blocked"),
+            (Some(ResumeImpact::Worker), "worker_blocked"),
+        ] {
+            live.resume_impact = impact;
+            assert_eq!(row_cells(&live, now())[3], label);
+            assert!(work_status("healthy", &live).contains(label));
+            assert!(detail(&live, now())
+                .iter()
+                .any(|(_, line, _)| line == "plan-a · run run-a"));
+        }
     }
 
     #[test]

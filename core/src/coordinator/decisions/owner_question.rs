@@ -14,6 +14,8 @@ pub(super) fn owner_only(request: &Request, origin: &str) -> bool {
 }
 
 impl Decision {
+    /// Direct subject match only. Use Store::applicable_owner_answers before
+    /// relying on a decision across plan revisions.
     pub fn current_owner_answer(&self, plan: &Plan) -> bool {
         self.is_owner_question()
             && self.status == "resolved"
@@ -40,6 +42,31 @@ pub struct OwnerQuestion {
 }
 
 impl OwnerQuestion {
+    /// Match the exact task, topic and original subject. The caller supplies
+    /// decisions whose authority on the active plan has already been checked.
+    pub fn matches_answer(&self, answer: &Decision) -> bool {
+        answer.is_owner_question()
+            && answer.status == "resolved"
+            && answer.request.task_id == self.task_id
+            && answer.resolution.as_ref().is_some_and(|r| !r.advisory)
+            && self.same_topic(answer)
+    }
+
+    fn topic_key(&self, subject: &str) -> String {
+        format!("{PREFIX}{}", digest(&(&self.task_id, &self.topic, subject)))
+    }
+
+    fn same_topic(&self, d: &Decision) -> bool {
+        let key = self.topic_key(&d.subject_digest);
+        d.request.topic.as_deref().is_some_and(|topic| {
+            topic == key
+                || topic
+                    .strip_prefix(&key)
+                    .and_then(|s| s.strip_prefix("/renew/"))
+                    .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+        })
+    }
+
     pub fn validate(&self) -> crate::Result<()> {
         if self.topic.is_empty()
             || self.topic.len() > 96
@@ -72,17 +99,25 @@ impl OwnerQuestion {
                 "Owner question task contract changed during diagnosis",
             ));
         }
-        let topic = format!(
-            "{PREFIX}{}",
-            digest(&(&self.task_id, &self.topic, contract))
-        );
-        if let Some(old) = store.decisions(&plan.id)?.into_iter().find(|d| {
-            d.is_owner_question()
-                && d.request.topic.as_deref() == Some(&topic)
-                && d.request.task_id == self.task_id
-                && d.subject_digest == contract
+        let mut topic = self.topic_key(contract);
+        let answers = store.applicable_owner_answers(&plan, &self.task_id)?;
+        if let Some(old) = store.decisions(&plan.id)?.into_iter().rev().find(|d| {
+            d.is_owner_question() && d.request.task_id == self.task_id && self.same_topic(d)
         }) {
-            return Ok(old);
+            if let Some(answer) = answers.into_iter().find(|d| d.id == old.id) {
+                return Ok(answer);
+            }
+            // An answer in reconciliation already has an owner. Do not
+            // open a competing question while its publication is pending.
+            if !matches!(
+                old.status.as_str(),
+                "resolved" | "revoked" | "superseded" | "expired"
+            ) {
+                return Ok(old);
+            }
+            // Semantic deduplication also includes the topic. A revoked or
+            // superseded decision must never be returned by that fallback.
+            topic.push_str(&format!("/renew/{}", old.id));
         }
         let request = serde_json::from_value(json!({
             "task_id": self.task_id, "scope":"task", "kind":"clarification",

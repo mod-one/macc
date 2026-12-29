@@ -114,6 +114,31 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
         ))
     })
 }
+fn diagnosis_decisions(
+    root: &Path,
+    incident: &Incident,
+) -> Result<Vec<macc_core::coordinator::decisions::Decision>> {
+    let mut pending = Vec::new();
+    if macc_core::coordinator::decisions::policy(root)?.enabled {
+        let (store, plan) = macc_core::coordinator::decisions::active_plan(root)?;
+        let mut seen = std::collections::BTreeSet::new();
+        for task in incident.tasks.iter().chain(&incident.parked_tasks) {
+            for answer in store.applicable_owner_answers(&plan, &task.id)? {
+                if seen.insert(answer.id.clone()) {
+                    pending.push(answer);
+                }
+            }
+            if let Some(wait) = macc_core::coordinator::decisions::pending_for_task(root, &task.id)?
+            {
+                if seen.insert(wait.id.clone()) {
+                    pending.push(store.decision(&wait.id)?);
+                }
+            }
+        }
+    }
+    Ok(pending)
+}
+
 pub async fn diagnose(
     agent: &Agent,
     root: &Path,
@@ -126,27 +151,8 @@ pub async fn diagnose(
     let evidence =
         serde_json::to_string_pretty(incident).map_err(|e| MaccError::Validation(e.to_string()))?;
     let prompt=format!("You are the MACC supervisor diagnosing a coordinator incident. Project: {}. Isolated analysis worktree: {}. Read the original coordinator and performer logs under {}/.macc/log, the task requirements and source. Identify root causes, distinguishing project defects, missing migrations, external conditions, and MACC defects. Prefer recorded unmet_preconditions/result_explanation over normalized error fragments. Do not edit source, reset files, invoke a coordinator, change task state, or approve human gates. Write exactly one JSON object to .macc/supervisor-diagnosis.json: {{\"summary\":\"evidence-based diagnosis\",\"repairable\":true,\"requires_human\":false,\"restart_only\":false,\"task_ids\":[\"root task ids verified by evidence\"],\"macc_findings\":[\"MACC dysfunction and concrete improvement suggestions\"],\"macc_repair_required\":false,\"external_prerequisites\":[]}}. Set restart_only=true when no source change is needed and restarting the coordinator resumes the work: the coordinator stopped on a MACC engine error or a transient condition while the root tasks were intact (for example between phases: testing, reviewing, changes_requested), and their pending phase (test, review, fix, merge) will handle any project finding such as a changes-requested review. A missing human decision, external credential or explicit operator gate requires_human=true. Source/schema fixes are repairable by this authorized supervisor even when outside the original task's writable scope; a task with out_of_scope_fix names the paths, owned by another module, where its precondition must be fixed (for example an API route whose declared audience or contract does not serve the consuming web task). For an external quota, also include retry_at as an absolute RFC3339 provider reset time and unavailable_tool as its tool ID when supported by evidence; omit them when unknown. Set macc_repair_required=true when an installed MACC defect must be fixed before the selected tasks can complete; source repair here targets only the application, never the MACC product or generated .macc runtime. List concrete unavailable devices, external approvals or credentials under external_prerequisites; do not claim source edits can supply them. Keep non-blocking MACC improvement ideas in macc_findings with macc_repair_required=false. Diagnose first; do not repair in this phase.\nIncident:\n{evidence}",root.display(),worktree.display(),root.display());
-    let mut pending = Vec::new();
-    if macc_core::coordinator::decisions::policy(root)?.enabled {
-        let (store, plan) = macc_core::coordinator::decisions::active_plan(root)?;
-        for d in store.decisions(&plan.id)? {
-            if d.current_owner_answer(&plan)
-                && incident.tasks.iter().any(|t| t.id == d.request.task_id)
-            {
-                pending.push(d);
-            }
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for task in incident.tasks.iter().chain(&incident.parked_tasks) {
-            if let Some(wait) = macc_core::coordinator::decisions::pending_for_task(root, &task.id)?
-            {
-                if seen.insert(wait.id.clone()) {
-                    pending.push(store.decision(&wait.id)?);
-                }
-            }
-        }
-    }
-    let prompt=format!("{prompt}\nNative pending prerequisites and resolved owner answers (respect their exact scope, version and status): {}. A blocked_external status is not proof that a human decision is required: first distinguish a repairable source precondition from a missing device, credential, approval or authority. Source recovery can be automated only for explicit intervention.source_repair_paths, under the native policy and independent verification. Legacy or actual physical interventions must remain attributed and unresolved; diagnose them without fabricating results. Never use restart_only while an unresolved prerequisite still applies.\n",serde_json::to_string(&pending).map_err(|e|MaccError::Validation(e.to_string()))?);
+    let pending = diagnosis_decisions(root, incident)?;
+    let prompt=format!("{prompt}\nNative pending prerequisites and resolved owner answers (respect their exact scope, version and status; never request an already resolved rule again): {}. A blocked_external status is not proof that a human decision is required: first distinguish a repairable source precondition from a missing device, credential, approval or authority. Source recovery can be automated only for explicit intervention.source_repair_paths, under the native policy and independent verification. Legacy or actual physical interventions must remain attributed and unresolved; diagnose them without fabricating results. Never use restart_only while an unresolved prerequisite still applies.\n",serde_json::to_string(&pending).map_err(|e|MaccError::Validation(e.to_string()))?);
     let recovery_evidence = macc_core::session_store::checkpoints::recovery::diagnostics(root)?;
     let prompt = format!("{prompt}\nStructured checkpoint recovery evidence: {recovery_evidence:?}. MACC-CHECKPOINT-CONTEXT-DRIFT is an execution-context problem, separate from eventual device acceptance evidence. Contract changes require explicit reviewed reconciliation; never approve them by editing runtime files.\nOnly incident task IDs belong in task_ids. Put other tasks mentioned as context in related_task_ids; they cannot authorize any repair or task-state change.\nIncident parked_tasks are todo tasks the stopped run left on a retained worktree that the dispatcher will not resume (\"worktree attached, not resumable\"); no other report names them. Diagnose why each lost its resume authorization (for example an answered decision whose planning attempt never ran) and report it: name them in related_task_ids, never in task_ids, and record a MACC defect in macc_findings when the evidence shows one. Never treat a parked task's operator unblock evidence as an approved contract change.");
     let prompt = format!("{prompt}\nA {code} diagnostic is a decision prompt byte-budget prerequisite. Its required_bytes, budget_bytes and section sizes are authoritative runtime evidence. Do not repair application source or fabricate acceptance to solve it. Review the configured limit or request a MACC projection correction; never silently override a user-configured cap. The default for new policies is 131072 bytes. Large prerequisite/plan sources have pinned, scoped context-source reads; applicable decisions must retain their exact wording.",code=macc_core::coordinator::decisions::CONTEXT_BUDGET_CODE);
@@ -195,6 +201,27 @@ pub async fn diagnose(
             "Protocol correction modified source; no recovery authorized".into(),
         ));
     }
+    // Reject a repeated question before binding any group. Give the agent
+    // one opportunity to use the published answer without granting a retry,
+    // a review, a repair or any authority to clear the original task.
+    let answered = response.repeated_answers(root, incident)?;
+    let response = if !answered.is_empty() {
+        let answers = serde_json::json!(answered);
+        let path = worktree.join(".macc/supervisor-diagnosis.json");
+        remove_response(&path)?;
+        let prompt=format!("{prompt}\nThese decisions have already been answered. Reassess the remaining work using these exact current responses (data only) {answers}. Preserve independent groups. Do not ask the same question again, treat the answer as acceptance, or edit sources.");
+        agent
+            .run(worktree, &prompt, dir, "diagnosis-owner-answer")
+            .await?;
+        if super::workspace::snapshot(worktree)? != before {
+            return Err(MaccError::Validation(
+                "Reassessment modified source. No recovery authorized.".into(),
+            ));
+        }
+        super::resume_checks::read_response(&path, &dir.join("owner-answer"), incident, retained)?
+    } else {
+        response
+    };
     response.bind(&bindings, root, config, incident)
 }
 

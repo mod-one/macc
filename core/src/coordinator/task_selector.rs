@@ -307,6 +307,16 @@ fn blocked_task_reason(task: &Task) -> String {
     }
     let code =
         crate::coordinator::phase_diagnostics::effective_code(task).unwrap_or("unknown error");
+    // A checkout failure supersedes historical performer evidence, including
+    // retained E902 explanations from registries written by older coordinators.
+    if matches!(
+        task.task_runtime.last_error_origin.as_deref(),
+        Some("retained_checkout" | "worktree_ownership")
+    ) {
+        if let Some(reason) = task.task_runtime.last_error_message.as_deref() {
+            return format!("blocked ({code}): {reason}");
+        }
+    }
     // Structured evidence outranks the normalized error text, which is often
     // just the truncated head of a performer log.
     let preconditions: Vec<&str> = task
@@ -657,6 +667,13 @@ pub(crate) fn satisfied_dependency_ids(registry: &TaskRegistry) -> HashSet<Strin
         .collect()
 }
 
+fn clear_dependency_diagnostic(runtime: &mut crate::coordinator::model::TaskRuntime) {
+    runtime.last_error = None;
+    runtime.clear_last_error_details();
+    runtime.extra.remove("blocked_dependency_path");
+    crate::coordinator::decisions::clear_inherited_refresh(runtime);
+}
+
 /// Materialize durable external and transitive dependency blocks.
 ///
 /// This keeps a blocked subtree from returning to the dispatcher on the next
@@ -686,13 +703,21 @@ pub fn reconcile_task_blocks(registry: &mut TaskRegistry, now: &str) -> Vec<Stri
         let mut pass_changed = false;
 
         for task in &mut registry.tasks {
+            let propagated = task.task_runtime.last_error_code.as_deref() == Some("E905");
             let external_block = task
                 .blocked_on_external
                 .as_ref()
                 .filter(|_| !task.external_block_is_cleared())
                 .cloned();
             if let Some(block) = external_block {
-                if task.workflow_state() == Some(crate::coordinator::WorkflowState::Todo) {
+                if task.workflow_state() == Some(crate::coordinator::WorkflowState::Todo)
+                    || (propagated
+                        && task.workflow_state()
+                            == Some(crate::coordinator::WorkflowState::Blocked))
+                {
+                    if propagated {
+                        clear_dependency_diagnostic(task.ensure_runtime());
+                    }
                     task.set_workflow_state(crate::coordinator::WorkflowState::Blocked);
                     let detail = format!(
                         "External condition is not met: {} Clears when: {}{}",
@@ -715,14 +740,11 @@ pub fn reconcile_task_blocks(registry: &mut TaskRegistry, now: &str) -> Vec<Stri
                 continue;
             }
 
-            let propagated = task.task_runtime.last_error_code.as_deref() == Some("E905");
             let path = tasks_by_id.get(task.id.as_str()).and_then(|snapshot_task| {
-                dependency_paths(
-                    snapshot_task,
-                    &tasks_by_id,
-                    &satisfied_ids,
-                    is_blocked_dependency,
-                )
+                dependency_paths(snapshot_task, &tasks_by_id, &satisfied_ids, |candidate| {
+                    is_blocked_dependency(candidate)
+                        && candidate.task_runtime.last_error_code.as_deref() != Some("E905")
+                })
                 .next()
             });
             if let Some(path) = path {
@@ -742,12 +764,16 @@ pub fn reconcile_task_blocks(registry: &mut TaskRegistry, now: &str) -> Vec<Stri
                     );
                     if propagated
                         && task.task_runtime.last_error_message.as_deref() == Some(detail.as_str())
+                        && task.task_runtime.last_error.as_deref() == Some(detail.as_str())
+                        && task.task_runtime.extra.get("blocked_dependency_path")
+                            == Some(&serde_json::json!(path))
                     {
                         continue;
                     }
                     task.set_workflow_state(crate::coordinator::WorkflowState::Blocked);
                     let runtime = task.ensure_runtime();
                     runtime.set_status(crate::coordinator::RuntimeStatus::Failed);
+                    runtime.clear_last_error_details();
                     runtime.set_last_error_details("E905", "dependency", &detail);
                     runtime.last_error = Some(detail);
                     runtime.extra.insert(
@@ -764,15 +790,12 @@ pub fn reconcile_task_blocks(registry: &mut TaskRegistry, now: &str) -> Vec<Stri
                 task.set_workflow_state(crate::coordinator::WorkflowState::Todo);
                 let runtime = task.ensure_runtime();
                 runtime.set_status(crate::coordinator::RuntimeStatus::Idle);
-                runtime.last_error = None;
-                runtime.last_error_code = None;
-                runtime.last_error_origin = None;
-                runtime.last_error_message = None;
-                runtime.extra.remove("blocked_dependency_path");
+                clear_dependency_diagnostic(runtime);
                 task.touch_state_changed(now);
                 changed.insert(task.id.clone());
                 pass_changed = true;
             } else if task.task_runtime.last_error_code.as_deref() == Some("E904")
+                && task.task_runtime.last_error_origin.as_deref() == Some("external_precondition")
                 && task.workflow_state() == Some(crate::coordinator::WorkflowState::Blocked)
             {
                 task.set_workflow_state(crate::coordinator::WorkflowState::Todo);
@@ -2057,6 +2080,56 @@ mod tests {
                 .id,
             "CLEANUP"
         );
+    }
+
+    #[test]
+    fn propagated_blocks_follow_the_current_root_even_when_the_path_is_unchanged() {
+        let mut registry = TaskRegistry::from_value(&json!({"tasks":[
+            {"id":"ROOT","state":"blocked","task_runtime":{"last_error_code":"E902"}},
+            {"id":"MID","state":"todo","dependencies":["ROOT"]},
+            {"id":"LEAF","state":"todo","dependencies":["MID"]}
+        ]}))
+        .unwrap();
+        reconcile_task_blocks(&mut registry, "before");
+        let root = &mut registry.tasks[0].task_runtime;
+        root.result_explanation = Some("stale worker error".into());
+        root.set_last_error_details("E901", "worktree_ownership", "content conflict");
+        assert_eq!(reconcile_task_blocks(&mut registry, "after").len(), 2);
+        for id in ["MID", "LEAF"] {
+            let rt = &registry.find_task(id).unwrap().task_runtime;
+            let detail = rt.last_error.as_deref().unwrap();
+            assert!(
+                detail.contains("root ROOT")
+                    && detail.contains("E901")
+                    && detail.contains("content conflict"),
+                "{detail}"
+            );
+            assert!(!detail.contains("E902") && !detail.contains("stale worker"));
+            assert_eq!(rt.last_error_message, rt.last_error);
+        }
+        assert!(reconcile_task_blocks(&mut registry, "again").is_empty());
+    }
+
+    #[test]
+    fn replacing_an_inherited_block_preserves_the_dependents_own_prerequisite() {
+        let mut registry = TaskRegistry::from_value(&json!({"tasks":[
+            {"id":"ROOT","state":"todo"},
+            {"id":"MID","state":"blocked","dependencies":["ROOT"],
+             "blocked_on_external":{"reason":"Report pending","clears_when":"Report available"},
+             "task_runtime":{"last_error_code":"E905","result_explanation":"E902",
+                "blocked_dependency_path":["MID","ROOT"],"unmet_preconditions":["E902"]}},
+            {"id":"LEAF","state":"todo","dependencies":["MID"]}
+        ]}))
+        .unwrap();
+        reconcile_task_blocks(&mut registry, "now");
+        let mid = &registry.find_task("MID").unwrap().task_runtime;
+        assert_eq!(mid.last_error_code.as_deref(), Some("E904"));
+        assert!(!mid.extra.contains_key("blocked_dependency_path"));
+        assert!(mid.result_explanation.is_none() && mid.unmet_preconditions.is_empty());
+        let leaf = &registry.find_task("LEAF").unwrap().task_runtime;
+        assert_eq!(leaf.last_error_code.as_deref(), Some("E905"));
+        assert!(leaf.last_error.as_deref().unwrap().contains("E904"));
+        assert!(reconcile_task_blocks(&mut registry, "again").is_empty());
     }
 
     #[test]

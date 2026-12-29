@@ -64,13 +64,14 @@ pub use owner_question::OwnerQuestion;
 pub use secure::broker_available;
 mod presentation;
 mod reconciliation;
+mod refresh;
 mod runtime;
 mod source_recovery;
 pub(super) use source_recovery::agent_control_component;
 pub use source_recovery::RepairPublication;
 mod waiting;
-pub(crate) use waiting::record_refresh_failure;
 pub(crate) use waiting::{check_unblock_owner, pending_owned_intervention};
+pub(crate) use waiting::{clear_inherited_refresh, record_refresh_failure};
 pub use waiting::{
     gate_revision, human_wait_count, pending_for_task, refresh_waits, PendingDecision,
 };

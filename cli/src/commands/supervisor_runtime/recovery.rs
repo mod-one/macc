@@ -58,7 +58,7 @@ pub(super) async fn intervene(
             report.status = "waiting_condition".into();
         } else if config.auto_restart && restart_allowed {
             report.restart_only = true;
-            restart(paths, canonical, report, lock, &progress).await?;
+            restart(paths, canonical, report, lock, &progress, None).await?;
         } else {
             report.status = "ready_to_resume".into();
         }
@@ -67,7 +67,7 @@ pub(super) async fn intervene(
     if super::scoped_prd_recovery::handle(paths, canonical, config, report, &progress)? {
         if config.auto_restart && restart_allowed {
             report.restart_only = true;
-            restart(paths, canonical, report, lock, &progress).await?;
+            restart(paths, canonical, report, lock, &progress, None).await?;
         } else {
             report.status = "ready_to_resume".into();
             if config.auto_restart {
@@ -111,7 +111,14 @@ pub(super) async fn intervene(
         None => None,
     };
     let owners = super::owner_wait::pending_roots(&paths.root, &report.incident)?;
-    let deferred = super::scope::separate(&mut report.incident, owners);
+    let mut deferred = super::scope::separate(&mut report.incident, owners);
+    let publication = super::owner_wait::resume_after_publication(&paths.root, &report.incident)?;
+    let published = publication
+        .as_ref()
+        .map_or(&[][..], |d| d.task_ids.as_slice());
+    let restarts = super::scope::defer_restarts(&paths.root, &mut report.incident, published);
+    let restart_now = restarts.is_empty();
+    deferred.extend(restarts);
     if !deferred.is_empty() {
         write_json(
             &dir.join("deferred-roots.json"),
@@ -122,6 +129,19 @@ pub(super) async fn intervene(
         }) {
             report.diagnosis = None;
         }
+    }
+    if let Some(diagnosis) = publication.filter(|_| restart_now) {
+        report.detail = diagnosis.summary.clone();
+        report.diagnosis = Some(diagnosis);
+        // Keep the original E902 and claim until native sync verifies the
+        // checkpoint. A generic unblock would erase the invocation binding.
+        if config.auto_restart && restart_allowed {
+            report.restart_only = true;
+            restart(paths, canonical, report, lock, &progress, None).await?;
+        } else {
+            report.status = "ready_to_resume".into();
+        }
+        return Ok(());
     }
     let fixes: Vec<_> = report
         .incident
@@ -538,7 +558,7 @@ pub(super) async fn intervene(
         report.detail=format!("Validated correction returned to {id} as unfinished work. Native dev and acceptance required.");
         report.status = "ready_to_resume".into();
         if config.auto_restart && restart_allowed {
-            restart(paths, canonical, report, lock, &progress).await?;
+            restart(paths, canonical, report, lock, &progress, None).await?;
         }
         return Ok(());
     }
@@ -660,7 +680,7 @@ async fn deliver(
         )?;
         return Ok(());
     }
-    if let Err(e) = restart(paths, canonical, report, lock, progress).await {
+    if let Err(e) = restart(paths, canonical, report, lock, progress, None).await {
         progress.policy.ensure_not_stopped(paths)?;
         report.status = "resume_pending".into();
         report.detail = e.to_string();
@@ -687,7 +707,7 @@ async fn restart_only(
     progress.policy.ensure_not_stopped(paths)?;
     let proof = format!("supervisor restart: incident {}", report.incident.id);
     requeue(paths, canonical, ids, &proof, true)?;
-    restart(paths, canonical, report, lock, progress).await
+    restart(paths, canonical, report, lock, progress, Some(ids)).await
 }
 
 fn describe_tasks(incident: &incident::Incident) -> String {
@@ -706,6 +726,7 @@ async fn restart(
     report: &mut Intervention,
     lock: &macc_core::fs_lock::AdvisoryLock,
     progress: &super::report::Progress<'_>,
+    requeued: Option<&[String]>,
 ) -> Result<()> {
     progress.enter(
         report,
@@ -713,6 +734,32 @@ async fn restart(
         "Restarting the coordinator; recovery not yet verified",
     )?;
     progress.policy.ensure_not_stopped(paths)?;
+    // A restart-only operation can requeue a strict subset of the incident.
+    // Other blocked roots must not make its observation fail.
+    let ids = requeued.map(<[String]>::to_vec).unwrap_or_else(|| {
+        report
+            .diagnosis
+            .as_ref()
+            .map(|d| d.task_ids.clone())
+            .filter(|ids| !ids.is_empty())
+            .unwrap_or_else(|| report.incident.tasks.iter().map(|t| t.id.clone()).collect())
+    });
+    // A native resume validates the retained tree during startup before
+    // publishing the new claim. Use the watchdog window for that scan.
+    let native = report.restart_only
+        && report.incident.tasks.iter().any(|t| {
+            ids.contains(&t.id)
+                && t.task_runtime.last_error_code.as_deref() == Some("E902")
+                && t.task_runtime.extra.contains_key("decision_context")
+        });
+    let wait_seconds = if native {
+        progress.config.log_analysis_window_seconds.max(30)
+    } else {
+        15
+    };
+    let recovery_progress = native
+        .then(|| super::restart_observation::RecoveryProgress::start(paths, &ids))
+        .flatten();
     let pid = macc_core::service::coordinator::coordinator_restart_after_intervention(
         paths,
         canonical.automation.coordinator.as_ref(),
@@ -722,7 +769,11 @@ async fn restart(
     // Avoid blocking the async runtime while readiness polls the persistent registry.
     let ready_paths = paths.clone();
     tokio::task::spawn_blocking(move || {
-        macc_core::service::coordinator_readiness::wait(&ready_paths, pid, Duration::from_secs(15))
+        macc_core::service::coordinator_readiness::wait(
+            &ready_paths,
+            pid,
+            Duration::from_secs(wait_seconds),
+        )
     })
     .await
     .map_err(|e| MaccError::Validation(e.to_string()))??;
@@ -735,12 +786,6 @@ async fn restart(
         format!("{pid}\n"),
     )
     .map_err(|e| io(&paths.root, e))?;
-    let ids = report
-        .diagnosis
-        .as_ref()
-        .map(|d| d.task_ids.clone())
-        .filter(|ids| !ids.is_empty())
-        .unwrap_or_else(|| report.incident.tasks.iter().map(|t| t.id.clone()).collect());
     progress.enter(
         report,
         "restart_requested",
@@ -750,8 +795,10 @@ async fn restart(
         paths,
         progress.policy,
         &report.incident.run_id,
+        pid,
         &ids,
-        Duration::from_secs(15),
+        Duration::from_secs(wait_seconds),
+        recovery_progress,
     )
     .await?;
     report.status = "recovered".into();
