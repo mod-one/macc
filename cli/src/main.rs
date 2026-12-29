@@ -2087,34 +2087,15 @@ fn run_with_engine_provider(
     }
 }
 
+#[cfg(not(test))]
 pub(crate) fn confirm_yes_no(prompt: &str) -> Result<bool> {
-    use std::io::{self, IsTerminal, Write};
+    use macc_core::service::interaction::InteractionHandler;
+    services::interaction::CliInteraction.confirm_yes_no(prompt)
+}
 
-    if std::env::var("CARGO_MANIFEST_DIR").is_ok() || !io::stdin().is_terminal() {
-        println!(
-            "{} [y/N]: (auto-confirmed yes in test/non-interactive environment)",
-            prompt
-        );
-        return Ok(true);
-    }
-
-    print!("{}", prompt);
-    io::stdout().flush().map_err(|e| MaccError::Io {
-        path: "stdout".into(),
-        action: "flush prompt".into(),
-        source: e,
-    })?;
-
-    let mut input = String::new();
-    io::stdin()
-        .read_line(&mut input)
-        .map_err(|e| MaccError::Io {
-            path: "stdin".into(),
-            action: "read confirmation".into(),
-            source: e,
-        })?;
-    let value = input.trim().to_ascii_lowercase();
-    Ok(value == "y" || value == "yes")
+#[cfg(test)]
+pub(crate) fn confirm_yes_no(prompt: &str) -> Result<bool> {
+    Ok(tests::answer_confirmation(prompt))
 }
 
 pub(crate) fn print_checks(checks: &[macc_core::doctor::ToolCheck]) {
@@ -2438,6 +2419,28 @@ fn confirm_user_scope_apply(
 
 #[cfg(test)]
 mod tests {
+    // Only the calling unit test can supply answers, one per expected prompt.
+    thread_local! {
+        static CONFIRMATIONS: std::cell::RefCell<std::collections::VecDeque<String>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    }
+
+    pub(crate) fn approve(prompts: &[&str]) {
+        CONFIRMATIONS.with_borrow_mut(|answers| {
+            assert!(answers.is_empty());
+            answers.extend(prompts.iter().map(|p| p.to_string()));
+        });
+    }
+
+    pub(super) fn answer_confirmation(prompt: &str) -> bool {
+        CONFIRMATIONS.with_borrow_mut(|answers| {
+            let Some(expected) = answers.pop_front() else {
+                return false;
+            };
+            assert_eq!(prompt, expected);
+            true
+        })
+    }
+
     use super::*;
 
     /// `resolve_client_identity` mutates the process environment, so these
@@ -4247,6 +4250,7 @@ fi
         )?;
 
         // 3. Install skill
+        approve(&["Install these exact skill versions and copied files [y/N]? "]);
         run_with_engine(
             Cli {
                 cwd: temp_base.to_string_lossy().into(),
@@ -4365,6 +4369,7 @@ fi
         )?;
 
         // 4. Install MCP
+        approve(&["Proceed with catalog installation [y/N]? "]);
         run_with_engine(
             Cli {
                 cwd: temp_base.to_string_lossy().into(),
@@ -4697,6 +4702,7 @@ fi
         )?;
 
         // 5. Install skill 'a'
+        approve(&["Install these exact skill versions and copied files [y/N]? "]);
         run_with_engine(
             Cli {
                 cwd: temp_base.to_string_lossy().into(),
@@ -4874,6 +4880,7 @@ fi
         )?;
 
         // 4. Install skill 'a'
+        approve(&["Install these exact skill versions and copied files [y/N]? "]);
         run_with_engine(
             Cli {
                 cwd: project_path.to_string_lossy().into(),
@@ -5346,7 +5353,8 @@ fi
             TestEngine::with_fixtures(),
         )?;
 
-        // 5. Test `macc failure retry AUTH-014`
+        // Each action starts from the same eligible failure.
+        approve(&["Requeue task AUTH-014 using codex [y/N]? "]);
         run_with_engine(
             Cli {
                 cwd: temp_base.to_string_lossy().into(),
@@ -5373,7 +5381,8 @@ fi
             Some("codex".to_string())
         );
 
-        // 6. Test `macc failure salvage AUTH-014`
+        std::fs::write(&registry_path, serde_json::to_string(&registry).unwrap()).unwrap();
+        approve(&["Preserve work and mark task AUTH-014 as changes_requested [y/N]? "]);
         run_with_engine(
             Cli {
                 cwd: temp_base.to_string_lossy().into(),
@@ -5394,7 +5403,11 @@ fi
         let registry_after_salvage: TaskRegistry = serde_json::from_str(&registry_content).unwrap();
         assert_eq!(registry_after_salvage.tasks[0].state, "changes_requested");
 
-        // 7. Test `macc failure abandon AUTH-014`
+        std::fs::write(&registry_path, serde_json::to_string(&registry).unwrap()).unwrap();
+        approve(&[
+            "Clear the assignment and abandon task AUTH-014 [y/N]? ",
+            "Confirm abandonment of task AUTH-014 [y/N]? ",
+        ]);
         run_with_engine(
             Cli {
                 cwd: temp_base.to_string_lossy().into(),

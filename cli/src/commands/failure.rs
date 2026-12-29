@@ -1,5 +1,8 @@
 use crate::commands::{AppContext, Command};
-use macc_core::ops_motif::get_failure_summary;
+use macc_core::ops_motif::{
+    failure::{apply_failure_action, FailureAction},
+    get_failure_summary,
+};
 use macc_core::Result;
 
 pub struct FailureCommand {
@@ -39,7 +42,7 @@ pub enum FailureCommands {
         /// ID of the task to inspect
         task_id: String,
     },
-    /// Abandon task and clean up resources
+    /// Abandon a blocked task and clear its assignment after two confirmations
     Abandon {
         /// ID of the task to abandon
         task_id: String,
@@ -114,62 +117,16 @@ impl Command for FailureCommand {
                 println!("====================================================");
             }
             FailureCommands::Retry { task_id, tool } => {
-                let mut registry = macc_core::ops_motif::load_task_registry(&paths, &config)?;
-                let task = registry.find_task_mut(task_id).ok_or_else(|| {
-                    macc_core::MaccError::Validation(format!("Task not found: {}", task_id))
-                })?;
-                macc_core::session_store::checkpoints::recovery::guard_fresh_retry(task)?;
-                if let Some(t) = tool {
-                    task.tool = Some(t.clone());
-                }
-                task.state = "todo".to_string();
-                task.clear_assignment();
-                task.task_runtime.status = Some("idle".to_string());
-                task.task_runtime.pid = None;
-                task.task_runtime.started_at = None;
-                task.task_runtime.current_phase = None;
-                task.task_runtime.clear_last_error_details();
-
-                let mut args = std::collections::BTreeMap::new();
-                let coord = config.automation.coordinator.as_ref();
-                if let Some(storage_mode) = coord.and_then(|c| c.storage_mode.as_ref()) {
-                    args.insert("storage-mode".to_string(), storage_mode.clone());
-                }
-                let value = serde_json::to_value(&registry)
-                    .map_err(|e| macc_core::MaccError::Validation(e.to_string()))?;
-                macc_core::coordinator::state::coordinator_state_registry_save(
-                    &paths.root,
-                    &args,
-                    &value,
+                change_failure(
+                    &paths,
+                    task_id,
+                    FailureAction::Retry {
+                        tool: tool.as_deref(),
+                    },
                 )?;
-
-                macc_core::ops_motif::log_ops_action(&paths, "retry", task_id)?;
-                println!("Retrying task {}...", task_id);
-                println!("Task successfully re-queued in coordinator.");
             }
             FailureCommands::Salvage { task_id } => {
-                let mut registry = macc_core::ops_motif::load_task_registry(&paths, &config)?;
-                let task = registry.find_task_mut(task_id).ok_or_else(|| {
-                    macc_core::MaccError::Validation(format!("Task not found: {}", task_id))
-                })?;
-                task.state = "changes_requested".to_string();
-
-                let mut args = std::collections::BTreeMap::new();
-                let coord = config.automation.coordinator.as_ref();
-                if let Some(storage_mode) = coord.and_then(|c| c.storage_mode.as_ref()) {
-                    args.insert("storage-mode".to_string(), storage_mode.clone());
-                }
-                let value = serde_json::to_value(&registry)
-                    .map_err(|e| macc_core::MaccError::Validation(e.to_string()))?;
-                macc_core::coordinator::state::coordinator_state_registry_save(
-                    &paths.root,
-                    &args,
-                    &value,
-                )?;
-
-                macc_core::ops_motif::log_ops_action(&paths, "salvage", task_id)?;
-                println!("Salvaging branch state and logs for task {}...", task_id);
-                println!("State preserved. Task marked as manual-review.");
+                change_failure(&paths, task_id, FailureAction::Salvage)?;
             }
             FailureCommands::Restore { task_id } => {
                 use crate::services::interaction::CliInteraction;
@@ -237,51 +194,36 @@ impl Command for FailureCommand {
                 }
             }
             FailureCommands::Abandon { task_id } => {
-                println!(
-                    "WARNING: Abandoning a task will clear assignment and mark task as abandoned."
-                );
-                if !crate::confirm_yes_no("Are you sure you want to proceed with abandon [y/N]? ")?
-                {
-                    println!("Abandon cancelled.");
-                    return Ok(());
-                }
-                if !crate::confirm_yes_no(
-                    "CONFIRM AGAIN: This action is destructive. Proceed [y/N]? ",
-                )? {
-                    println!("Abandon cancelled.");
-                    return Ok(());
-                }
-
-                let mut registry = macc_core::ops_motif::load_task_registry(&paths, &config)?;
-                let task = registry.find_task_mut(task_id).ok_or_else(|| {
-                    macc_core::MaccError::Validation(format!("Task not found: {}", task_id))
-                })?;
-                task.state = "abandoned".to_string();
-                task.clear_assignment();
-                task.task_runtime.status = Some("idle".to_string());
-                task.task_runtime.pid = None;
-                task.task_runtime.started_at = None;
-                task.task_runtime.current_phase = None;
-                task.task_runtime.clear_last_error_details();
-
-                let mut args = std::collections::BTreeMap::new();
-                let coord = config.automation.coordinator.as_ref();
-                if let Some(storage_mode) = coord.and_then(|c| c.storage_mode.as_ref()) {
-                    args.insert("storage-mode".to_string(), storage_mode.clone());
-                }
-                let value = serde_json::to_value(&registry)
-                    .map_err(|e| macc_core::MaccError::Validation(e.to_string()))?;
-                macc_core::coordinator::state::coordinator_state_registry_save(
-                    &paths.root,
-                    &args,
-                    &value,
-                )?;
-
-                macc_core::ops_motif::log_ops_action(&paths, "abandon", task_id)?;
-                println!("Task {} successfully marked as abandoned.", task_id);
+                change_failure(&paths, task_id, FailureAction::Abandon)?;
             }
         }
-
         Ok(())
     }
+}
+
+fn change_failure(
+    paths: &macc_core::ProjectPaths,
+    id: &str,
+    action: FailureAction<'_>,
+) -> Result<()> {
+    crate::commands::gate_cli_mutation(&paths.root)?;
+    let changed = apply_failure_action(paths, id, action, |prompt| {
+        if !crate::confirm_yes_no(prompt)? {
+            return Ok(false);
+        }
+        crate::commands::gate_cli_mutation(&paths.root)?;
+        Ok(true)
+    })?;
+    if !changed {
+        println!("Cancelled {} for task {id}.", action.name());
+        return Ok(());
+    }
+    match action {
+        FailureAction::Retry { .. } => println!("Task {id} requeued."),
+        FailureAction::Salvage => {
+            println!("Work preserved for task {id}. State set to changes_requested.")
+        }
+        FailureAction::Abandon => println!("Task {id} marked as abandoned."),
+    }
+    Ok(())
 }

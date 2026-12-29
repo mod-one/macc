@@ -253,6 +253,23 @@ See [supervisor handoff](SUPERVISOR.md#retained-task-handoff-and-repair-traceabi
 for recovery artifacts, retry semantics and the distinction between
 `repair_integrated`, `restart_requested` and verified `recovered` execution.
 
+## Confirming failure actions
+
+The CLI asks once for `macc failure retry <TASK_ID>` (including `--tool`)
+and `macc failure salvage <TASK_ID>`. It asks twice for
+`macc failure abandon <TASK_ID>` and `macc failure restore <TASK_ID>`.
+Each prompt requires its own `y` or `yes` answer. A blank line, EOF or any other answer cancels the
+action. Neither a pipe nor Cargo environment variables grant consent.
+These commands have no blanket `--yes` option.
+
+Only idle blocked tasks are eligible. MACC rechecks the task after the
+operator answers and refuses a changed assignment or failure. A merged task
+cannot be abandoned. Retry also checks the retained-work restrictions.
+For unattended project restores, `macc restore --backup <name> --yes`
+authorizes that project restore only. When `macc init` finds a matching save
+without a terminal, choose `--restore <name>` to restore it or `--fresh` to
+ignore it and initialize a new baseline.
+
 ## Restoring a failed worker
 
 `macc failure restore <TASK_ID>` previews the worker, claim, branch, revision,

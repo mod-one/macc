@@ -1,3 +1,4 @@
+pub mod failure;
 use crate::config::CanonicalConfig;
 use crate::coordinator::error_normalizer::CanonicalClass;
 use crate::coordinator::types::CoordinatorEnvConfig;

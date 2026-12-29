@@ -2,6 +2,8 @@
 #![cfg(unix)]
 #[path = "support/handoff/capture_wait.rs"]
 mod capture_wait;
+#[path = "support/handoff/confirmations.rs"]
+mod confirmations;
 #[path = "support/handoff/event_export.rs"]
 mod event_export;
 #[path = "support/handoff/execution.rs"]

@@ -52,7 +52,7 @@ fn task_restore_only_uses_the_bound_git_backup_and_keeps_project_files() {
     fs::write(worker.join("code.txt"), "new content").unwrap();
     fs::remove_file(worker.join("capture-1")).unwrap();
 
-    for input in [b"".as_slice(), b"yes\nno\n"] {
+    for input in [b"".as_slice(), b"no\n", b"yes\n", b"yes\nno\n"] {
         let out = cli(root, "A", input);
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(

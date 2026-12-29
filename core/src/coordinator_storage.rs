@@ -322,6 +322,31 @@ pub(crate) fn lock_json_registry(path: &Path) -> Result<crate::fs_lock::Advisory
     )
 }
 
+/// Re-read and edit the current registry under its writer lock. Do not copy
+/// events or cursors out of a snapshot taken before operator confirmation.
+pub(crate) fn edit_registry(
+    paths: &ProjectPaths,
+    mode: CoordinatorStorageMode,
+    edit: impl FnOnce(&mut TaskRegistry) -> Result<()>,
+) -> Result<()> {
+    let storage = CoordinatorStoragePaths::from_project_paths(paths);
+    if mode == CoordinatorStorageMode::Json {
+        let path = &storage.registry_json_path;
+        let _guard = lock_json_registry(path)?;
+        let mut registry = read_registry_or_default(path, "read coordinator registry")?;
+        edit(&mut registry)?;
+        return write_json_atomic(path, &registry);
+    }
+    let store = SqliteStorage::new(storage);
+    let mut conn = store.open()?;
+    store.init_schema(&conn)?;
+    let tx = write_transaction(&mut conn)?;
+    let mut registry = store.load_registry_with_conn(&tx)?;
+    edit(&mut registry)?;
+    store.write_registry_rows(&tx, &registry, &now_iso_string())?;
+    tx.commit().map_err(sql_err)
+}
+
 impl JsonStorage {
     pub fn new(paths: CoordinatorStoragePaths) -> Self {
         Self { paths }

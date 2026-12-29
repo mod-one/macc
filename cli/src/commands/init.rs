@@ -115,23 +115,23 @@ impl Command for InitCommand {
                 println!("  [L] List all matching saves");
                 println!("  [A] Abort");
 
-                // In tests/non-interactive environments, default to yes/restore or fresh depending on flag
-                // We reuse crate::confirm_yes_no logic or standard terminal check
-                let term_interactive =
-                    std::io::stdin().is_terminal() && std::env::var("CARGO_MANIFEST_DIR").is_err();
-                let choice = if !term_interactive {
-                    println!("(Auto-confirmed Start fresh in test/non-interactive environment)");
-                    "n".to_string()
-                } else {
-                    use std::io::{self, Write};
-                    print!("> ");
-                    io::stdout().flush().ok();
-                    let mut input = String::new();
-                    io::stdin().read_line(&mut input).ok();
-                    input.trim().to_lowercase()
-                };
+                if !std::io::stdin().is_terminal() {
+                    return Err(MaccError::Validation(
+                        "Matching save found. Choose --restore <name> or --fresh for non-interactive init.".into(),
+                    ));
+                }
+                use std::io::{self, Write};
+                print!("> ");
+                io::stdout()
+                    .flush()
+                    .map_err(|e| MaccError::Validation(e.to_string()))?;
+                let mut input = String::new();
+                io::stdin()
+                    .read_line(&mut input)
+                    .map_err(|e| MaccError::Validation(e.to_string()))?;
+                let choice = input.trim().to_ascii_lowercase();
 
-                if choice.is_empty() || choice == "y" || choice == "yes" {
+                if choice == "y" || choice == "yes" {
                     let opts = macc_core::save::RestoreOptions {
                         config_only: false,
                         sessions: true,
@@ -145,8 +145,6 @@ impl Command for InitCommand {
 
                     let run_apply = if self.apply {
                         true
-                    } else if !term_interactive {
-                        false
                     } else {
                         crate::confirm_yes_no("Run `macc apply` now? ")?
                     };
@@ -164,7 +162,7 @@ impl Command for InitCommand {
                     }
                     println!("\nRun 'macc restore <name>' to restore a specific save.");
                     return Ok(());
-                } else if choice == "a" || choice == "abort" {
+                } else if choice != "n" && choice != "no" {
                     println!("Init aborted.");
                     return Ok(());
                 }

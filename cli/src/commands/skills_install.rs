@@ -300,6 +300,8 @@ mod tests {
             .unwrap();
         let app = AppContext::new(paths.root.clone(), engine, Default::default());
         use crate::commands::Command as _;
+        let consent = "Install these exact skill versions and copied files [y/N]? ";
+        crate::tests::approve(&[consent]);
         crate::commands::skills_cmd::SkillsCmdCommand {
             app: app.clone(),
             subcommand: crate::commands::skills_cmd::SkillsSubcommand::Install {
@@ -348,6 +350,7 @@ mod tests {
         update(&app, Some("test-skill"), Some(&tool), true, false).unwrap();
         assert_eq!(fs::read(paths.skills_lock_path()).unwrap(), before);
         assert_eq!(fs::read_to_string(&installed).unwrap(), "one");
+        crate::tests::approve(&[consent]);
         update(&app, Some("test-skill"), Some(&tool), false, false).unwrap();
         assert_eq!(fs::read_to_string(&installed).unwrap(), "two");
         assert_eq!(
@@ -361,6 +364,7 @@ mod tests {
             Some(two.as_str())
         );
         fs::rename(&repo, dir.path().join("offline-origin")).unwrap();
+        crate::tests::approve(&[consent]);
         install(
             &app,
             Request {
@@ -373,6 +377,7 @@ mod tests {
         )
         .unwrap();
         fs::write(&installed, "local work").unwrap();
+        crate::tests::approve(&[consent]);
         assert!(install(
             &app,
             Request {
