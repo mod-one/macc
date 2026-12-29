@@ -152,7 +152,7 @@ pub fn coordinator_start_managed_command_process_with_pid(
         std::time::Duration::ZERO,
         "coordinator launch during supervisor intervention",
     )?;
-    start_managed_inner(paths, command, args, cfg, client_id)
+    start_managed_inner(paths, command, args, cfg, client_id).map(|launch| launch.group.leader)
 }
 
 /// Restart while the caller holds the exclusive intervention lock.
@@ -161,6 +161,22 @@ pub fn coordinator_restart_after_intervention(
     cfg: Option<&CoordinatorConfig>,
     _lock: &crate::fs_lock::AdvisoryLock,
 ) -> Result<i32> {
+    launch_after_intervention(paths, cfg, _lock).map(|launch| launch.group.leader)
+}
+
+/// Capture the launcher generation and monotonic origin at spawn, after
+/// potentially expensive preflight and before any readiness observation.
+pub struct ManagedLaunch {
+    pub group: LaunchedGroup,
+    pub started: std::time::Instant,
+    pub preparation_timeout: Duration,
+}
+
+pub fn launch_after_intervention(
+    paths: &ProjectPaths,
+    cfg: Option<&CoordinatorConfig>,
+    _lock: &crate::fs_lock::AdvisoryLock,
+) -> Result<ManagedLaunch> {
     start_managed_inner(paths, "run", &[], cfg, None)
 }
 
@@ -170,7 +186,7 @@ fn start_managed_inner(
     args: &[String],
     cfg: Option<&CoordinatorConfig>,
     client_id: Option<&str>,
-) -> Result<i32> {
+) -> Result<ManagedLaunch> {
     let key = handle_key(paths, command);
     if command == "run" && crate::engine::active_coordinator_pid(paths).is_some() {
         return Err(MaccError::Validation(
@@ -186,12 +202,12 @@ fn start_managed_inner(
         )));
     }
 
-    let (handle, group) =
+    let (handle, launch) =
         coordinator_start_command_process_with_pid(paths, command, args, cfg, client_id, true)?;
-    let pid = group.leader;
+    let pid = launch.group.leader;
     let mut record = ManagedCommandRecord::new(paths, command, pid);
     record.result_expected = true;
-    record.group = Some(group);
+    record.group = Some(launch.group.clone());
     if let Err(error) = ManagedCommandRegistry::new(&paths.root).upsert(record) {
         coordinator_stop_command_process(handle, false)?;
         return Err(error);
@@ -200,7 +216,7 @@ fn start_managed_inner(
         .lock()
         .map_err(|_| MaccError::Validation("coordinator local handle table lock poisoned".into()))?
         .insert(key, handle);
-    Ok(pid)
+    Ok(launch)
 }
 
 fn remove_completed_instance(paths: &ProjectPaths, record: &ManagedCommandRecord) -> Result<()> {
@@ -457,9 +473,9 @@ fn coordinator_start_command_process_with_pid(
     cfg: Option<&CoordinatorConfig>,
     client_id: Option<&str>,
     persist_exit_code: bool,
-) -> Result<(CoordinatorProcessHandle, LaunchedGroup)> {
+) -> Result<(CoordinatorProcessHandle, ManagedLaunch)> {
     let root = &paths.root;
-    if command == "run" {
+    let preparation_timeout = if command == "run" {
         crate::coordinator::decisions::check_applied_response_launch(root)?;
         if crate::git::git_common_dir(root).is_ok() {
             crate::persistent::prepare(root)?;
@@ -467,8 +483,10 @@ fn coordinator_start_command_process_with_pid(
         // Reject static configuration/storage prerequisites before spawning;
         // the child still verifies live tools before publishing readiness.
         super::preparation::verify_enabled(root)?;
-        super::preparation::startup_timeout(root)?;
-    }
+        super::preparation::startup_timeout(root)?
+    } else {
+        Duration::ZERO
+    };
     let mut cmd = if command == "run" {
         let current_exe = std::env::current_exe().map_err(|e| MaccError::Io {
             path: root.to_string_lossy().into(),
@@ -553,6 +571,7 @@ fn coordinator_start_command_process_with_pid(
 
     let generation = uuid::Uuid::new_v4();
     cmd.env(Scope::CoordinatorSession.env(), generation.to_string());
+    let started = std::time::Instant::now();
     let child = cmd.spawn().map_err(|e| MaccError::Io {
         path: root.to_string_lossy().into(),
         action: format!("spawn coordinator command '{}'", command),
@@ -573,7 +592,14 @@ fn coordinator_start_command_process_with_pid(
             group: group.clone(),
         },
     );
-    Ok((handle, group))
+    Ok((
+        handle,
+        ManagedLaunch {
+            group,
+            started,
+            preparation_timeout,
+        },
+    ))
 }
 
 fn apply_reference_policy_args(cmd: &mut Command, cfg: Option<&CoordinatorConfig>) {

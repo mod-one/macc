@@ -4,10 +4,12 @@ use macc_core::coordinator_storage::{
     CoordinatorRun, CoordinatorStoragePaths, EventQuery, SqliteStorage,
 };
 use macc_core::service::coordinator_readiness::{performer_started, ready_child};
+use macc_core::service::{coordinator::ManagedLaunch, coordinator_readiness};
 use macc_core::{MaccError, ProjectPaths, Result};
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
-use tick_progress::recovery::{Step, MAX_WINDOWS};
+mod budget;
+use budget::RecoveryProgress;
 
 /// A native phase can reuse the previous dev claim. Read the actual launch
 /// receipt rather than changing the owner of the retained worktree.
@@ -126,90 +128,58 @@ fn resumed(
     Ok(false)
 }
 
-/// Extend only for new work on selected tasks. Preserve a monotonic hard
-/// deadline even if the wall clock changes or the engine enters another stage.
-/// Milestones cannot satisfy the dispatch checks in `resumed`.
-struct RecoveryProgress {
-    seen: std::collections::BTreeMap<String, Step>,
-    window: Duration,
-    deadline: Duration,
-}
-
-impl RecoveryProgress {
-    fn new(window: Duration) -> Self {
-        Self {
-            seen: Default::default(),
-            window,
-            deadline: window,
-        }
-    }
-
-    fn observe(
-        &mut self,
-        elapsed: Duration,
-        now_ms: i64,
-        run: &CoordinatorRun,
-        tick: &tick_progress::TickProgress,
-        ids: &[String],
-    ) {
-        if !tick.matches_run(run) || !matches!(run.status.as_str(), "running" | "draining") {
-            return;
-        }
-        for (id, m) in tick.milestones(now_ms) {
-            if !ids.iter().any(|target| target == id)
-                || self.seen.get(id).is_some_and(|seen| *seen >= m.step)
-            {
-                continue;
-            }
-            self.seen.insert(id.into(), m.step);
-            // Credit the time of publication, never the time of discovery.
-            let age = Duration::from_millis(now_ms.saturating_sub(m.at_ms) as u64);
-            if age >= self.window || elapsed.saturating_sub(age) > self.deadline {
-                continue;
-            }
-            let extended = elapsed.saturating_add(self.window - age);
-            self.deadline = self
-                .deadline
-                .max(extended.min(self.window.saturating_mul(MAX_WINDOWS)));
-        }
-    }
-}
-
+/// The readiness file is a boundary inside a restart, not a new deadline.
+/// Read the launcher's child from the managed session before it can publish
+/// readiness, then require the same run and epoch for execution evidence.
 pub async fn wait(
     paths: &ProjectPaths,
     policy: &super::StopPolicy,
     old_run: &str,
-    launcher: i32,
+    launch: &ManagedLaunch,
     ids: &[String],
-    timeout: Duration,
+    window: Duration,
+    on_ready: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let storage = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(paths));
-    let child = ready_child(paths, launcher).ok_or_else(|| {
-        MaccError::Validation(format!(
-            "Cannot verify coordinator restart for launcher {launcher}: missing child identity"
-        ))
-    })?;
-    let started = Instant::now();
-    let mut progress = RecoveryProgress::new(timeout);
+    let storage = SqliteStorage::read_only(CoordinatorStoragePaths::from_project_paths(paths));
+    let launcher = launch.group.leader;
+    let mut progress = RecoveryProgress::new(window, launch.preparation_timeout);
     let mut observed_since = None;
+    let mut on_ready = Some(on_ready);
+    let mut child = None;
+    let mut confirming = false;
     loop {
         if policy.requested(paths)? {
             return Err(MaccError::Validation(
                 "Operator stopped coordinator during restart observation".into(),
             ));
         }
-        let current = storage
-            .get_latest_coordinator_run()?
-            .filter(|run| run.pid == child);
+        let ready = if child.is_some() {
+            child
+        } else if coordinator_readiness::ready(paths, launcher)? {
+            ready_child(paths, launcher)
+        } else {
+            None
+        };
+        let current = match storage.get_latest_coordinator_run()? {
+            Some(run)
+                if run.run_id != old_run
+                    && progress.sample(paths, launch, &run, ids)?
+                    && ready == Some(run.pid) =>
+            {
+                Some(run)
+            }
+            _ => None,
+        };
+        // Do not interpret the retained registry as a fresh failure before
+        // startup recovery has finished publishing it.
         if let Some(run) = current {
-            let registry = storage.load_registry()?;
-            if resumed(&run, old_run, &registry, ids, &storage)? {
-                let (epoch, since) =
-                    observed_since.get_or_insert_with(|| (run.epoch, Instant::now()));
-                if *epoch != run.epoch {
-                    *epoch = run.epoch;
-                    *since = Instant::now();
-                }
+            if let Some(publish) = on_ready.take() {
+                child = Some(run.pid);
+                publish()?;
+            }
+            if resumed(&run, old_run, &storage.load_registry()?, ids, &storage)? {
+                // A live sample pins the run/epoch for all subsequent polls.
+                let since = observed_since.get_or_insert_with(Instant::now);
                 if matches!(run.status.as_str(), "success" | "completed")
                     || since.elapsed() >= Duration::from_secs(1)
                 {
@@ -217,24 +187,38 @@ pub async fn wait(
                 }
             } else {
                 observed_since = None;
-                if run.run_id != old_run {
-                    if let Some(tick) = tick_progress::read(&paths.root)? {
-                        progress.observe(
-                            started.elapsed(),
-                            chrono::Utc::now().timestamp_millis(),
-                            &run,
-                            &tick,
-                            ids,
-                        );
-                    }
-                }
             }
         } else {
             observed_since = None;
         }
-        if started.elapsed() >= progress.deadline {
+        if launch.started.elapsed() >= progress.deadline {
+            // A publication may have raced the first deadline sample. Take a
+            // fresh observation of the same launcher, receipt, tick and run.
+            if !confirming {
+                confirming = true;
+                continue;
+            }
+            if !launch.group.is_running()? {
+                coordinator_readiness::ready(paths, launcher)?;
+                return Err(coordinator_readiness::startup_error(
+                    paths,
+                    launcher,
+                    "Coordinator restart stopped, task resumption was not observed",
+                ));
+            }
+            if child.is_none() {
+                return Err(coordinator_readiness::startup_error(
+                    paths,
+                    launcher,
+                    &format!(
+                        "Coordinator readiness timed out after {} seconds",
+                        launch.started.elapsed().as_secs()
+                    ),
+                ));
+            }
             return Err(MaccError::Validation("Coordinator restart requested, but task resumption was not observed; inspect the new run and retained worktrees before retrying".into()));
         }
+        confirming = false;
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

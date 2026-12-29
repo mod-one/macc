@@ -15,24 +15,60 @@ pub fn ready_child(paths: &ProjectPaths, pid: i32) -> Option<i64> {
         .filter(|pid| *pid > 0)
 }
 
+/// Poll once so supervised restarts can observe recovery before readiness.
+pub fn ready(paths: &ProjectPaths, pid: i32) -> Result<bool> {
+    let exit = paths.root.join(format!(
+        ".macc/state/managed-command-results/run-{pid}.exit"
+    ));
+    if let Ok(code) = std::fs::read_to_string(&exit) {
+        if code.trim() == "0" {
+            return Ok(true);
+        }
+        return Err(startup_error(
+            paths,
+            pid,
+            &format!("Coordinator failed during startup (exit {})", code.trim()),
+        ));
+    }
+    if ready_child(paths, pid).is_some_and(crate::coordinator::helpers::is_pid_running) {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// A tick from the old coordinator or a reused PID cannot extend a restart.
+/// The shell and engine belong to the same private session until engine exit.
+pub fn owns_tick(
+    launch: &super::coordinator::ManagedLaunch,
+    tick: &crate::coordinator::tick_progress::TickProgress,
+) -> Result<bool> {
+    use crate::process_ownership::launched_group::Scope;
+    let group = &launch.group;
+    if group.scope != Scope::CoordinatorSession || !group.is_running()? {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        let Ok(pid) = i32::try_from(tick.pid) else {
+            return Ok(false);
+        };
+        // SAFETY: getsid only inspects the session of a positive PID.
+        if pid <= 1 || unsafe { libc::getsid(pid) } != group.leader {
+            return Ok(false);
+        }
+    }
+    #[cfg(not(unix))]
+    return Ok(false);
+    #[cfg(unix)]
+    Ok(tick.process_identity.is_some()
+        && crate::process_ownership::process_identity(tick.pid.into()) == tick.process_identity)
+}
+
 pub fn wait(paths: &ProjectPaths, pid: i32, timeout: Duration) -> Result<()> {
     let timeout = timeout.max(super::preparation::startup_timeout(&paths.root)?);
     let deadline = Instant::now() + timeout;
     loop {
-        let exit = paths.root.join(format!(
-            ".macc/state/managed-command-results/run-{pid}.exit"
-        ));
-        if let Ok(code) = std::fs::read_to_string(&exit) {
-            if code.trim() == "0" {
-                return Ok(());
-            }
-            return Err(startup_error(
-                paths,
-                pid,
-                &format!("Coordinator failed during startup (exit {})", code.trim()),
-            ));
-        }
-        if ready_child(paths, pid).is_some_and(crate::coordinator::helpers::is_pid_running) {
+        if ready(paths, pid)? {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -118,7 +154,7 @@ pub(crate) fn observe_resume(paths: &ProjectPaths, pid: i32, timeout: Duration) 
     }
 }
 
-fn startup_error(paths: &ProjectPaths, pid: i32, reason: &str) -> MaccError {
+pub fn startup_error(paths: &ProjectPaths, pid: i32, reason: &str) -> MaccError {
     let detail = startup_diagnostic(paths, pid)
         .unwrap_or_else(|| format!("evidence: {}", startup_log(paths, pid).display()));
     MaccError::Validation(format!("{reason}; {detail}"))

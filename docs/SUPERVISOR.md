@@ -226,11 +226,23 @@ the watchdog and restart observer use this record. A validated snapshot, a
 checkout or a checkpoint or registry publication can extend the wait by up to
 one window from completion. Repeating a step does not extend the wait.
 The watchdog allows at most four windows per stage (20 minutes with a
-300-second window). Restart observation has its own four-window limit from
-the start of observation and only counts the selected tasks in the new run.
-Milestones never establish performer startup or task acceptance. After a
-confirmed stall, `.macc/log/supervisor/stall.json` distinguishes the recovery
-time limit from an inactive stage.
+300-second window).
+
+For a supervised restart, one monotonic deadline covers launcher creation,
+startup recovery, readiness and the first execution. The supervisor observes
+the managed session before the engine writes its readiness file. Only new
+steps for the selected tasks in the same process, run and epoch can extend
+the deadline. The readiness file and a repeated step in a later sync do
+not reset it. Native retained E902 restarts use the watchdog window. Other
+restarts use 30 seconds. The total limit is four windows from launch. If
+configured preparation requires more time, its startup allowance is a floor
+for both the initial deadline and the limit.
+
+At timeout the supervisor checks the launcher and reads the latest evidence
+again before escalating. Milestones never establish performer startup or
+task acceptance. After a confirmed stall, the watchdog records whether the
+recovery time limit expired or a stage was inactive in
+`.macc/log/supervisor/stall.json`.
 
 Legacy `events_log_path` and `crash_debounce_checks` do not control the new
 canonical incident loop; JSON-only registry compatibility remains supported.

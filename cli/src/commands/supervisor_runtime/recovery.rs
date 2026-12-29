@@ -755,46 +755,38 @@ async fn restart(
     let wait_seconds = if native {
         progress.config.log_analysis_window_seconds.max(30)
     } else {
-        15
+        30
     };
-    let pid = macc_core::service::coordinator::coordinator_restart_after_intervention(
+    let launch = macc_core::service::coordinator::launch_after_intervention(
         paths,
         canonical.automation.coordinator.as_ref(),
         lock,
     )?;
+    let pid = launch.group.leader;
     report.restart_pid = Some(pid);
-    // Avoid blocking the async runtime while readiness polls the persistent registry.
-    let ready_paths = paths.clone();
-    tokio::task::spawn_blocking(move || {
-        macc_core::service::coordinator_readiness::wait(
-            &ready_paths,
-            pid,
-            Duration::from_secs(wait_seconds),
-        )
-    })
-    .await
-    .map_err(|e| MaccError::Validation(e.to_string()))??;
-    write_json(
-        &paths.root.join(".macc/state/coordinator-supervisor.json"),
-        &json!({"coordinator_pid":pid,"supervisor_pid":std::process::id()}),
-    )?;
-    std::fs::write(
-        paths.root.join(".macc/state/coordinator.pid"),
-        format!("{pid}\n"),
-    )
-    .map_err(|e| io(&paths.root, e))?;
-    progress.enter(
-        report,
-        "restart_requested",
-        "Coordinator ready; checking that repaired tasks resume",
-    )?;
+    let old_run = report.incident.run_id.clone();
     super::restart_observation::wait(
         paths,
         progress.policy,
-        &report.incident.run_id,
-        pid,
+        &old_run,
+        &launch,
         &ids,
         Duration::from_secs(wait_seconds),
+        || {
+            write_json(
+                &paths.root.join(".macc/state/coordinator-supervisor.json"),
+                &json!({"coordinator_pid":pid,"supervisor_pid":std::process::id()}),
+            )?;
+            std::fs::write(
+                paths.root.join(".macc/state/coordinator.pid"),
+                format!("{pid}\n"),
+            )
+            .map_err(|e| io(&paths.root, e))?;
+            progress.step(
+                report,
+                "Coordinator ready; checking that repaired tasks resume",
+            )
+        },
     )
     .await?;
     report.status = "recovered".into();

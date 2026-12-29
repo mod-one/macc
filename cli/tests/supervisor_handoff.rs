@@ -6,6 +6,8 @@ mod capture_wait;
 mod fixture;
 #[path = "../src/test_support/skills.rs"]
 mod skills;
+#[path = "support/handoff/startup_wait.rs"]
+mod startup_wait;
 
 use fixture::git;
 use macc_core::{
@@ -222,9 +224,12 @@ impl Drop for Supervisor {
 }
 
 fn retry(root: &Path, db: &SqliteStorage) {
+    retry_with(root, db, command(root, MACC));
+}
+
+fn retry_with(root: &Path, db: &SqliteStorage, mut cmd: Command) {
     let supervisor = Supervisor(
-        command(root, MACC)
-            .args(["supervisor", "start", "--retry"])
+        cmd.args(["supervisor", "start", "--retry"])
             .spawn()
             .unwrap(),
     );
