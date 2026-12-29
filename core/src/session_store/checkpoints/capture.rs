@@ -111,7 +111,11 @@ impl Reserved {
         })
     }
 
-    fn stamp(&self, root: &Path) -> Result<String> {
+    fn stamp(
+        &self,
+        root: &Path,
+        publication: Option<&mut authority_lock::Publication>,
+    ) -> Result<String> {
         let v = &self.request.identity;
         let worker = Path::new(v["execution_root"].as_str().unwrap_or_default());
         let task = v["task_id"].as_str().unwrap_or_default();
@@ -128,7 +132,11 @@ impl Reserved {
             } else {
                 None
             };
-        let git = git_state::stamp(worker, self.repair.is_some() || parent.is_some())?;
+        let git = git_state::stamp(
+            worker,
+            self.repair.is_some() || parent.is_some(),
+            publication,
+        )?;
         let mut metadata = Vec::new();
         git_state::file_identity(&worker.join(".macc/worktree.json"), &mut metadata)?;
         if self.repair.is_some() {
@@ -168,7 +176,7 @@ impl Reserved {
     }
 
     pub(in crate::session_store) fn scan(self, root: &Path, reason: &str) -> Result<Scanned> {
-        let stamp = self.stamp(root)?;
+        let stamp = self.stamp(root, None)?;
         let checkpoint = make_with_binding(
             root,
             &self.authority,
@@ -193,6 +201,7 @@ impl Scanned {
         db: &Connection,
         a: &Authority,
         policy: &SessionPolicy,
+        publication: &mut authority_lock::Publication,
     ) -> Result<Option<Value>> {
         let r = &self.reserved;
         let identity = &r.request.identity;
@@ -217,7 +226,7 @@ impl Scanned {
                 ));
             }
         }
-        if r.stamp(root)? != self.stamp {
+        if r.stamp(root, Some(publication))? != self.stamp {
             return Err(error("Checkpoint source, Git reference, index or files changed during capture; retry with fresh evidence"));
         }
         if let Some(key) = &r.key {

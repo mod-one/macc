@@ -164,3 +164,83 @@ fn new_reference_tip_or_reassigned_attempt_invalidates_an_unchanged_worker() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].id, id);
 }
+
+fn publication_cycle(paths: usize, readers: usize, latency: Duration) {
+    let tmp = fixture();
+    let root = tmp.path();
+    // Two tracked paths already exist. Include both indexed and new files.
+    for i in 2..paths {
+        std::fs::write(root.join(format!("evidence-{i:05}")), b"evidence").unwrap();
+        if i == paths / 2 {
+            git_state::git(root, &["add", "."]).unwrap();
+        }
+    }
+    let sample = |expected| {
+        let (operation, count, stamp, held) = authority_lock::SAMPLE.take().unwrap();
+        assert_eq!(operation, expected);
+        assert_eq!(count, paths);
+        assert!(held >= stamp && !stamp.is_zero());
+        if readers != 0 {
+            println!(
+                "{operation} paths={count} readers={readers} delay_us={} stamp_us={} held_us={}",
+                latency.as_micros(),
+                stamp.as_micros(),
+                held.as_micros()
+            );
+        }
+    };
+    authority_lock::SAMPLE.take();
+    if readers != 0 {
+        git_state::identities::PROFILE.set(Some((readers, latency)));
+    }
+    let request = context(root, "A", "performer", "fake");
+    let prepared = prepare(root, &request).unwrap();
+    sample("checkpoint-prepare");
+    let lease = claim(root, &request, &prepared);
+    sample("session-acquire");
+    let finished = finish(root, &finishing(&lease)).unwrap();
+    sample("checkpoint-finish");
+    release(root, &lease.key, true).unwrap();
+    let preview = reconcile(root, &finished.id, None).unwrap();
+    assert!(authority_lock::SAMPLE.take().is_none());
+    let applied = reconcile(root, &finished.id, preview["current_sha256"].as_str()).unwrap();
+    assert_eq!(applied["applied"], true);
+    sample("checkpoint-apply");
+    git_state::identities::PROFILE.take();
+}
+
+#[test]
+fn publication_observations_cover_each_operation_and_count_paths() {
+    publication_cycle(259, 0, Duration::ZERO);
+}
+
+#[test]
+#[ignore = "opt-in authority hold measurements with simulated storage latency"]
+fn measure_publication_by_path_count() {
+    for paths in [256, 2048] {
+        for latency in [Duration::ZERO, Duration::from_millis(1)] {
+            for readers in [1, 4] {
+                publication_cycle(paths, readers, latency);
+            }
+        }
+    }
+}
+
+#[test]
+fn parallel_publication_rejects_changes_in_every_slice() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let request = context(root, "A", "performer", "fake");
+    for i in 0..257 {
+        std::fs::write(root.join(format!("item-{i:03}")), b"first").unwrap();
+    }
+    for i in [0, 76, 158, 256] {
+        let file = root.join(format!("item-{i:03}"));
+        git_state::ON_SCAN.set(Some(Box::new(move || {
+            std::fs::write(file, b"changed during scan").unwrap()
+        })));
+        let e = prepare(root, &request).unwrap_err();
+        assert!(e.to_string().contains("changed during capture"), "{e}");
+        assert!(inspect(root).unwrap().checkpoints.is_empty());
+    }
+}

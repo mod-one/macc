@@ -8,19 +8,66 @@ use std::{
 
 #[derive(Debug)]
 pub(crate) struct AuthorityGuard {
-    _lock: AdvisoryLock,
+    lock: Option<AdvisoryLock>,
+    publication: Option<Publication>,
     observation: String,
     owner: std::path::PathBuf,
     acquired: Instant,
 }
+/// Only final Git rechecks contribute to these totals. Recovery can verify
+/// more than one checkout during the same publication.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct Publication {
+    operation: &'static str,
+    pub path_count: usize,
+    pub index_bytes: usize,
+    pub stamp_time: Duration,
+}
+
+impl AuthorityGuard {
+    pub(super) fn publication(&mut self, operation: &'static str) -> &mut Publication {
+        self.publication.insert(Publication {
+            operation,
+            ..Default::default()
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SAMPLE: std::cell::Cell<Option<(&'static str, usize, Duration, Duration)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl Drop for AuthorityGuard {
     fn drop(&mut self) {
+        // Never hold up another task on diagnostics or the slow-record write.
+        drop(self.lock.take());
         let held = self.acquired.elapsed();
-        if held >= Duration::from_secs(2) {
-            observe(
-                &self.owner.with_extension("slow"),
-                &format!("{} held_ms={}", self.observation, held.as_millis()),
+        if let Some(p) = self.publication {
+            tracing::debug!(
+                operation = p.operation,
+                path_count = p.path_count,
+                index_bytes = p.index_bytes,
+                stamp_us = p.stamp_time.as_micros() as u64,
+                held_us = held.as_micros() as u64,
+                "Session authority publication"
             );
+            #[cfg(test)]
+            SAMPLE.set(Some((p.operation, p.path_count, p.stamp_time, held)));
+        }
+        if held >= Duration::from_secs(2) {
+            let mut info = format!("{} held_ms={}", self.observation, held.as_millis());
+            if let Some(p) = self.publication {
+                info.push_str(&format!(
+                    " publication={} path_count={} index_bytes={} stamp_us={}",
+                    p.operation,
+                    p.path_count,
+                    p.index_bytes,
+                    p.stamp_time.as_micros()
+                ));
+            }
+            observe(&self.owner.with_extension("slow"), &info);
         }
     }
 }
@@ -73,7 +120,8 @@ fn acquire(root: &Path, timeout: Duration, operation: &str) -> Result<AuthorityG
     );
     observe(&owner, &info);
     Ok(AuthorityGuard {
-        _lock: guard,
+        lock: Some(guard),
+        publication: None,
         acquired,
         observation: info,
         owner,
@@ -96,6 +144,25 @@ fn observe(owner: &Path, info: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn slow_publication_records_the_lock_and_inventory_without_path_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut guard = lock(root).unwrap();
+        guard.acquired -= Duration::from_secs(3);
+        let stats = guard.publication("checkpoint-apply");
+        stats.path_count = 321;
+        stats.index_bytes = 4567;
+        stats.stamp_time = Duration::from_micros(1234);
+        drop(guard);
+        let record =
+            std::fs::read_to_string(legacy_path(root).with_extension("json.lock.slow")).unwrap();
+        assert!(record.contains("held_ms="));
+        assert!(record.contains(
+            "publication=checkpoint-apply path_count=321 index_bytes=4567 stamp_us=1234"
+        ));
+    }
+
     #[test]
     fn busy_reports_holder_without_stealing_and_releases_cleanly() {
         let dir = tempfile::tempdir().unwrap();

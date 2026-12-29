@@ -20,10 +20,16 @@ pub fn prepare(root: &Path, request: &ContextRequest) -> Result<PreparedContext>
     };
     let scanned = reserved.scan(root, "invocation_started")?;
     let freshness = memory_context::preflight(root, &scanned.checkpoint)?;
-    let _guard = authority_lock::checkpoint_lock(root, "checkpoint-prepare")?;
+    let mut guard = authority_lock::checkpoint_lock(root, "checkpoint-prepare")?;
     let (mut db, a) = db::active(root)?;
     let policy = policy::load(root)?;
-    scanned.verify(root, &db, &a, &policy)?;
+    scanned.verify(
+        root,
+        &db,
+        &a,
+        &policy,
+        guard.publication("checkpoint-prepare"),
+    )?;
     let mut c = scanned.checkpoint;
     c.validation["max_content_bytes"] = json!(policy.checkpoints.max_content_bytes);
     c.validation["max_finish_content_bytes"] = json!(policy.checkpoints.max_finish_content_bytes);
@@ -106,6 +112,8 @@ pub fn prepare(root: &Path, request: &ContextRequest) -> Result<PreparedContext>
     let optional_context = crate::o2::context::for_checkpoint(&tx, root, &c, &freshness)?;
     schema::insert(&tx, &c, content_limit, inventory.as_ref())?;
     sql(tx.commit())?;
+    // The prompt only uses the committed value and the captured context.
+    drop(guard);
     let acknowledgement = format!(
         "MACC_CHECKPOINT_ACK: {} task={} phase={}",
         c.id, c.task_id, c.phase
@@ -200,10 +208,16 @@ pub fn finish(root: &Path, request: &FinishRequest) -> Result<Checkpoint> {
         _ => return Err(error("Unknown checkpoint result")),
     };
     let scanned = capture::Reserved::finish(root, request)?.scan(root, "invocation_finished")?;
-    let _guard = super::super::leases::lease_lock(root, &request.key)?;
+    let mut guard = super::super::leases::lease_lock(root, &request.key)?;
     let (mut db, a) = db::active(root)?;
     let policy = policy::load(root)?;
-    scanned.verify(root, &db, &a, &policy)?;
+    scanned.verify(
+        root,
+        &db,
+        &a,
+        &policy,
+        guard.publication("checkpoint-finish"),
+    )?;
     let mut c = scanned.checkpoint;
     let tx = sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
     super::super::leases::verify(&tx, &request.key)?;

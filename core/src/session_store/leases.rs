@@ -144,12 +144,12 @@ pub fn acquire(root: &Path, request: &AcquireRequest) -> Result<LeaseGrant> {
     let process = process_identity(request.owner_pid)
         .ok_or_else(|| error("Owner process cannot be verified"))?;
     let scanned = checkpoints::capture::acquisition(root, request)?;
-    let _guard = super::authority_lock::checkpoint_lock(root, "session-acquire")?;
+    let mut guard = super::authority_lock::checkpoint_lock(root, "session-acquire")?;
     let (mut db, a) = db::active(root)?;
     validate_import_identity(root, &request.identity)?;
     let policy = policy::load(root)?;
     let decision_pin = if let Some(scan) = &scanned {
-        scan.verify(root, &db, &a, &policy)?
+        scan.verify(root, &db, &a, &policy, guard.publication("session-acquire"))?
     } else {
         checkpoints::reservation::check_identity(root, &request.identity)?;
         crate::coordinator::decisions::checkpoint_binding(

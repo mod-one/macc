@@ -1,20 +1,13 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { useCoordinatorStore } from '../store';
+import { useIsOwner } from '../stores/ownershipStore';
 import Layout from './Layout';
 
-// Coordinator commands require a loaded status and ownership of the project.
-vi.mock(import('../api/client'), async (original) => ({
-  ...await original(),
-  getStatus: async () => ({
-    total: 1, todo: 0, active: 0, blocked: 1, merged: 0, running: false, paused: true,
-    pause_reason: 'Awaiting resume', pause_task_id: 'A', pause_phase: 'dev',
-    latest_error: null, failure_report: null,
-  }),
-}));
 vi.mock(import('../stores/ownershipStore'), async (original) => ({
   ...await original(),
-  useIsOwner: () => true,
+  useIsOwner: vi.fn<typeof useIsOwner>(),
 }));
 
 vi.mock('./GitGraphPanel', () => ({
@@ -28,6 +21,25 @@ vi.mock('./GlobalSearch', () => ({
 vi.mock('../hooks/useNotificationCenter', () => ({
   useNotificationCenter: vi.fn(),
 }));
+
+const paused = {
+  total: 1, todo: 0, active: 0, blocked: 1, merged: 0, running: false, paused: true,
+  pause_reason: 'Awaiting resume', pause_task_id: 'A', pause_phase: 'dev',
+  latest_error: null, failure_report: null,
+};
+
+beforeEach(() => {
+  vi.mocked(useIsOwner).mockReturnValue(true);
+  useCoordinatorStore.setState({
+    status: paused, isLoadingStatus: false, loadError: null, pendingAction: null,
+    // Keep Layout's polling from overwriting the state under test.
+    loadStatus: async () => useCoordinatorStore.getState().status,
+  });
+});
+
+afterEach(() => {
+  useCoordinatorStore.setState(useCoordinatorStore.getInitialState(), true);
+});
 
 function RouteProbe() {
   const location = useLocation();
@@ -48,6 +60,13 @@ function renderLayout(initialPath = '/welcome'): void {
   );
 }
 
+async function searchForResume() {
+  renderLayout();
+  fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+  const input = await screen.findByPlaceholderText('Type a command or search routes...');
+  fireEvent.change(input, { target: { value: 'resume' } });
+}
+
 describe('Layout command palette integration', () => {
   it('opens on Ctrl+K and closes on Escape', async () => {
     renderLayout();
@@ -65,16 +84,31 @@ describe('Layout command palette integration', () => {
     });
   });
 
-  it('filters commands by typed query', async () => {
-    renderLayout();
-
-    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
-
-    const input = await screen.findByPlaceholderText('Type a command or search routes...');
-    fireEvent.change(input, { target: { value: 'resume' } });
+  it('filters commands by typed query for the owner of a paused coordinator', async () => {
+    await searchForResume();
 
     expect(await screen.findByRole('button', { name: /Resume Coordinator/i })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Go to Dashboard/i })).not.toBeInTheDocument();
+  });
+
+  it('shows Resume only after the owner receives the first status', async () => {
+    useCoordinatorStore.setState({ status: null, isLoadingStatus: true });
+    await searchForResume();
+    expect(screen.queryByRole('button', { name: /Resume Coordinator/i })).not.toBeInTheDocument();
+
+    act(() => useCoordinatorStore.setState({ status: paused, isLoadingStatus: false }));
+    expect(screen.getByRole('button', { name: /Resume Coordinator/i })).toBeVisible();
+  });
+
+  it.each([
+    { reason: 'viewer access', owner: false, state: {} },
+    { reason: 'a pending action', owner: true, state: { pendingAction: 'resume' as const } },
+    { reason: 'a status error', owner: true, state: { loadError: 'Offline' } },
+  ])('hides Resume for $reason even with a paused status', async ({ owner, state }) => {
+    vi.mocked(useIsOwner).mockReturnValue(owner);
+    useCoordinatorStore.setState(state);
+    await searchForResume();
+    expect(screen.queryByRole('button', { name: /Resume Coordinator/i })).not.toBeInTheDocument();
   });
 
   it('executes selected command on Enter', async () => {

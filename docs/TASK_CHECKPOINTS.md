@@ -85,6 +85,56 @@ attempt, decision binding, session policy, Git references, index and file
 identities, including ignored specifications. A change discards the pending
 capture. Finish also checks the original lease token and generation again.
 
+### Measuring publication cost
+
+The final Git check under session authority still scales with inventory size.
+From 256 paths per checkout, up to four readers collect file identities.
+MACC hashes every result in the original sorted order. If a reader cannot
+start, the caller checks its entire slice. Unlocked scans remain serial within
+each task so concurrent captures do not multiply their reader counts.
+
+Debug events named `Session authority publication` distinguish
+`checkpoint-prepare`, `session-acquire`, `checkpoint-finish` and
+`checkpoint-apply`. Compare `held_us` (lock hold excluding acquisition wait)
+with `stamp_us` (final Git inventory checks), `path_count` (inventory entries
+outside `.macc/`) and `index_bytes` (Git stage listing size). Apply totals
+include both checkouts when they differ. Explicit ignored references are
+checked separately. Holds of at least two seconds also update the single
+`.macc/state/tool-sessions.json.lock.slow` diagnostic with `held_ms` and
+the publication metrics. A timing event does not imply a successful commit.
+
+Run the opt-in measurement on the filesystem of interest by setting
+`TMPDIR` to a writable directory there. It uses disposable Git repositories
+and compares one and four readers with both native latency and an additional
+1 ms delay per final file identity read. Use the zero-delay samples to assess
+the local filesystem. The injected delay only models metadata latency.
+
+```sh
+cargo test --locked -p macc-core --lib measure_publication_by_path_count -- --ignored --nocapture
+```
+
+The table gives median lock hold times in milliseconds for three runs on
+local Linux ext4 using the Rust test profile. The repositories contained
+indexed and untracked paths. Each column pair compares the same publication
+with one or four readers. The delay applies only to final file identity reads.
+
+| Paths | Publication | Local, 1 | Local, 4 | +1 ms, 1 | +1 ms, 4 |
+|---:|---|---:|---:|---:|---:|
+| 256 | Prepare | 63.2 | 48.8 | 354.8 | 122.8 |
+| 256 | Acquire | 51.4 | 53.6 | 356.3 | 122.4 |
+| 256 | Finish | 66.9 | 56.1 | 364.3 | 136.3 |
+| 256 | Apply | 50.4 | 56.8 | 344.7 | 127.4 |
+| 2,048 | Prepare | 103.3 | 101.4 | 2,460.4 | 725.3 |
+| 2,048 | Acquire | 96.0 | 89.3 | 2,396.1 | 648.4 |
+| 2,048 | Finish | 113.4 | 120.1 | 2,442.5 | 670.1 |
+| 2,048 | Apply | 110.1 | 108.3 | 2,448.7 | 687.2 |
+
+Overlapping reads reduced the simulated latency cost. Local timings varied
+in both directions. These measurements do not predict production throughput
+or bound the hold time on a filesystem that serializes requests.
+
+### Ownership during capture
+
 Ownership lookups and supervisor evidence revisions use short read-only SQLite
 snapshots. They see committed evidence and cannot authorize execution. If
 checkpoint access is temporarily busy, the response stays applied and reports

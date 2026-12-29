@@ -84,7 +84,7 @@ pub(super) fn scan(
         };
         // Stamp *both* checkouts before reading either tree.
         for (path, stamp) in &mut stamps {
-            *stamp = git_state::stamp(path, inputs.repair.is_some())?;
+            *stamp = git_state::stamp(path, inputs.repair.is_some(), None)?;
         }
         Some(capture)
     } else {
@@ -125,16 +125,17 @@ impl Pending {
         reviewed: Option<&Value>,
     ) -> Result<(AuthorityGuard, rusqlite::Connection)> {
         let inputs = &self.inputs;
-        let guard = lock(root)?;
+        let mut guard = lock(root)?;
         let (db, fresh) = idle_checkpoint(root, id)?;
         if version(&db, id)? != self.version {
             return Err(error("Checkpoint changed during inspection; preview again"));
         }
         if self.capture.is_some() {
             crate::session_store::leases::capture_idle(&db, &fresh.worktree, Some(&fresh.task_id))?;
+            let publication = guard.publication("checkpoint-apply");
             for (path, stamp) in &self.stamps {
                 super::lifecycle::idle(&db, &path.to_string_lossy())?;
-                if *stamp != git_state::stamp(path, inputs.repair.is_some())? {
+                if *stamp != git_state::stamp(path, inputs.repair.is_some(), Some(publication))? {
                     return Err(error(
                         "Reconciliation source changed during capture; preview again",
                     ));
@@ -195,7 +196,7 @@ pub(crate) fn retry_inputs(root: &Path, task: &crate::coordinator::model::Task) 
             .as_deref()
             .filter(|p| !p.is_empty()))
         .map(Path::new);
-    let stamp = path.and_then(|path| git_state::stamp(path, false).ok());
+    let stamp = path.and_then(|path| git_state::stamp(path, false, None).ok());
     let contract = path
         .and_then(|path| std::fs::read(path.join("worktree.prd.json")).ok())
         .map(|bytes| digest(&bytes));

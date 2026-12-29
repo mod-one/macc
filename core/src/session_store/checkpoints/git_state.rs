@@ -1,5 +1,6 @@
 //! Read-only repository evidence. No checkout, staging, commit or cleanup.
-use super::super::{digest, error};
+pub(super) mod identities;
+use super::super::{authority_lock::Publication, digest, error};
 use crate::Result;
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path, process::Command};
@@ -84,9 +85,27 @@ fn verify_operations(root: &Path, allow_merge: bool) -> Result<()> {
 }
 /// Detect writes during the full content scan without hashing gigabytes while
 /// holding the session authority. Include index stages, deletions and new files.
-pub(super) fn stamp(root: &Path, allow_merge: bool) -> Result<String> {
+pub(super) fn stamp(
+    root: &Path,
+    allow_merge: bool,
+    mut publication: Option<&mut Publication>,
+) -> Result<String> {
+    let start = std::time::Instant::now();
+    let result = stamp_inner(root, allow_merge, publication.as_deref_mut());
+    if let Some(stats) = publication {
+        stats.stamp_time += start.elapsed();
+    }
+    result
+}
+
+fn stamp_inner(
+    root: &Path,
+    allow_merge: bool,
+    publication: Option<&mut Publication>,
+) -> Result<String> {
     verify_operations(root, allow_merge)?;
     let mut bytes = git(root, &["ls-files", "--stage", "-z"])?;
+    let index_bytes = bytes.len();
     for args in [
         vec!["rev-parse", "HEAD"],
         vec!["rev-parse", "--symbolic-full-name", "HEAD"],
@@ -97,16 +116,14 @@ pub(super) fn stamp(root: &Path, allow_merge: bool) -> Result<String> {
         root,
         &["ls-files", "-co", "--exclude-standard", "-z"],
     )?)?;
-    paths.sort();
-    for path in paths {
-        if path.starts_with(".macc/") {
-            continue;
-        }
-        bytes.extend(path.as_bytes());
-        bytes.push(0);
-        file_identity(&root.join(path), &mut bytes)?;
+    paths.retain(|p| !p.starts_with(".macc/"));
+    paths.sort_unstable();
+    let publishing = publication.is_some();
+    if let Some(stats) = publication {
+        stats.path_count += paths.len();
+        stats.index_bytes += index_bytes;
     }
-    Ok(digest(&bytes))
+    identities::digest_paths(root, &bytes, &paths, publishing)
 }
 pub(super) fn file_identity(path: &Path, bytes: &mut Vec<u8>) -> Result<()> {
     match std::fs::symlink_metadata(path) {
