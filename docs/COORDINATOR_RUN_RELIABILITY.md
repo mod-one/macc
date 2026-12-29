@@ -253,6 +253,25 @@ See [supervisor handoff](SUPERVISOR.md#retained-task-handoff-and-repair-traceabi
 for recovery artifacts, retry semantics and the distinction between
 `repair_integrated`, `restart_requested` and verified `recovered` execution.
 
+## Concurrent registry actions
+
+The Web registry returns an opaque `revision` on each task. Send the revision
+shown to the operator as `expectedRevision` when requeuing, reassigning,
+abandoning, retrying or requesting testing or review. A confirmation dialog
+keeps the original revision across background refreshes. Heartbeat updates alone
+do not invalidate it.
+
+The native writer checks the current assignment, task and resource ownership
+under the SQLite write transaction or JSON registry lock. It updates dependency
+diagnostics before acknowledging the action. On HTTP 409, reload the task and
+review the current state before deciding again. Clients that omit the revision
+get a server-side baseline when the request arrives. This cannot detect changes
+between viewing a task and sending the request.
+
+A coordinator snapshot that predates an operator edit to a task it contains
+is rejected with `registry_task_conflict`. Reload the registry and recompute
+the proposed changes before publishing again.
+
 ## Confirming failure actions
 
 The CLI asks once for `macc failure retry <TASK_ID>` (including `--tool`)

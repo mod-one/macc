@@ -769,6 +769,7 @@ export interface ApiRegistryEvent {
 }
 
 export interface ApiRegistryTask {
+  revision?: string;
   startedAt?: string | null;
   phaseStartedAt?: string | null;
   model?: string | null;
@@ -807,7 +808,7 @@ export interface ApiRegistryTask {
   updatedAt: string | null;
 }
 
-export type ApiRegistryTaskAction =
+export type ApiRegistryTaskAction = { expectedRevision: string } & (
   | {
       kind: 'requeue';
       justification?: string | null;
@@ -820,7 +821,8 @@ export type ApiRegistryTaskAction =
       kind: 'reassign';
       tool: string;
       justification: string;
-    };
+    }
+);
 
 export interface ApiLogFile {
   path: string;

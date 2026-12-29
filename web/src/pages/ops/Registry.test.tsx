@@ -1,7 +1,8 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import Registry from './Registry';
+import { abandonTask, requeueTask } from '../../api/client';
 
 const getRegistryTasksMock = vi.fn();
 const getConfigMock = vi.fn();
@@ -37,6 +38,39 @@ describe('Registry page', () => {
     expect(await screen.findByLabelText('Instruction to supervisor')).toHaveValue('');
     expect(screen.getByText('Attach evidence or observation (optional)')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Send instruction' })).toBeDisabled();
+  });
+
+  it('submits the observed revision and refreshes once on conflict without repeating the action', async () => {
+    const task = { id: 'A', state: 'blocked', revision: 'v1', events: [] };
+    getRegistryTasksMock.mockResolvedValueOnce([task]).mockResolvedValue([{ ...task, revision: 'v2' }]);
+    getConfigMock.mockResolvedValue({ enabledTools: [] });
+    vi.mocked(requeueTask).mockRejectedValueOnce(new Error('Task A changed'));
+    render(<MemoryRouter initialEntries={[{ pathname: '/ops/registry', state: { selectedTaskId: 'A' } }]}><Registry /></MemoryRouter>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Requeue' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Task A changed');
+    expect(requeueTask).toHaveBeenCalledWith('A', { kind: 'requeue', expectedRevision: 'v1' });
+    expect(requeueTask).toHaveBeenCalledTimes(1);
+    expect(getRegistryTasksMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the original confirmation revision when polling updates the task', async () => {
+    const task = { id: 'A', state: 'blocked', revision: 'v1', events: [] };
+    getRegistryTasksMock.mockResolvedValueOnce([task]).mockResolvedValue([{ ...task, revision: 'v2' }]);
+    getConfigMock.mockResolvedValue({ enabledTools: [] });
+    const timer = vi.spyOn(window, 'setInterval');
+    try {
+      render(<MemoryRouter initialEntries={[{ pathname: '/ops/registry', state: { selectedTaskId: 'A' } }]}><Registry /></MemoryRouter>);
+      fireEvent.click(await screen.findByRole('button', { name: 'Abandon' }));
+      const refresh = timer.mock.calls.find(([, delay]) => delay === 10000)?.[0];
+      if (typeof refresh !== 'function') throw new Error('Missing registry refresh');
+      await act(async () => { refresh(); });
+      expect(getRegistryTasksMock).toHaveBeenCalledTimes(2);
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'CONFIRM' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Abandon Task' }));
+      await waitFor(() => expect(abandonTask).toHaveBeenCalledWith('A', { kind: 'abandon', expectedRevision: 'v1' }));
+    } finally {
+      timer.mockRestore();
+    }
   });
 
   it('resumes a checkpoint incident and displays the observed worker result', async () => {

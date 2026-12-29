@@ -7,7 +7,6 @@ use axum::http::HeaderMap;
 use axum::response::sse::{Event, Sse};
 use axum::Json;
 use macc_core::coordinator::types::CoordinatorEnvConfig;
-use macc_core::coordinator::RuntimeStatus;
 use macc_core::engine::CoordinatorEvent;
 use macc_core::service::coordinator_workflow::{CoordinatorCommand, CoordinatorCommandRequest};
 use serde::{Deserialize, Serialize};
@@ -15,7 +14,9 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::time::Duration;
 
-use super::registry::{collect_registry_events, not_found_task, requeue_task, task_to_api};
+use super::registry::{
+    apply_action, collect_registry_events, not_found_task, task_to_api, RegistryTaskActionBody,
+};
 use super::sse::{
     build_coordinator_sse_event, build_heartbeat_sse_event, coordinator_events_after,
     initial_coordinator_events, register_web_viewers, resume_id, web_client_id, EventsQuery,
@@ -66,10 +67,8 @@ pub(super) async fn get_registry_task_handler(
     State(state): State<WebState>,
     Path(task_id): Path<String>,
 ) -> std::result::Result<Json<ApiRegistryTask>, ApiError> {
-    let mut snapshot = state
-        .engine
-        .coordinator_state_snapshot(&state.paths.root, &BTreeMap::new())
-        .map_err(ApiError::from)?;
+    let mut snapshot =
+        macc_core::coordinator_storage::CoordinatorReader::for_project(&state.paths)?.snapshot()?;
     macc_core::coordinator_storage::refresh_worker_heartbeats(&state.paths, &mut snapshot.registry)
         .map_err(ApiError::from)?;
     let task = snapshot
@@ -83,7 +82,7 @@ pub(super) async fn get_registry_task_handler(
             .get(task.id.as_str())
             .map(Vec::as_slice)
             .unwrap_or(&[]),
-    )))
+    )?))
 }
 
 pub(super) async fn get_registry_task_events_handler(
@@ -411,38 +410,9 @@ pub(super) async fn task_retry_handler(
     State(state): State<WebState>,
     Path(task_id): Path<String>,
     headers: axum::http::HeaderMap,
+    body: Option<Json<RegistryTaskActionBody>>,
 ) -> std::result::Result<Json<ApiRegistryTask>, ApiError> {
-    crate::commands::web::mutation_gate::require_project_owner(&state, &headers)?;
-    let mut snapshot = state
-        .engine
-        .coordinator_state_snapshot(&state.paths.root, &BTreeMap::new())
-        .map_err(ApiError::from)?;
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-
-    let updated_task = {
-        let task = snapshot
-            .registry
-            .find_task_mut(&task_id)
-            .ok_or_else(|| not_found_task(&task_id))?;
-        requeue_task(task, &now, None)?;
-        task.clone()
-    };
-
-    snapshot.registry.recompute_resource_locks(&now);
-    snapshot.registry.set_updated_at(now);
-    state
-        .engine
-        .coordinator_state_save_snapshot(&state.paths.root, &BTreeMap::new(), &snapshot)
-        .map_err(ApiError::from)?;
-
-    let events_by_task = collect_registry_events(&snapshot.events);
-    Ok(Json(task_to_api(
-        &updated_task,
-        events_by_task
-            .get(updated_task.id.as_str())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]),
-    )))
+    apply_action(state, task_id, "retry", headers, body).await
 }
 
 pub(super) async fn task_stop_handler(
@@ -501,121 +471,23 @@ pub(super) async fn task_stop_handler(
             .get(task.id.as_str())
             .map(Vec::as_slice)
             .unwrap_or(&[]),
-    )))
+    )?))
 }
 
 pub(super) async fn task_run_testing_handler(
     State(state): State<WebState>,
     Path(task_id): Path<String>,
     headers: axum::http::HeaderMap,
+    body: Option<Json<RegistryTaskActionBody>>,
 ) -> std::result::Result<Json<ApiRegistryTask>, ApiError> {
-    crate::commands::web::mutation_gate::require_project_owner(&state, &headers)?;
-    let mut snapshot = state
-        .engine
-        .coordinator_state_snapshot(&state.paths.root, &BTreeMap::new())
-        .map_err(ApiError::from)?;
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-
-    let updated_task = {
-        let task = snapshot
-            .registry
-            .find_task_mut(&task_id)
-            .ok_or_else(|| not_found_task(&task_id))?;
-
-        // Transition task workflow state to Testing, set phase to test and status to Idle
-        task.state = "testing".to_string();
-        let runtime = task.ensure_runtime();
-        runtime.set_status(RuntimeStatus::Idle);
-        runtime.current_phase = Some("test".to_string());
-        runtime.pid = None;
-        runtime.last_error = None;
-        runtime.clear_last_error_details();
-        runtime.last_heartbeat = None;
-        runtime.clear_attempt_start();
-
-        task.touch_state_changed(&now);
-        task.clone()
-    };
-
-    snapshot.registry.recompute_resource_locks(&now);
-    snapshot.registry.set_updated_at(now);
-    state
-        .engine
-        .coordinator_state_save_snapshot(&state.paths.root, &BTreeMap::new(), &snapshot)
-        .map_err(ApiError::from)?;
-
-    let events_by_task = collect_registry_events(&snapshot.events);
-    Ok(Json(task_to_api(
-        &updated_task,
-        events_by_task
-            .get(updated_task.id.as_str())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]),
-    )))
+    apply_action(state, task_id, "run-testing", headers, body).await
 }
 
 pub(super) async fn task_run_review_handler(
     State(state): State<WebState>,
     Path(task_id): Path<String>,
     headers: axum::http::HeaderMap,
+    body: Option<Json<RegistryTaskActionBody>>,
 ) -> std::result::Result<Json<ApiRegistryTask>, ApiError> {
-    crate::commands::web::mutation_gate::require_project_owner(&state, &headers)?;
-    let _phase_guard =
-        macc_core::coordinator::control_plane::acquire_phase_driver(&state.paths.root)
-            .map_err(|error| ApiError::conflict(error.to_string(), None))?;
-    let mut snapshot = state
-        .engine
-        .coordinator_state_snapshot(&state.paths.root, &BTreeMap::new())
-        .map_err(ApiError::from)?;
-    let limit = state
-        .engine
-        .load_canonical_config(&state.paths)
-        .map_err(ApiError::from)?
-        .automation
-        .coordinator
-        .and_then(|cfg| cfg.max_review_cycles);
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-
-    let updated_task = {
-        let task = snapshot
-            .registry
-            .find_task_mut(&task_id)
-            .ok_or_else(|| not_found_task(&task_id))?;
-
-        macc_core::coordinator::review_budget::ensure_review_available(task, limit)
-            .map_err(|error| ApiError::conflict(error.to_string(), None))?;
-        // Transition task workflow state to Reviewing, set phase to review and status to Idle
-        task.state = "reviewing".to_string();
-        let runtime = task.ensure_runtime();
-        runtime.extra.insert(
-            "review_refresh_required".into(),
-            serde_json::json!("Operator requested review"),
-        );
-        runtime.set_status(RuntimeStatus::Idle);
-        runtime.current_phase = Some("review".to_string());
-        runtime.pid = None;
-        runtime.last_error = None;
-        runtime.clear_last_error_details();
-        runtime.last_heartbeat = None;
-        runtime.clear_attempt_start();
-
-        task.touch_state_changed(&now);
-        task.clone()
-    };
-
-    snapshot.registry.recompute_resource_locks(&now);
-    snapshot.registry.set_updated_at(now);
-    state
-        .engine
-        .coordinator_state_save_snapshot(&state.paths.root, &BTreeMap::new(), &snapshot)
-        .map_err(ApiError::from)?;
-
-    let events_by_task = collect_registry_events(&snapshot.events);
-    Ok(Json(task_to_api(
-        &updated_task,
-        events_by_task
-            .get(updated_task.id.as_str())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]),
-    )))
+    apply_action(state, task_id, "run-review", headers, body).await
 }

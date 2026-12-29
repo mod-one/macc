@@ -681,6 +681,31 @@ fn clear_dependency_diagnostic(runtime: &mut crate::coordinator::model::TaskRunt
 /// an external declaration is resolved, propagated dependants return to
 /// `todo` and can be selected normally.
 pub fn reconcile_task_blocks(registry: &mut TaskRegistry, now: &str) -> Vec<String> {
+    reconcile_blocks(registry, now, None)
+}
+
+/// Inspect the entire graph, but update only the edited root and its transitive dependants.
+pub(crate) fn reconcile_after_edit(registry: &mut TaskRegistry, id: &str, now: &str) {
+    let mut affected = HashSet::from([id.to_owned()]);
+    loop {
+        let before = affected.len();
+        for task in &registry.tasks {
+            if task.dependencies.iter().any(|dep| affected.contains(dep)) {
+                affected.insert(task.id.clone());
+            }
+        }
+        if affected.len() == before {
+            break;
+        }
+    }
+    reconcile_blocks(registry, now, Some(&affected));
+}
+
+fn reconcile_blocks(
+    registry: &mut TaskRegistry,
+    now: &str,
+    affected: Option<&HashSet<String>>,
+) -> Vec<String> {
     let mut changed = BTreeSet::new();
     let external: Vec<_> = registry
         .queue_blocked_dependencies()
@@ -703,6 +728,9 @@ pub fn reconcile_task_blocks(registry: &mut TaskRegistry, now: &str) -> Vec<Stri
         let mut pass_changed = false;
 
         for task in &mut registry.tasks {
+            if affected.is_some_and(|ids| !ids.contains(&task.id)) {
+                continue;
+            }
             let propagated = task.task_runtime.last_error_code.as_deref() == Some("E905");
             let external_block = task
                 .blocked_on_external

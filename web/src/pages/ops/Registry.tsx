@@ -45,8 +45,11 @@ const Registry: React.FC = () => {
   const [priorityFilter, setPriorityFilter] = useState<string>('');
 
   // Operator Actions state
-  const [showReassignDialog, setShowReassignDialog] = useState(false);
-  const [showAbandonDialog, setShowAbandonDialog] = useState(false);
+  // Polling may replace selectedTask while the operator is confirming.
+  const [dialog, setDialog] = useState<{ kind: 'reassign' | 'abandon'; task: ApiRegistryTask } | null>(null);
+  const [actionError, setActionError] = useState<{ id: string; message: string } | null>(null);
+  const [editing, setEditing] = useState(false);
+  const requestId = useRef(0);
   const [reassignTool, setReassignTool] = useState('');
   const [reassignJustification, setReassignJustification] = useState('');
   const location = useLocation();
@@ -58,14 +61,15 @@ const Registry: React.FC = () => {
   const tableContainerRef = useRef<HTMLDivElement>(null);
 
   const fetchRegistry = useCallback(async (silent = false) => {
+    const request = ++requestId.current;
     if (!silent) setIsLoading(true);
     try {
       const data = await getRegistryTasks();
-      setTasks(data || []);
+      if (request === requestId.current) setTasks(data || []);
     } catch (err) {
       console.error('Failed to fetch registry tasks:', err);
     } finally {
-      if (!silent) setIsLoading(false);
+      if (request === requestId.current) setIsLoading(false);
     }
   }, []);
 
@@ -204,42 +208,31 @@ const Registry: React.FC = () => {
     }
   };
 
-  const handleRequeue = async () => {
-    if (!selectedTaskId) return;
+  const submitEdit = async (task: ApiRegistryTask | null, kind: 'requeue' | 'abandon' | 'reassign') => {
+    if (!isOwner || !task?.revision || editing || task.id !== selectedTaskId) return;
+    if (kind === 'reassign' && !reassignTool) return;
+    const expectedRevision = task.revision;
+    setActionError(null);
+    setEditing(true);
+    setDialog(null);
     try {
-      await requeueTask(selectedTaskId, { kind: 'requeue' });
-      fetchRegistry(true);
-    } catch (err) {
-      console.error('Failed to requeue task:', err);
+      if (kind === 'requeue') {
+        await requeueTask(task.id, { kind, expectedRevision });
+      } else if (kind === 'abandon') {
+        await abandonTask(task.id, { kind, expectedRevision });
+      } else {
+        await reassignTask(task.id, { kind, expectedRevision, tool: reassignTool, justification: reassignJustification });
+        setReassignJustification('');
+      }
+    } catch (error) {
+      setActionError({ id: task.id, message: error instanceof Error ? error.message : String(error) });
+    } finally {
+      await fetchRegistry(true);
+      setEditing(false);
     }
   };
 
-  const handleAbandon = async () => {
-    if (!selectedTaskId) return;
-    try {
-      await abandonTask(selectedTaskId, { kind: 'abandon' });
-      setShowAbandonDialog(false);
-      fetchRegistry(true);
-    } catch (err) {
-      console.error('Failed to abandon task:', err);
-    }
-  };
-
-  const handleReassign = async () => {
-    if (!selectedTaskId || !reassignTool) return;
-    try {
-      await reassignTask(selectedTaskId, { 
-        kind: 'reassign', 
-        tool: reassignTool, 
-        justification: reassignJustification 
-      });
-      setShowReassignDialog(false);
-      setReassignJustification('');
-      fetchRegistry(true);
-    } catch (err) {
-      console.error('Failed to reassign task:', err);
-    }
-  };
+  const cannotEdit = !isOwner || editing || !selectedTask?.revision;
 
   const handleExport = () => {
     const blob = new Blob([JSON.stringify(tasks, null, 2)], { type: 'application/json' });
@@ -392,21 +385,21 @@ const Registry: React.FC = () => {
         footer={
           <div className="flex items-center gap-3">
             <Button
-              onClick={selectedTask?.checkpointPrelaunch ? handleResume : handleRequeue}
-              disabled={selectedTask?.checkpointPrelaunch && (!isOwner || pendingAction !== null)}
+              onClick={selectedTask?.checkpointPrelaunch ? handleResume : () => submitEdit(selectedTask, 'requeue')}
+              disabled={selectedTask?.checkpointPrelaunch ? !isOwner || pendingAction !== null : cannotEdit}
               className="flex-1 gap-2"
             >
               <Icons.RefreshIcon className="h-4 w-4" />
               {selectedTask?.checkpointPrelaunch ? 'Resume retained work' : 'Requeue'}
             </Button>
-            <Button onClick={() => {
+            <Button disabled={cannotEdit} onClick={() => {
               setReassignTool(selectedTask?.tool || '');
-              setShowReassignDialog(true);
+              if (selectedTask) setDialog({ kind: 'reassign', task: selectedTask });
             }} className="flex-1 gap-2">
               <Icons.SwitchIcon className="h-4 w-4" />
               Reassign
             </Button>
-            <Button onClick={() => setShowAbandonDialog(true)} className="flex-1 gap-2 text-rose-500 hover:text-rose-600 border-rose-500/20">
+            <Button disabled={cannotEdit} onClick={() => selectedTask && setDialog({ kind: 'abandon', task: selectedTask })} className="flex-1 gap-2 text-rose-500 hover:text-rose-600 border-rose-500/20">
               <Icons.XCircleIcon className="h-4 w-4" />
               Abandon
             </Button>
@@ -415,6 +408,7 @@ const Registry: React.FC = () => {
       >
         {selectedTask && (
           <div className="space-y-8">
+            {actionError?.id === selectedTask.id && <p role="alert">{actionError.message}</p>}
             {resumeFeedback?.task === selectedTask.id && (
               <p role="status" className="whitespace-pre-wrap">{resumeFeedback.message}</p>
             )}
@@ -560,22 +554,22 @@ const Registry: React.FC = () => {
       </RightDrawer>
 
       <ConfirmDialog
-        open={showAbandonDialog}
-        onOpenChange={setShowAbandonDialog}
+        open={dialog?.kind === 'abandon'}
+        onOpenChange={(open) => !open && setDialog(null)}
         title="Mark Task as Abandoned"
-        description="This will stop any active work and move the task to a terminal 'failed' state. It will not be retried automatically."
+        description="This clears the assignment and marks the task as abandoned. It will not be retried automatically."
         confirmLabel="Abandon Task"
         intent="danger"
-        onConfirm={handleAbandon}
+        onConfirm={() => submitEdit(dialog?.task ?? null, 'abandon')}
       />
 
       <ConfirmDialog
-        open={showReassignDialog}
-        onOpenChange={setShowReassignDialog}
+        open={dialog?.kind === 'reassign'}
+        onOpenChange={(open) => !open && setDialog(null)}
         title="Reassign Task Tool"
-        description="Changing the assigned tool will requeue the task. Please provide a reason for the reassignment."
+        description="Changing the tool keeps the current task state. Please provide a reason for the reassignment."
         confirmLabel="Reassign"
-        onConfirm={handleReassign}
+        onConfirm={() => submitEdit(dialog?.task ?? null, 'reassign')}
       >
         <div className="mt-4 space-y-4">
           <div className="space-y-1.5">

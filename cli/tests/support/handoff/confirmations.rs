@@ -96,7 +96,11 @@ fn failure_actions_need_explicit_answers_and_a_current_failure() {
         ("salvage", "changes_requested"),
         ("abandon", "abandoned"),
     ] {
-        db.save_snapshot(&eligible).unwrap();
+        // Reset only the fixture tasks on the latest registry revision. Each
+        // accepted CLI action invalidates the previous full snapshot.
+        let mut current = db.load_snapshot().unwrap();
+        current.registry.tasks.clone_from(&eligible.registry.tasks);
+        db.save_snapshot(&current).unwrap();
         let mut args = vec![action, "A"];
         if action == "retry" {
             args.extend(["--tool", "codex"]);
@@ -108,6 +112,13 @@ fn failure_actions_need_explicit_answers_and_a_current_failure() {
         };
         let out = run(root, &args, Some(answer.as_bytes()), false);
         assert!(out.status.success(), "{out:?}");
+        assert!(matches!(
+            db.save_snapshot(&current),
+            Err(macc_core::MaccError::Coordinator {
+                code: macc_core::coordinator_storage::operator::STALE,
+                ..
+            })
+        ));
         let snapshot = db.load_snapshot().unwrap();
         let task = snapshot.registry.find_task("A").unwrap();
         assert_eq!(task.state, state);

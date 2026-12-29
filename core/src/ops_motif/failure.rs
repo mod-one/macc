@@ -125,8 +125,7 @@ pub fn apply_failure_action(
             .ok_or_else(|| MaccError::Validation(format!("Task not found: {id}")))?;
         action.change(task);
         task.touch_state_changed(&now);
-        current.recompute_resource_locks(&now);
-        current.set_updated_at(now);
+        crate::coordinator_storage::operator::reconcile(current, id, &now)?;
         Ok(())
     })?;
     log_ops_action(paths, action.name(), id)?;

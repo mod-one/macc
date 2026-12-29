@@ -1,5 +1,6 @@
 mod event_log;
 mod heartbeats;
+pub mod operator;
 pub(crate) mod performer_outbox;
 mod reader;
 use crate::coordinator::model::{ResourceLock, Task, TaskRegistry};
@@ -329,22 +330,53 @@ pub(crate) fn edit_registry(
     mode: CoordinatorStorageMode,
     edit: impl FnOnce(&mut TaskRegistry) -> Result<()>,
 ) -> Result<()> {
-    let storage = CoordinatorStoragePaths::from_project_paths(paths);
+    edit_registry_at(
+        CoordinatorStoragePaths::from_project_paths(paths),
+        mode,
+        edit,
+    )
+}
+
+fn edit_registry_at<T>(
+    storage: CoordinatorStoragePaths,
+    mode: CoordinatorStorageMode,
+    edit: impl FnOnce(&mut TaskRegistry) -> Result<T>,
+) -> Result<T> {
     if mode == CoordinatorStorageMode::Json {
         let path = &storage.registry_json_path;
         let _guard = lock_json_registry(path)?;
         let mut registry = read_registry_or_default(path, "read coordinator registry")?;
-        edit(&mut registry)?;
-        return write_json_atomic(path, &registry);
+        let result = edit(&mut registry)?;
+        write_json_atomic(path, &registry)?;
+        return Ok(result);
     }
     let store = SqliteStorage::new(storage);
     let mut conn = store.open()?;
     store.init_schema(&conn)?;
     let tx = write_transaction(&mut conn)?;
     let mut registry = store.load_registry_with_conn(&tx)?;
-    edit(&mut registry)?;
-    store.write_registry_rows(&tx, &registry, &now_iso_string())?;
-    tx.commit().map_err(sql_err)
+    let before = registry.clone();
+    let result = edit(&mut registry)?;
+    let now = now_iso_string();
+    let materialized: bool = tx
+        .query_row("SELECT EXISTS(SELECT 1 FROM tasks)", [], |r| r.get(0))
+        .map_err(sql_err)?;
+    if !materialized {
+        // Legacy snapshots can still have tasks only in registry_json.
+        store.write_registry_rows(&tx, &registry, &now)?;
+    } else {
+        for (old, next) in before.tasks.iter().zip(&registry.tasks) {
+            if old != next {
+                store.update_task_rows(&tx, next, &now)?;
+            }
+        }
+        if before.resource_locks != registry.resource_locks {
+            SqliteStorage::write_lock_rows(&tx, &registry, &now)?;
+        }
+        SqliteStorage::write_registry_metadata(&tx, &registry, &now)?;
+    }
+    tx.commit().map_err(sql_err)?;
+    Ok(result)
 }
 
 impl JsonStorage {
@@ -435,6 +467,12 @@ impl CoordinatorStorage for JsonStorage {
 
     fn save_snapshot(&self, snapshot: &CoordinatorSnapshot) -> Result<()> {
         let _guard = lock_json_registry(&self.paths.registry_json_path)?;
+        let current = read_json_typed_or_default(
+            &self.paths.registry_json_path,
+            "check coordinator registry revisions",
+            Value::Null,
+        )?;
+        operator::check_snapshot(&current, &snapshot.registry)?;
         self.write_locked_snapshot(snapshot)
     }
 }
@@ -1582,26 +1620,42 @@ impl SqliteStorage {
         } else if current.as_ref() != Some(expected) {
             return Ok(false);
         }
-        let payload =
-            serde_json::to_string(next).map_err(|e| MaccError::Validation(e.to_string()))?;
-        tx.execute(
-            "UPDATE tasks SET state=?2, payload_json=?3, updated_at=?4 WHERE task_id=?1",
-            params![expected.id, next.state, payload, now],
-        )
-        .map_err(sql_err)?;
-        self.upsert_task_runtime_row(&tx, next, now)?;
-        tx.execute(
-            "DELETE FROM jobs WHERE task_id=?1 AND job_type IN ('performer','merge_worker')",
-            [&expected.id],
-        )
-        .map_err(sql_err)?;
-        self.insert_task_jobs(&tx, next, now)?;
+        self.update_task_rows(&tx, next, now)?;
         if expected.state != next.state {
             self.recompute_resource_locks(&tx, now)?;
         }
         tx.execute("UPDATE metadata SET value=json_set(value, '$.updated_at', ?1), updated_at=?1 WHERE key='registry_json'", [now]).map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
         Ok(true)
+    }
+
+    fn update_task_rows(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        next: &Task,
+        now: &str,
+    ) -> Result<()> {
+        let payload =
+            serde_json::to_string(next).map_err(|e| MaccError::Validation(e.to_string()))?;
+        tx.execute(
+            "UPDATE tasks SET state=?2, payload_json=?3, updated_at=?4, tool=?5 WHERE task_id=?1",
+            params![
+                next.id,
+                next.state,
+                payload,
+                now,
+                next.tool.as_deref().unwrap_or_default()
+            ],
+        )
+        .map_err(sql_err)?;
+        self.upsert_task_runtime_row(tx, next, now)?;
+        tx.execute(
+            "DELETE FROM jobs WHERE task_id=?1 AND job_type IN ('performer','merge_worker')",
+            [&next.id],
+        )
+        .map_err(sql_err)?;
+        self.insert_task_jobs(tx, next, now)?;
+        Ok(())
     }
 
     fn insert_task_jobs(
@@ -2286,6 +2340,20 @@ impl CoordinatorStorage for SqliteStorage {
         let tx = write_transaction(&mut conn)?;
 
         let now = now_iso_string();
+        use rusqlite::OptionalExtension;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT value FROM metadata WHERE key='registry_json'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if let Some(raw) = current {
+            let metadata =
+                serde_json::from_str(&raw).map_err(|e| MaccError::Validation(e.to_string()))?;
+            operator::check_snapshot(&metadata, &snapshot.registry)?;
+        }
         self.write_registry_rows(&tx, &snapshot.registry, &now)?;
         self.write_snapshot_history(&tx, snapshot, &now)?;
         tx.commit().map_err(sql_err)
@@ -2337,24 +2405,7 @@ impl SqliteStorage {
         .map_err(sql_err)?;
         tx.execute("DELETE FROM jobs", []).map_err(sql_err)?;
 
-        // The tasks live in their own table; `registry_json` keeps the rest of
-        // the registry, and is only rewritten when that changes.
-        let registry_meta = TaskRegistry {
-            tasks: Vec::new(),
-            ..registry.clone()
-        };
-        let registry_raw =
-            serde_json::to_string(&registry_meta).map_err(|e| MaccError::Storage {
-                backend: "sqlite",
-                message: format!("Failed to serialize registry json: {}", e),
-            })?;
-        tx.execute(
-            "INSERT INTO metadata (key, value, updated_at) VALUES ('registry_json', ?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-             WHERE metadata.value <> excluded.value",
-            params![registry_raw, now],
-        )
-        .map_err(sql_err)?;
+        Self::write_registry_metadata(tx, registry, now)?;
 
         for task in &registry.tasks {
             let task_id = task.id.clone();
@@ -2390,6 +2441,33 @@ impl SqliteStorage {
         }
 
         Self::write_lock_rows(tx, registry, now)
+    }
+
+    fn write_registry_metadata(
+        tx: &rusqlite::Transaction<'_>,
+        registry: &TaskRegistry,
+        now: &str,
+    ) -> Result<()> {
+        // The tasks live in their own table; `registry_json` keeps the rest of
+        // the registry, and is only rewritten when that changes.
+        let registry_meta = TaskRegistry {
+            tasks: Vec::new(),
+            ..registry.clone()
+        };
+        let registry_raw =
+            serde_json::to_string(&registry_meta).map_err(|e| MaccError::Storage {
+                backend: "sqlite",
+                message: format!("Failed to serialize registry json: {}", e),
+            })?;
+        tx.execute(
+            "INSERT INTO metadata (key, value, updated_at) VALUES ('registry_json', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+             WHERE metadata.value <> excluded.value",
+            params![registry_raw, now],
+        )
+        .map_err(sql_err)?;
+
+        Ok(())
     }
 
     fn write_lock_rows(

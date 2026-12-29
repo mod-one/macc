@@ -769,6 +769,8 @@ pub(crate) struct ApiWorktreeCreateRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ApiRegistryTask {
+    /// Opaque concurrency token for operator actions on this task.
+    pub revision: String,
     /// Stable task identifier.
     pub id: String,
     /// Human-readable task title.

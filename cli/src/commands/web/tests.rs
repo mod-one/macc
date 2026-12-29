@@ -6,6 +6,8 @@ mod hooks_tests;
 mod o2_api_tests;
 #[path = "queue_transition_tests.rs"]
 mod queue_transition_tests;
+#[path = "registry_writer_tests.rs"]
+mod registry_writer_tests;
 #[path = "sessions_api_tests.rs"]
 mod sessions_api_tests;
 use super::*;
