@@ -67,6 +67,9 @@ pub use worktree::{
 
 #[derive(Error, Debug)]
 pub enum MaccError {
+    #[error("Session store: {code}: checkpoint superseded; preview `macc session-store reconcile {current_id}`", code = session_store::checkpoints::recovery::CODE)]
+    CheckpointSuperseded { id: String, current_id: String },
+
     #[error("{message}\nConfirm with: macc session-store reconcile {id} --expected-sha256 {sha}\nThen run: macc coordinator resume")]
     CheckpointWorktreeReview {
         id: String,

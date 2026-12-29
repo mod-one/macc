@@ -271,6 +271,19 @@ impl From<MaccError> for ApiError {
                 response.body.error.preparation = Some(report);
                 response
             }
+            MaccError::CheckpointSuperseded {
+                ref id,
+                ref current_id,
+            } => ApiError::new(
+                StatusCode::CONFLICT,
+                "checkpoint_superseded",
+                "Conflict",
+                err.to_string(),
+                true,
+                Some("Inspect the current checkpoint before retrying.".into()),
+                Some(serde_json::json!({"checkpoint":id, "current_checkpoint":current_id})),
+                None,
+            ),
             MaccError::CheckpointWorktreeReview {
                 ref id, ref sha, ..
             } => ApiError::new(
@@ -303,6 +316,20 @@ impl From<MaccError> for ApiError {
                 None,
                 None,
             ),
+            MaccError::Validation(message)
+                if message.starts_with(macc_core::prd_queue::reporting::RESOURCE_WAIT) =>
+            {
+                ApiError::new(
+                    StatusCode::CONFLICT,
+                    macc_core::prd_queue::reporting::RESOURCE_WAIT,
+                    "Conflict",
+                    message,
+                    true,
+                    Some("Retry when the resource is available.".into()),
+                    None,
+                    None,
+                )
+            }
             MaccError::Validation(message) => ApiError::new(
                 StatusCode::BAD_REQUEST,
                 WEB_ERR_VALIDATION,
@@ -490,6 +517,25 @@ mod tests {
     use macc_core::process_ownership::{ProcessHandle, ProcessKind};
     use macc_core::MaccError;
     use std::path::PathBuf;
+
+    #[test]
+    fn superseded_preview_and_resource_wait_are_retryable() {
+        let err: ApiError = MaccError::CheckpointSuperseded {
+            id: "prior".into(),
+            current_id: "new".into(),
+        }
+        .into();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert!(err.body.error.retryable);
+        assert_eq!(err.body.error.context.unwrap()["current_checkpoint"], "new");
+        let wait: ApiError = MaccError::Validation(format!(
+            "{} Task A is waiting for checkpoint access.",
+            macc_core::prd_queue::reporting::RESOURCE_WAIT
+        ))
+        .into();
+        assert_eq!(wait.status, StatusCode::CONFLICT);
+        assert!(wait.body.error.retryable);
+    }
 
     #[test]
     fn api_error_mapping_validation() {

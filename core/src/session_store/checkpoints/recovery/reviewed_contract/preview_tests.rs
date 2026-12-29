@@ -168,3 +168,6 @@ fn repeated_competing_observations_return_explicit_resource_wait() {
     assert!(git_state::ON_SCAN.take().is_none());
     dm::check_applied_response_launch(root).unwrap();
 }
+
+#[path = "supersession_tests.rs"]
+mod supersession_tests;

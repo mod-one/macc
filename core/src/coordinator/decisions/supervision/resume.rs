@@ -181,13 +181,26 @@ impl ResponseResume {
             }
             crate::MaccError::Validation(message) => {
                 message.starts_with("Session store: MACC_SESSION_AUTHORITY_BUSY:")
+                    || message
+                        .strip_prefix("Session store: ")
+                        .is_some_and(|s| s.starts_with(crate::prd_queue::reporting::RESOURCE_WAIT))
+            }
+            crate::MaccError::CheckpointSuperseded { current_id, .. } => {
+                self.checkpoint_id = Some(current_id.clone());
+                true
             }
             _ => false,
         };
         if busy || checkout {
             self.blocks_launch = true;
             self.status = "waiting_resource".into();
-            self.reason = Some(format!("{} Task {} is waiting for checkpoint access. Retry the check without resubmitting the decision. {cause}",
+            let detail = match cause {
+                crate::MaccError::CheckpointSuperseded { current_id, .. } => format!(
+                    "Concurrent publication replaced the preview with checkpoint {current_id}."
+                ),
+                _ => cause.to_string(),
+            };
+            self.reason = Some(format!("{} Task {} is waiting for checkpoint access. Retry the check without resubmitting the decision. {detail}",
                 crate::prd_queue::reporting::RESOURCE_WAIT, self.task_id));
         }
         busy || checkout
@@ -246,6 +259,7 @@ impl Store {
         recorded: &str,
         registry: &TaskRegistry,
         item: &mut ResponseResume,
+        replacement: Option<&recovery::Replacement>,
     ) -> crate::Result<()> {
         let Some(task) = registry.find_task(&item.task_id) else {
             item.status = "waiting_turn".into();
@@ -342,7 +356,7 @@ impl Store {
             Err(cause) if item.wait_for_resource(&cause) => return Ok(()),
             Err(cause) => return Err(cause),
         };
-        if owns_checkpoint {
+        if owns_checkpoint || replacement.is_some() {
             // Recovery resolves only the active plan's worker. Never inspect a same-ID
             // checkpoint from another queued plan as authority for this one.
             let active = read_active_plan(&self.root)?;
@@ -352,7 +366,17 @@ impl Store {
                     Some("Retained checkpoint will be checked when its plan is restored".into());
                 return Ok(());
             }
-            if let Err(cause) = recovery::preview_decision_context(&self.root, &item.task_id) {
+            let preview =
+                recovery::preview_decision_context(&self.root, &item.task_id).and_then(|()| {
+                    match replacement {
+                        Some(retry) => retry.verify(&self.root, task),
+                        None => Ok(()),
+                    }
+                });
+            if let Err(cause) = preview {
+                if matches!(cause, crate::MaccError::CheckpointSuperseded { .. }) {
+                    return Err(cause);
+                }
                 if item.wait_for_resource(&cause) {
                     return Ok(());
                 }

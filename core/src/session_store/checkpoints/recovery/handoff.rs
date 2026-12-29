@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const VERIFIED: &str = "verified_git_handoff";
 mod publication;
-pub(super) use publication::Proof;
 pub(crate) use publication::{finalize, transfer_claim};
+pub(super) use publication::{verify_published, Proof};
 const EVENT: &str = "checkpoint_git_handoff";
 
 #[derive(Serialize, Deserialize)]
@@ -175,6 +175,8 @@ pub(super) fn verify(
                 .find_task(&checkpoint.task_id)
                 .ok_or_else(|| error("Missing Git handoff owner"))?;
             publication::verify_published(&checkpoint, task)?;
+        } else if before["reason"] == "invocation_started" {
+            publication::verify_invocation_owner(root, before)?;
         }
         return Ok(Progress::Unchanged);
     };

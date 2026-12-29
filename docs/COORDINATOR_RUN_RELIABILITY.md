@@ -69,6 +69,17 @@ free. For an exhausted pre-upgrade counter, MACC checks the exact stored wait,
 plan revision, stage inputs and checkpoint authority before reopening that
 stage. The normal publication checks still apply.
 
+If worker preparation publishes a new checkpoint during a launch check,
+MACC discards the stale preview and checks the affected response item again.
+It reloads decision authority, execution receipts, worker ownership and leases.
+An invocation can replace a verified handoff only with compatible task and
+decision bindings, the same retained Git state and a verified claim. A new
+checkpoint alone cannot prove that the worker started or acknowledged the answer.
+Checkpoint replacements and competing response writes share a limit of three
+inspection passes. Continued contention returns `MACC-PRD-RESOURCE-WAIT`.
+Retry the launch check after publication without resubmitting the answer.
+Direct reconciliation of an obsolete checkpoint still fails.
+
 The TUI and checkpoint reports identify changed fields such as bindings,
 policy, repair evidence and individual source hashes. Older checkpoints may
 only identify the aggregate context digest. A repeat with the same retained

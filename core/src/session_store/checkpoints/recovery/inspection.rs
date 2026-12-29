@@ -17,10 +17,10 @@ pub(super) fn idle_checkpoint(root: &Path, id: &str) -> Result<(rusqlite::Connec
         return Err(error("Checkpoint retired; preview is no longer valid"));
     };
     if latest.id != id {
-        return Err(error(format!(
-            "{CODE}: checkpoint superseded; preview `macc session-store reconcile {}`",
-            latest.id
-        )));
+        return Err(crate::MaccError::CheckpointSuperseded {
+            id: id.into(),
+            current_id: latest.id,
+        });
     }
     super::lifecycle::idle(&db, &previous.worktree)?;
     Ok((db, previous))

@@ -172,7 +172,7 @@ fn run(
 fn local_refusal(error: &macc_core::MaccError) -> bool {
     use macc_core::{session_store::checkpoints::recovery, MaccError};
     match error {
-        MaccError::CheckpointWorktreeReview { .. } => true,
+        MaccError::CheckpointWorktreeReview { .. } | MaccError::CheckpointSuperseded { .. } => true,
         MaccError::Validation(message) => {
             let code = message
                 .strip_prefix("Session store: ")

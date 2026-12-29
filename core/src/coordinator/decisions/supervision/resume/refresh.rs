@@ -4,6 +4,11 @@ use super::*;
 
 const MAX_INSPECTIONS: usize = 3;
 
+struct Pending {
+    inspect: bool,
+    replacement: Option<recovery::Replacement>,
+}
+
 impl Store {
     fn tracked_responses(&self, plan: &Plan) -> crate::Result<Vec<SupervisedResponse>> {
         Ok(self
@@ -27,12 +32,20 @@ impl Store {
         }
         let mut pending: Vec<_> = inspected
             .iter()
-            .map(|job| vec![true; job.resume.len()])
+            .map(|job| {
+                job.resume
+                    .iter()
+                    .map(|_| Pending {
+                        inspect: true,
+                        replacement: None,
+                    })
+                    .collect::<Vec<_>>()
+            })
             .collect();
-        for _ in 0..MAX_INSPECTIONS {
-            for (job, items) in inspected.iter_mut().zip(&pending) {
-                if items.contains(&true) {
-                    self.inspect_response(plan, job, launch, items)?;
+        for pass in 1..=MAX_INSPECTIONS {
+            for (job, items) in inspected.iter_mut().zip(&mut pending) {
+                if items.iter().any(|item| item.inspect) {
+                    self.inspect_response(plan, job, launch, items, pass)?;
                 }
             }
 
@@ -42,9 +55,6 @@ impl Store {
             let saved = self.tracked_responses(plan)?;
             if self.plan(&plan.id)? != *plan || saved.len() != baseline.len() {
                 return changed(launch);
-            }
-            for items in &mut pending {
-                items.fill(false);
             }
             for (i, current) in saved.into_iter().enumerate() {
                 if current == baseline[i] {
@@ -64,7 +74,7 @@ impl Store {
                     }
                     if prior.resume.get(j) != Some(item) {
                         checked.clone_from(item);
-                        pending[i][j] = true;
+                        pending[i][j].inspect = true;
                     }
                 }
                 prior.resume.clone_from(&current.resume);
@@ -72,7 +82,7 @@ impl Store {
                     return changed(launch);
                 }
             }
-            if pending.iter().flatten().any(|&item| item) {
+            if pending.iter().flatten().any(|item| item.inspect) {
                 continue;
             }
 
@@ -96,7 +106,8 @@ impl Store {
         plan: &Plan,
         job: &mut SupervisedResponse,
         launch: bool,
-        pending: &[bool],
+        pending: &mut [Pending],
+        pass: usize,
     ) -> crate::Result<()> {
         let registry = crate::prd_queue::plan_registry::validate_source(&self.root, plan, false)
             .and_then(|()| {
@@ -109,10 +120,11 @@ impl Store {
             }
         }
         let current = self.response_current(plan, job)?;
-        for (item, &needs_check) in job.resume.iter_mut().zip(pending) {
-            if !needs_check {
+        for (item, work) in job.resume.iter_mut().zip(pending) {
+            if !work.inspect {
                 continue;
             }
+            work.inspect = false;
             let old = item.clone();
             item.blocks_launch = false;
             item.checkpoint_id = None;
@@ -129,12 +141,37 @@ impl Store {
                 item.reason =
                         Some("The plan or its decision authority changed. A current execution receipt is required.".into());
             } else if let Ok(registry) = &registry {
-                self.observe_resume(
+                if let Err(cause) = self.observe_resume(
                     plan,
                     job.applied_at.as_deref().unwrap_or(&job.recorded_at),
                     registry,
                     item,
-                )?;
+                    work.replacement.as_ref(),
+                ) {
+                    let crate::MaccError::CheckpointSuperseded { id, current_id } = &cause else {
+                        return Err(cause);
+                    };
+                    if pass < MAX_INSPECTIONS {
+                        // A session writer need not change the response job.
+                        // Retry only this item, outside the decision lock, with
+                        // fresh registry, authority, receipts and lease evidence.
+                        if let Some(retry) = &mut work.replacement {
+                            retry.current.clone_from(current_id);
+                        } else {
+                            work.replacement = Some(recovery::Replacement {
+                                original: id.clone(),
+                                current: current_id.clone(),
+                                claim: registry
+                                    .find_task(&item.task_id)
+                                    .and_then(|t| t.task_runtime.claim_id.clone()),
+                            });
+                        }
+                        work.inspect = true;
+                        *item = old;
+                        continue;
+                    }
+                    item.wait_for_resource(&cause);
+                }
             } else if let Err(cause) = &registry {
                 item.status = "blocked".into();
                 item.blocks_launch = true;

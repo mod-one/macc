@@ -1208,6 +1208,7 @@ fn get_exit_code(err: &MaccError) -> i32 {
         MaccError::ApplyPreparation { source, .. } => get_exit_code(source),
         MaccError::PrdPlanDrift { .. }
         | MaccError::CheckpointWorktreeReview { .. }
+        | MaccError::CheckpointSuperseded { .. }
         | MaccError::Validation(_)
         | MaccError::ConfigRevisionConflict => 1,
         MaccError::NotProcessOwner { .. } => 14,

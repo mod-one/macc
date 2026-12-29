@@ -84,7 +84,35 @@ pub(crate) fn transfer_claim(
     }
 }
 
-pub(super) fn verify_published(checkpoint: &Checkpoint, task: &Task) -> Result<()> {
+/// A prepared invocation replaces the handoff in session history, but does
+/// not authorize a new claim. Keep this fence on later launch checks too.
+pub(super) fn verify_invocation_owner(root: &Path, invocation: &Value) -> Result<()> {
+    let registry = maintenance::registry(root)?;
+    let Some(task) = invocation["task_id"]
+        .as_str()
+        .and_then(|id| registry.find_task(id))
+    else {
+        return Ok(());
+    };
+    let Some(owner) = task.task_runtime.extra.get(OWNER) else {
+        return Ok(());
+    };
+    if owner["phase"] == invocation["phase"]
+        && owner["revision"] == invocation["source_revision"]
+        && owner["claim"] != json!(task.task_runtime.claim_id)
+    {
+        return Err(error(format!(
+            "{CODE}: unverified retained claim change for {}",
+            task.id
+        )));
+    }
+    Ok(())
+}
+
+pub(in crate::session_store::checkpoints::recovery) fn verify_published(
+    checkpoint: &Checkpoint,
+    task: &Task,
+) -> Result<()> {
     let proof: Proof = serde_json::from_value(checkpoint.validation["git_handoff"].clone())
         .map_err(|e| error(e.to_string()))?;
     let path = Path::new(&checkpoint.worktree);
