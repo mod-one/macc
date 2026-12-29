@@ -8,6 +8,8 @@ use crate::session_store::checkpoints::recovery;
 use serde_json::{json, Value};
 use std::path::Path;
 
+mod capture;
+
 const LIMIT: u64 = 3;
 const REVISION: &str = "context_refresh_revision";
 
@@ -117,6 +119,10 @@ impl<'a> Budget<'a> {
                     stage.clear(task);
                     continue;
                 }
+                if capture::reopen(self.root, task, stage) {
+                    stage.clear(task);
+                    continue;
+                }
             } else {
                 // Preserve exhausted legacy waits until the observed inputs change.
                 task.task_runtime
@@ -148,6 +154,11 @@ impl<'a> Budget<'a> {
             stage.clear(task);
             return true;
         };
+        if crate::session_store::checkpoints::capture_wait(&cause) {
+            task.set_workflow_state(WorkflowState::Blocked);
+            waiting::record_refresh_failure(task, &cause);
+            return false;
+        }
         if checkout::temporary(&cause) {
             retained_reconciliation::defer_checkout(task, &cause);
             task.task_runtime

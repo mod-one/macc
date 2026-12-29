@@ -1,5 +1,7 @@
 //! Restart the real supervisor and coordinator with only the AI provider replaced.
 #![cfg(unix)]
+#[path = "support/handoff/capture_wait.rs"]
+mod capture_wait;
 #[path = "support/handoff/fixture.rs"]
 mod fixture;
 #[path = "../src/test_support/skills.rs"]

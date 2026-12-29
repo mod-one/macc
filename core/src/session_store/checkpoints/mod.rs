@@ -12,6 +12,7 @@ pub mod merge_repair;
 mod model;
 pub mod recovery;
 pub(super) mod reservation;
+pub(crate) use reservation::{capture_wait, legacy_capture_error};
 #[cfg(test)]
 mod resume_tests;
 pub mod review;

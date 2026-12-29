@@ -60,6 +60,15 @@ timestamp and request hash. The decision context carries the operator's
 observation and author. A supervisor restart retains that observation and keeps
 its own diagnostic out of the prompt.
 
+When another checkpoint capture owns the task or worktree, reconciliation
+reports `checkpoint_capture_busy` with `MACC-PRD-RESOURCE-WAIT`. The coordinator
+keeps the approved answer and the current failure counters. An idle run retries
+on its normal sync ticks for up to five minutes from the first wait. After
+that window the next registry sync can still resume the task once the lock is
+free. For an exhausted pre-upgrade counter, MACC checks the exact stored wait,
+plan revision, stage inputs and checkpoint authority before reopening that
+stage. The normal publication checks still apply.
+
 The TUI and checkpoint reports identify changed fields such as bindings,
 policy, repair evidence and individual source hashes. Older checkpoints may
 only identify the aggregate context digest. A repeat with the same retained

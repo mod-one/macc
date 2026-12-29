@@ -150,6 +150,17 @@ pub(crate) fn reconcile(
             clear_failure(task);
             Some(base)
         }
+        Err(error) if crate::session_store::checkpoints::capture_wait(&error) => {
+            // A capture can start after checkpoint refresh and before the Git
+            // handoff. Never memoize that race as a conflict with this tree.
+            if allow_conflict_repair && task.task_runtime.extra.contains_key("decision_wait") {
+                task.set_workflow_state(WorkflowState::Blocked);
+                super::decisions::record_refresh_failure(task, &error);
+            } else {
+                defer_checkout(task, &error);
+            }
+            None
+        }
         Err(error) if checkout::temporary(&error) => {
             defer_checkout(task, &error);
             None

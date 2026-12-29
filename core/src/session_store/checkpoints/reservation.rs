@@ -17,12 +17,28 @@ fn worker_key(root: &Path, worker: &Path) -> PathBuf {
     ))
 }
 
+const BUSY: &str = "checkpoint_capture_busy";
+
+fn message() -> String {
+    format!(
+        "{} Checkpoint capture in progress for this task or worktree; retry after publication",
+        crate::prd_queue::reporting::RESOURCE_WAIT
+    )
+}
+
+pub(crate) fn capture_wait(cause: &MaccError) -> bool {
+    matches!(cause, MaccError::Coordinator { code: BUSY, .. })
+}
+
+/// Only used to recognize the exact diagnostic persisted before typed waits.
+pub(crate) fn legacy_capture_error() -> MaccError {
+    error(message())
+}
+
 fn claim(key: &Path) -> Result<AdvisoryLock> {
-    AdvisoryLock::try_acquire(key, "checkpoint capture")?.ok_or_else(|| {
-        error(format!(
-            "{} Checkpoint capture in progress for this task or worktree; retry after publication",
-            crate::prd_queue::reporting::RESOURCE_WAIT
-        ))
+    AdvisoryLock::try_acquire(key, "checkpoint capture")?.ok_or_else(|| MaccError::Coordinator {
+        code: BUSY,
+        message: message(),
     })
 }
 

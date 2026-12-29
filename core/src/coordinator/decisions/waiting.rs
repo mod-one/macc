@@ -134,6 +134,9 @@ pub(super) fn independent_consumer_failure(
         Some(_) => true,
     }
 }
+const CAPTURE_SINCE: &str = "checkpoint_capture_wait_since";
+const CAPTURE_WINDOW_SECONDS: i64 = 300;
+
 /// Keep the historical decision link but publish the current recovery failure in every projection.
 pub(crate) fn record_refresh_failure(
     task: &mut crate::coordinator::model::Task,
@@ -145,8 +148,17 @@ pub(crate) fn record_refresh_failure(
         crate::MaccError::CheckpointWorktreeReview { message, .. } => message.clone(),
         other => other.to_string(),
     };
-    let reason = format!("DM_STALE: native context reconciliation blocked: {cause}");
+    let capturing = crate::session_store::checkpoints::capture_wait(error);
+    let reason = if capturing {
+        cause
+    } else {
+        format!("DM_STALE: native context reconciliation blocked: {cause}")
+    };
     let runtime = &mut task.task_runtime;
+    let since = runtime
+        .extra
+        .get(CAPTURE_SINCE)
+        .and_then(serde_json::Value::as_i64);
     let previous = runtime
         .extra
         .get("decision_wait")
@@ -162,6 +174,19 @@ pub(crate) fn record_refresh_failure(
     runtime
         .extra
         .insert("decision_wait".into(), "context_refresh".into());
+    if capturing {
+        // The idle engine already schedules a sync for native refreshes. Bound
+        // that keepalive independently of the stage's content-failure budget.
+        // An expired wait is still eligible on the next explicit sync.
+        let now = chrono::Utc::now().timestamp();
+        let since = since.unwrap_or(now).min(now);
+        runtime.extra.insert(CAPTURE_SINCE.into(), since.into());
+        if now.saturating_sub(since) < CAPTURE_WINDOW_SECONDS {
+            runtime
+                .extra
+                .insert("native_context_refresh".into(), true.into());
+        }
+    }
     runtime.result_explanation = None;
     runtime.last_error = Some(reason.clone());
     runtime.unmet_preconditions = vec![reason.clone()];
@@ -177,6 +202,7 @@ pub(super) fn clear_wait_binding(runtime: &mut crate::coordinator::model::TaskRu
         "decision_wait_action",
         "decision_wait_reason",
         "native_context_refresh",
+        CAPTURE_SINCE,
     ] {
         runtime.extra.remove(key);
     }
@@ -242,6 +268,7 @@ impl PendingDecision {
         )
     }
     pub(super) fn record_binding(&self, runtime: &mut crate::coordinator::model::TaskRuntime) {
+        runtime.extra.remove(CAPTURE_SINCE);
         // Preserve the exact performer prerequisite when the same decision
         // changes presentation (pending, supervisor processing, external).
         let retained_reason = runtime

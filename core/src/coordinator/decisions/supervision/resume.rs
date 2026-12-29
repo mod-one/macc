@@ -170,7 +170,8 @@ fn tracks_execution(job: &SupervisedResponse) -> bool {
 
 impl ResponseResume {
     fn wait_for_resource(&mut self, cause: &crate::MaccError) -> bool {
-        let checkout = crate::coordinator::repair_handoff::checkout::temporary(cause);
+        let checkout = crate::coordinator::repair_handoff::checkout::temporary(cause)
+            || crate::session_store::checkpoints::capture_wait(cause);
         let busy = match cause {
             crate::MaccError::Io { source, .. } => {
                 source.kind() == std::io::ErrorKind::TimedOut

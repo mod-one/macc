@@ -594,7 +594,16 @@ fn decision_context_ready(
         if !ready(&db)? {
             return Ok(None);
         }
-        active::ids(root, &db, &a.project_id, task, true)?
+        let ids = active::ids(root, &db, &a.project_id, task, true)?;
+        // Avoid rescanning retained evidence on every waiting tick. The actual
+        // capture still reserves all inputs atomically under authority later.
+        if apply {
+            for id in &ids {
+                let checkpoint = load(&db, id)?;
+                reservation::check(root, task, Path::new(&checkpoint.worktree))?;
+            }
+        }
+        ids
     };
     let check_writer = || -> Result<()> {
         if let Some(cause) = maintenance::registry(root)?

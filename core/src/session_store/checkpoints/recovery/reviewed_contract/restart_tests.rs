@@ -1,6 +1,8 @@
 use super::*;
 use crate::coordinator::control_plane::sync_registry_from_prd_native;
 
+#[path = "capture_wait_tests.rs"]
+mod capture_wait_tests;
 #[path = "checkout_tests.rs"]
 mod checkout_tests;
 #[path = "preview_tests.rs"]
