@@ -27,6 +27,30 @@ pub struct LaunchedGroup {
 }
 
 impl LaunchedGroup {
+    /// Ask only the original launcher to run its exit trap. Pin the process
+    /// before checking its identity so PID reuse cannot redirect the signal.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn terminate_leader(&self) -> Result<()> {
+        if let Some(target) = linux::Target::open(self.leader)? {
+            if linux::leader_matches(self)? {
+                target.send(self, libc::SIGTERM)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The launcher has been reaped. Never target its numeric PID again,
+    /// or signal an entire group that may now have a different owner.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn kill_remaining_members(&self) -> Result<()> {
+        for member in linux::members(self)? {
+            if member.pid != self.leader {
+                member.send(self, libc::SIGKILL)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn from_child(leader: i32, generation: Uuid, scope: Scope) -> Self {
         Self {
             leader,
@@ -147,7 +171,7 @@ mod linux {
     }
 
     impl Target {
-        fn open(pid: i32) -> Result<Option<Self>> {
+        pub(super) fn open(pid: i32) -> Result<Option<Self>> {
             // SAFETY: pidfd_open takes a positive PID and zero flags.
             let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
             if fd < 0 {

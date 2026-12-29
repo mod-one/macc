@@ -158,6 +158,20 @@ lock before signalling the registered session. An operator pause suspends stall
 detection. The stall report records the operation, its duration and the last
 recorded coordinator and worker heartbeats.
 
+## Native phase cancellation
+
+On Linux, cancellation first asks the live launcher to finish session cleanup.
+The launcher has up to 30 seconds to exit. MACC reaps it once and stops
+heartbeats. Any further termination targets only verified members of the
+original process group with the matching launch generation. A detached process
+can inherit output streams without giving MACC authority to terminate it.
+
+On Unix, the output drain ends at EOF or two seconds after launcher exit.
+Cancellation shortens that limit to 200 milliseconds from exit. MACC saves
+the bytes received on both streams. A cancelled phase stays `suspended`.
+An otherwise successful exit with open streams at the deadline records
+`output_incomplete` and cannot authorize a verdict from partial output.
+
 ## Retry and terminal events
 
 During an IPC outage the performer atomically queues terminal events under

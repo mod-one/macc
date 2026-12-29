@@ -207,7 +207,7 @@ pub(super) fn suspend(
 impl Drop for PhaseJob {
     fn drop(&mut self) {
         // spawn_blocking cannot be aborted once started. The process runner
-        // observes this flag, kills its own process group and reaps its child.
+        // observes this flag, reaps its child and bounds the output drain.
         self.cancelled.store(true, Ordering::Release);
         self.worker.abort();
     }
@@ -651,17 +651,12 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn native_test_launch_returns_while_external_script_is_still_running() {
+    async fn launch_native_test(script: &str) -> (tempfile::TempDir, CoordinatorRunState) {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join(".macc/state")).unwrap();
         let runner = root.path().join("slow-test.sh");
-        std::fs::write(
-            &runner,
-            "#!/bin/sh\nprintf started > .macc/started\nsleep 30\n",
-        )
-        .unwrap();
+        std::fs::write(&runner, script).unwrap();
         std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(root.path().join(".macc/tool.json"), serde_json::json!({"id":"codex","performer":{"runner":runner,"session":{"enabled":false}}}).to_string()).unwrap();
         std::fs::write(
@@ -695,6 +690,88 @@ mod tests {
         .await
         .expect("fixture script must start");
         assert!(!state.phase_job.as_ref().unwrap().is_finished());
+        (root, state)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn detached_writer_evidence(cancel: bool) {
+        let (root, mut state) = launch_native_test(
+            r#"#!/bin/sh
+printf '%s' "$$" > .macc/launcher
+setsid sh -c '
+    printf partial
+    printf diagnostic >&2
+    touch .macc/started
+    while [ -d .macc ] && [ ! -f .macc/release ]; do sleep 0.05; done
+' &
+exit 0
+"#,
+        )
+        .await;
+        let pid = std::fs::read_to_string(root.path().join(".macc/launcher")).unwrap();
+        let launcher = std::path::Path::new("/proc").join(pid);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while launcher.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("launcher must be reaped before cancellation");
+        let job = state.phase_job.as_mut().unwrap();
+        let joined = if cancel {
+            tokio::time::timeout(Duration::from_secs(1), job.cancel_and_wait()).await
+        } else {
+            tokio::time::timeout(Duration::from_secs(4), job.wait()).await
+        };
+        std::fs::write(root.path().join(".macc/release"), "").unwrap();
+        joined.expect("a detached writer must not prevent phase completion");
+        let evidence = std::fs::read_dir(root.path().join(".macc/log/performer/TEST/phases"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let outcome: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(evidence.join("outcome.json")).unwrap()).unwrap();
+        assert_eq!(
+            outcome["status"],
+            if cancel {
+                "suspended"
+            } else {
+                "output_incomplete"
+            }
+        );
+        assert!(outcome["validation_error"]
+            .as_str()
+            .unwrap()
+            .contains("Partial"));
+        assert_eq!(
+            std::fs::read(evidence.join("stdout.log")).unwrap(),
+            b"partial"
+        );
+        assert_eq!(
+            std::fs::read(evidence.join("stderr.log")).unwrap(),
+            b"diagnostic"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_test_job_retains_partial_evidence_after_launcher_exit() {
+        detached_writer_evidence(true).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn successful_launcher_exit_cannot_authorize_incomplete_output() {
+        detached_writer_evidence(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_test_launch_returns_while_external_script_is_still_running() {
+        let (root, mut state) =
+            launch_native_test("#!/bin/sh\nprintf started > .macc/started\nsleep 30\n").await;
         let reader = crate::coordinator_storage::CoordinatorReader::for_project(
             &crate::ProjectPaths::from_root(root.path()),
         )

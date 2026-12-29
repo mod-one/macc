@@ -1,4 +1,5 @@
 use super::base::CoordinatorLog;
+use super::phase_output::{phase_output, Captured};
 use crate::coordinator::helpers::now_iso_coordinator;
 use crate::coordinator::ipc::read_performer_ipc_addr;
 use crate::coordinator::model::{Task, TaskRegistry};
@@ -269,115 +270,6 @@ fn append_performer_log(worktree: &Path, task_id: &str, line: &str) {
             use std::io::Write;
             writeln!(f, "{}", line)
         });
-}
-
-/// Drain both pipes while waiting, so large tool output cannot stall exit.
-/// Cancellation is owned by the phase job; never kill a PID loaded from state.
-fn phase_output(
-    attempts_started: &std::cell::Cell<usize>,
-    command: &mut std::process::Command,
-    cancelled: Option<&std::sync::atomic::AtomicBool>,
-    mut heartbeat: impl FnMut(),
-) -> std::io::Result<std::process::Output> {
-    use std::io::Read;
-    use std::process::Stdio;
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdin(Stdio::null());
-    let mut child = command.spawn()?;
-    attempts_started.set(attempts_started.get() + 1);
-    heartbeat();
-    let mut last_beat = std::time::Instant::now();
-    std::thread::scope(|scope| {
-        let mut stdout = child.stdout.take().expect("piped stdout");
-        let mut stderr = child.stderr.take().expect("piped stderr");
-        let out = scope.spawn(move || {
-            let mut bytes = Vec::new();
-            stdout.read_to_end(&mut bytes).map(|_| bytes)
-        });
-        let err = scope.spawn(move || {
-            let mut bytes = Vec::new();
-            stderr.read_to_end(&mut bytes).map(|_| bytes)
-        });
-        let runner_pid = child.id();
-        #[cfg(not(unix))]
-        let _ = runner_pid;
-        let mut cancelling_since = None;
-        let mut terminate = |parent_exited: bool| {
-            let first = cancelling_since.is_none();
-            let since = cancelling_since.get_or_insert_with(std::time::Instant::now);
-            #[cfg(unix)]
-            unsafe {
-                // Let the runner's EXIT trap stop its provider and release the
-                // fenced lease before forcing the remaining process group down.
-                if first {
-                    libc::kill(runner_pid as libc::pid_t, libc::SIGTERM);
-                }
-                // Session finalization alone can wait eight seconds for the
-                // authority lock. Allow checkpoint capture and fenced release
-                // to finish after the provider has drained.
-                if parent_exited
-                    || since.elapsed()
-                        >= std::time::Duration::from_secs(
-                            coordinator_runtime::FORCE_KILL_GRACE_SECONDS,
-                        )
-                {
-                    libc::killpg(runner_pid as libc::pid_t, libc::SIGKILL);
-                }
-            }
-        };
-        let status = loop {
-            if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
-                terminate(false);
-                #[cfg(not(unix))]
-                let _ = child.kill();
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) => {
-                    if last_beat.elapsed() >= std::time::Duration::from_secs(2) {
-                        heartbeat();
-                        last_beat = std::time::Instant::now();
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(error) => {
-                    #[cfg(unix)]
-                    unsafe {
-                        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(error);
-                }
-            }
-        }?;
-        // A runner can exit while a descendant still holds an output pipe.
-        // Keep cancellation responsive during pipe drain as well as wait().
-        while !out.is_finished() || !err.is_finished() {
-            if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
-                terminate(true);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let stdout = out
-            .join()
-            .map_err(|_| std::io::Error::other("phase stdout reader panicked"))??;
-        let stderr = err
-            .join()
-            .map_err(|_| std::io::Error::other("phase stderr reader panicked"))??;
-        Ok(std::process::Output {
-            status,
-            stdout,
-            stderr,
-        })
-    })
 }
 
 impl coordinator_runtime::PhaseExecutor for NativePhaseExecutor<'_> {
@@ -700,7 +592,11 @@ impl coordinator_runtime::PhaseExecutor for NativePhaseExecutor<'_> {
                     }
                 }
             });
-            let Ok(out) = output else {
+            let Ok(Captured {
+                output: out,
+                incomplete,
+            }) = output
+            else {
                 last_reason = format!(
                     "phase '{}' failed to execute runner '{}'",
                     mode,
@@ -744,13 +640,21 @@ impl coordinator_runtime::PhaseExecutor for NativePhaseExecutor<'_> {
                 .cancelled
                 .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
             {
-                evidence.settle(
-                    "suspended",
-                    Some("Phase interrupted; work and raw output retained; no acceptance inferred"),
-                )?;
+                let reason = if incomplete {
+                    "Phase interrupted. Inherited streams remained open. Partial output and work retained without acceptance."
+                } else {
+                    "Phase interrupted; work and raw output retained; no acceptance inferred"
+                };
+                evidence.settle("suspended", Some(reason))?;
                 return Ok(Err(
                     "phase suspended by coordinator; work and evidence retained".into(),
                 ));
+            }
+            if incomplete {
+                let reason = "Phase output remained open after the launcher exited. Partial evidence retained. Inspect the runner and its background processes before retrying.";
+                evidence.settle("output_incomplete", Some(reason))?;
+                append_performer_log(&worktree, task_id, reason);
+                return Ok(Err(reason.into()));
             }
             if let Some(wait) = crate::session_store::decision_wait::waiting_for_invocation(
                 self.repo_root,
@@ -1130,142 +1034,4 @@ pub(super) fn attest_review(root: &Path, task: &Task, head: &str) -> Result<()> 
         Path::new(task.worktree_path().unwrap_or_default()),
         head,
     )
-}
-
-#[cfg(all(test, unix))]
-mod cancellation_tests {
-    use super::phase_output;
-    use std::{
-        process::Command,
-        sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        },
-        time::Duration,
-    };
-
-    #[test]
-    fn cancellation_allows_runner_cleanup_and_retains_its_final_output() {
-        let root = tempfile::tempdir().unwrap();
-        let ready = root.path().join("ready");
-        let receipt = root.path().join("released");
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let flag = cancelled.clone();
-        let marker = ready.clone();
-        let released = receipt.clone();
-        let worker = std::thread::spawn(move || {
-            let mut command = Command::new("sh");
-            command.arg("-c").arg("trap 'printf released > \"$2\"; printf \"cleanup evidence\\n\"; exit 143' TERM; touch \"$1\"; sleep 30 & wait").arg("fixture").arg(marker).arg(released);
-            phase_output(&Default::default(), &mut command, Some(&flag), || {}).unwrap()
-        });
-        for _ in 0..100 {
-            if ready.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(ready.exists());
-        cancelled.store(true, Ordering::Release);
-        let output = worker.join().unwrap();
-        assert!(!output.status.success());
-        assert_eq!(std::fs::read_to_string(receipt).unwrap(), "released");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("cleanup evidence"));
-    }
-
-    #[test]
-    fn phase_process_cancellation_reaps_child_and_descendants() {
-        let root = tempfile::tempdir().unwrap();
-        let pids = root.path().join("pids");
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancel = cancelled.clone();
-        let pid_file = pids.clone();
-        let worker = std::thread::spawn(move || {
-            let mut command = Command::new("sh");
-            command
-                .arg("-c")
-                .arg("sleep 30 & printf '%s %s' \"$$\" \"$!\" > \"$1\"; wait")
-                .arg("phase-test")
-                .arg(pid_file);
-            phase_output(&Default::default(), &mut command, Some(&cancel), || {}).unwrap()
-        });
-        for _ in 0..100 {
-            if pids.exists()
-                && !std::fs::read_to_string(&pids)
-                    .unwrap_or_default()
-                    .is_empty()
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let pids = std::fs::read_to_string(pids).unwrap();
-        cancelled.store(true, Ordering::Release);
-        let output = worker.join().unwrap();
-        assert!(!output.status.success());
-        let parent: i32 = pids.split_whitespace().next().unwrap().parse().unwrap();
-        assert_eq!(unsafe { libc::kill(parent, 0) }, -1, "child must be reaped");
-        let child: i32 = pids.split_whitespace().nth(1).unwrap().parse().unwrap();
-        // A descendant can briefly remain a zombie until the system reaps it;
-        // neither a live sleeper nor an output pipe may outlive cancellation.
-        let stopped = || {
-            let stat = std::fs::read_to_string(format!("/proc/{child}/stat")).unwrap_or_default();
-            stat.is_empty() || stat.split_whitespace().nth(2) == Some("Z")
-        };
-        for _ in 0..100 {
-            if stopped() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            stopped(),
-            "descendant must have received group cancellation"
-        );
-    }
-
-    #[test]
-    fn cancellation_also_interrupts_pipe_drain_after_the_runner_exits() {
-        let root = tempfile::tempdir().unwrap();
-        let parent = root.path().join("parent");
-        let file = parent.clone();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancel = cancelled.clone();
-        let worker = std::thread::spawn(move || {
-            let mut command = Command::new("sh");
-            command
-                .arg("-c")
-                .arg("sleep 30 & printf '%s' \"$$\" > \"$1\"; exit 0")
-                .arg("phase-test")
-                .arg(file);
-            phase_output(&Default::default(), &mut command, Some(&cancel), || {}).unwrap()
-        });
-        for _ in 0..100 {
-            let pid = std::fs::read_to_string(&parent)
-                .ok()
-                .and_then(|value| value.parse::<i32>().ok());
-            if pid.is_some_and(|pid| unsafe { libc::kill(pid, 0) } == -1) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        cancelled.store(true, Ordering::Release);
-        let (done, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = done.send(worker.join().unwrap());
-        });
-        rx.recv_timeout(Duration::from_secs(2))
-            .expect("cancellation must interrupt inherited output pipes");
-    }
-
-    #[test]
-    fn phase_output_drains_large_stdout_and_stderr_without_deadlock() {
-        let mut command = Command::new("sh");
-        command
-            .arg("-c")
-            .arg("head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2; exit 7");
-        let output = phase_output(&Default::default(), &mut command, None, || {}).unwrap();
-        assert_eq!(output.status.code(), Some(7));
-        assert_eq!(output.stdout.len(), 131072);
-        assert_eq!(output.stderr.len(), 131072);
-    }
 }
