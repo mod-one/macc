@@ -293,14 +293,32 @@ branch and review budget are preserved. Sync, restart and advance skip
 recovery for this task. Independent tasks can still run.
 
 1. Read the hold ID and failure with `macc failure show <TASK_ID>`.
-2. Inspect the worktree, including untracked evidence. Use
-   `macc failure inspect-diff <TASK_ID>` for tracked changes.
+2. Use `macc failure inspect-diff <TASK_ID>` to inventory tracked changes
+   and untracked evidence. Inspect any omitted files in the assigned worktree.
 3. Run `macc failure release <TASK_ID> --hold <HOLD_ID> --evidence "<review findings>"`
    and confirm once. MACC records the findings against that hold and checks
    that the assignment still matches. A stale ID cannot release a newer hold.
 
 Release removes only the manual hold. Normal recovery checks still apply to
 the original failure. The operator review grants no approval or reviewer slot.
+
+### Inspecting a failed worker
+
+`macc failure inspect-diff <TASK_ID>` requires a verified worker and branch.
+A missing or ambiguous assignment stops inspection. The command never falls
+back to the main checkout.
+
+The report counts tracked paths with staged or unstaged changes and all
+untracked paths visible to Git. A tracked path changed in both places counts
+once. A rename appears as a deletion and an addition. Git ignore rules apply
+to untracked paths. Each list shows up to 40 escaped names, with a 240-byte
+prefix per path. The report flags shortened names and counts omitted names.
+
+Separate staged and unstaged text previews use a private copy of the index.
+Each preview is limited to 16 KiB or 240 lines and flags truncation. Binary
+and untracked contents are omitted. For the complete inventory run
+`git --no-optional-locks status --short --untracked-files=all --no-renames`
+in the worker shown by the report.
 
 ### Retrying a failed worker
 

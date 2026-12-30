@@ -10,6 +10,8 @@ mod event_export;
 mod execution;
 #[path = "support/handoff/fixture.rs"]
 mod fixture;
+#[path = "support/handoff/inspect_diff.rs"]
+mod inspect_diff;
 #[path = "support/handoff/ownership.rs"]
 mod ownership;
 #[path = "support/handoff/restore.rs"]

@@ -1,4 +1,7 @@
 //! Operator actions on a stopped failure. Never hold a lock while prompting.
+mod inspect;
+pub use inspect::inspect_diff;
+
 use super::{load_task_registry, log_ops_action};
 use crate::coordinator::{
     control_plane,

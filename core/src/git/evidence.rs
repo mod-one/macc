@@ -31,12 +31,20 @@ impl EvidenceIndex {
     }
 
     pub(crate) fn copy(worktree: &Path) -> Result<Self> {
-        let located = run_git_output_with_env(
-            worktree,
-            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-            &[("GIT_OPTIONAL_LOCKS", "0")],
-            "locate worktree index",
-        )?;
+        let located = super::worktree_command(worktree)
+            .args([
+                "--no-optional-locks",
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "index",
+            ])
+            .output()
+            .map_err(|source| MaccError::Io {
+                path: worktree.display().to_string(),
+                action: "locate worktree index".into(),
+                source,
+            })?;
         if !located.status.success() {
             return Err(MaccError::Git {
                 operation: "locate worktree index".into(),

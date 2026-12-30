@@ -50,14 +50,35 @@ fn worktree_diff(worker: &Path, revision: &str) -> Result<String> {
         safe_text(&worker.to_string_lossy())
     );
     let index = crate::git::EvidenceIndex::copy(worker)?;
-    for (title, revisions) in [
+    tracked_patches(&mut display, worker, index.path(), Some(revision), PATHS)?;
+    let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z"];
+    args.extend_from_slice(PATHS);
+    section(
+        &mut display,
+        "Untracked paths (contents not shown)",
+        capture(worker, index.path(), &args)?,
+        true,
+    );
+    Ok(display)
+}
+
+pub(crate) fn tracked_patches(
+    display: &mut String,
+    worker: &Path,
+    index: &Path,
+    saved: Option<&str>,
+    paths: &[&str],
+) -> Result<()> {
+    let committed = saved.map(|revision| {
         (
             "Committed changes: saved revision -> HEAD",
             vec![revision, "HEAD"],
-        ),
+        )
+    });
+    for (title, revisions) in committed.into_iter().chain([
         ("Staged changes: HEAD -> index", vec!["--cached", "HEAD"]),
         ("Unstaged changes: index -> worktree", vec![]),
-    ] {
+    ]) {
         let mut args = vec![
             "diff",
             "--no-ext-diff",
@@ -72,23 +93,10 @@ fn worktree_diff(worker: &Path, revision: &str) -> Result<String> {
             "--dst-prefix=b/",
         ];
         args.extend(revisions);
-        args.extend_from_slice(PATHS);
-        section(
-            &mut display,
-            title,
-            capture(worker, index.path(), &args)?,
-            false,
-        );
+        args.extend_from_slice(paths);
+        section(display, title, capture(worker, index, &args)?, false);
     }
-    let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z"];
-    args.extend_from_slice(PATHS);
-    section(
-        &mut display,
-        "Untracked paths (contents not shown)",
-        capture(worker, index.path(), &args)?,
-        true,
-    );
-    Ok(display)
+    Ok(())
 }
 
 struct Capture {
@@ -102,8 +110,8 @@ fn capture(worker: &Path, index: &Path, args: &[&str]) -> Result<Capture> {
         action: "read checkpoint Git diff".into(),
         source,
     };
-    let mut child = crate::session_store::checkpoints::git_state::evidence_command()
-        .current_dir(worker)
+    let mut child = crate::git::worktree_command(worker)
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args([
             "--no-pager",
             "-c",
@@ -160,6 +168,10 @@ fn capture(worker: &Path, index: &Path, args: &[&str]) -> Result<Capture> {
 
 fn section(display: &mut String, title: &str, capture: Capture, paths: bool) {
     display.push_str(&format!("\n=== {title} ===\n"));
+    if !paths && capture.bytes.contains(&0) {
+        display.push_str("[Binary data detected. Patch contents omitted.]\n");
+        return;
+    }
     let separator = if paths { 0 } else { b'\n' };
     let mut rows = capture.bytes.split(|b| *b == separator).peekable();
     let mut count = 0;

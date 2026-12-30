@@ -47,7 +47,7 @@ pub enum FailureCommands {
         /// ID of the task to restore
         task_id: String,
     },
-    /// View generated diffs/patches for the task
+    /// List local worker changes and preview staged and unstaged text patches
     InspectDiff {
         /// ID of the task to inspect
         task_id: String,
@@ -182,37 +182,9 @@ impl Command for FailureCommand {
             }
             FailureCommands::InspectDiff { task_id } => {
                 let registry = macc_core::ops_motif::load_task_registry(&paths, &config)?;
-                let task = registry.find_task(task_id).ok_or_else(|| {
-                    macc_core::MaccError::Validation(format!("Task not found: {}", task_id))
-                })?;
-
-                let wt_dir = task
-                    .worktree
-                    .as_ref()
-                    .and_then(|w| w.worktree_path.as_ref())
-                    .map(|p| paths.root.join(p))
-                    .unwrap_or_else(|| paths.root.clone());
-
-                println!(
-                    "Reading diffs for task {} in {}...",
-                    task_id,
-                    wt_dir.display()
-                );
-
-                let git_args = vec!["diff", "HEAD"];
-                match macc_core::git::run_git_output_mapped(&wt_dir, &git_args, "inspect diff") {
-                    Ok(out) => {
-                        let stdout = String::from_utf8_lossy(&out.stdout);
-                        if stdout.trim().is_empty() {
-                            println!("No local changes found in worktree.");
-                        } else {
-                            println!("{}", stdout);
-                        }
-                    }
-                    Err(e) => {
-                        println!("Failed to read git diff: {}", e);
-                    }
-                }
+                let report =
+                    macc_core::ops_motif::failure::inspect_diff(&paths, &registry, task_id)?;
+                print!("{report}");
             }
             FailureCommands::Abandon { task_id } => {
                 change_failure(&paths, task_id, FailureAction::Abandon)?;
