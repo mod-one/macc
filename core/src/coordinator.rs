@@ -16,6 +16,7 @@ pub mod drain;
 pub mod engine;
 pub mod error_normalizer;
 pub mod execution_labels;
+pub mod failure_retry;
 pub mod helpers;
 pub mod integration;
 pub mod ipc;

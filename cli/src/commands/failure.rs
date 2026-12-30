@@ -219,7 +219,9 @@ fn change_failure(
         return Ok(());
     }
     match action {
-        FailureAction::Retry { .. } => println!("Task {id} requeued."),
+        FailureAction::Retry { .. } => {
+            println!("Retry scheduled for task {id}. Resume the coordinator to continue.")
+        }
         FailureAction::Salvage => {
             println!("Work preserved for task {id}. State set to changes_requested.")
         }

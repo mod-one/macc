@@ -283,7 +283,16 @@ These commands have no blanket `--yes` option.
 
 Only idle blocked tasks are eligible. MACC rechecks the task after the
 operator answers and refuses a changed assignment or failure. A merged task
-cannot be abandoned. Retry also checks the retained-work restrictions.
+cannot be abandoned or retried.
+
+CLI retry and Web retry/requeue require a failed attempt. A retained phase
+keeps its worker, claim and charged reviews. Changing the tool in Registry
+preserves the failure and requires a separate resume. If a lowered review
+limit holds a requested correction, restore the [eligible limit](REVIEW_CYCLES.md)
+and resume the coordinator. The next advance reconsiders the retained fix
+without granting an extra review. An incomplete worker binding requires
+reconciliation before retry.
+
 For unattended project restores, `macc restore --backup <name> --yes`
 authorizes that project restore only. When `macc init` finds a matching save
 without a terminal, choose `--restore <name>` to restore it or `--fresh` to

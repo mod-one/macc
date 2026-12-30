@@ -51,6 +51,7 @@ pub(super) async fn list_registry_tasks_handler(
         .map(|task| {
             let mut api = task_to_api(
                 task,
+                reader.max_review_cycles,
                 events_by_task
                     .get(task.id.as_str())
                     .map(Vec::as_slice)
@@ -154,6 +155,7 @@ pub(super) async fn apply_action(
         let events = collect_registry_events(&snapshot.events);
         Ok(Json(task_to_api(
             &updated,
+            reader.max_review_cycles,
             events
                 .get(task_id.as_str())
                 .map(Vec::as_slice)
@@ -166,6 +168,7 @@ pub(super) async fn apply_action(
 
 pub(super) fn task_to_api(
     task: &Task,
+    limit: Option<usize>,
     events: &[ApiRegistryEvent],
 ) -> macc_core::Result<ApiRegistryTask> {
     Ok(ApiRegistryTask {
@@ -191,6 +194,9 @@ pub(super) fn task_to_api(
         last_error: task.task_runtime.last_error.clone(),
         last_error_code: task.task_runtime.last_error_code.clone(),
         retained_attempt: task.retained_attempt_summary(),
+        retry_block_reason: macc_core::coordinator::failure_retry::Retry::plan(task, limit)
+            .err()
+            .map(|e| e.to_string()),
         checkpoint_prelaunch: macc_core::session_store::checkpoints::recovery::prelaunch_block(
             task,
         ),

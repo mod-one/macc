@@ -352,3 +352,6 @@ async fn manual_review_respects_busy_driver_and_disabled_automatic_phases() {
         [AdvanceTaskAction::RunPhase { mode: "review", .. }]
     ));
 }
+
+#[path = "registry_retry_tests.rs"]
+mod retry;

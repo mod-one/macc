@@ -938,8 +938,8 @@ Request body for `abandon`:
 Response 200: updated `ApiRegistryTask`.
 
 Notes:
-- `requeue` resets blocked/failed tasks back to `todo`.
-- `reassign` updates the task's assigned tool and rejects active or merged tasks.
+- `requeue` follows the same eligibility and phase rules as `retry` below.
+- `reassign` changes the selected tool only. The worker, claim, phase, review charges and existing failure remain attached. A blocked task needs a separate resume. Active and merged tasks reject reassignment.
 - `abandon` transitions the task to a terminal abandoned state.
 
 ### GET `/api/v1/registry/tasks/{id}`
@@ -1045,7 +1045,15 @@ Response 200: `text/event-stream` returning structured event payloads.
 
 ### POST `/api/v1/registry/tasks/{id}/retry`
 
-Purpose: requeue a failed or blocked task back to `todo` state to trigger a retry.
+Schedule a retry of an idle, blocked task with a failed attempt. New development
+starts from `todo`. Retained work resumes on the assigned worker in its original
+phase. The native driver enforces the [review budget](REVIEW_CYCLES.md).
+A pending correction cannot be replaced by a fresh dispatch.
+
+The registry returns `retryBlockReason` when the recorded state or configured
+budget prevents retry. The writer also checks the current revision, worker
+availability and pending decisions. A conflict returns HTTP 409. An exhausted
+retained E902 or checkpoint preflight refusal returns HTTP 400.
 
 Path parameters:
 - `id` (string, required): registry task ID

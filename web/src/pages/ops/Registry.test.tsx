@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import Registry from './Registry';
-import { abandonTask, requeueTask } from '../../api/client';
+import { abandonTask, reassignTask, requeueTask } from '../../api/client';
 
 const getRegistryTasksMock = vi.fn();
 const getConfigMock = vi.fn();
@@ -38,6 +38,23 @@ describe('Registry page', () => {
     expect(await screen.findByLabelText('Instruction to supervisor')).toHaveValue('');
     expect(screen.getByText('Attach evidence or observation (optional)')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Send instruction' })).toBeDisabled();
+  });
+
+  it('explains a held correction and keeps reassignment separate from retry', async () => {
+    const task = { id: 'A', state: 'blocked', revision: 'v1', currentPhase: 'fix',
+      tool: 'first', worktree: { branch: 'retained' }, retryBlockReason: 'Restore the limit to two.', events: [] };
+    getRegistryTasksMock.mockResolvedValue([task]);
+    getConfigMock.mockResolvedValue({ enabledTools: ['first', 'second'] });
+    render(<MemoryRouter initialEntries={[{ pathname: '/ops/registry', state: { selectedTaskId: 'A' } }]}><Registry /></MemoryRouter>);
+    expect(await screen.findByText('Restore the limit to two.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Retry retained phase' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Reassign' }));
+    expect(await screen.findByText(/preserves the worker, phase and failure/)).toBeInTheDocument();
+    fireEvent.change(screen.getByDisplayValue('FIRST'), { target: { value: 'second' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Reassign' }));
+    expect(await screen.findByText(/Tool saved/)).toHaveTextContent('resume separately');
+    expect(reassignTask).toHaveBeenCalledWith('A', expect.objectContaining({ tool: 'second', expectedRevision: 'v1' }));
+    expect(requeueTask).not.toHaveBeenCalled();
   });
 
   it('submits the observed revision and refreshes once on conflict without repeating the action', async () => {

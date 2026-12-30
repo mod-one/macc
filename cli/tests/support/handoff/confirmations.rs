@@ -158,3 +158,52 @@ fn consent_cannot_cross_a_reassignment_or_merge_during_the_prompt() {
         assert_eq!(db.load_snapshot().unwrap().registry, changed.registry);
     }
 }
+
+#[test]
+fn cli_retry_preserves_a_held_fix_until_the_limit_is_restored() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let db = fixture::setup(root);
+    let paths = ProjectPaths::from_root(root);
+    let set_limit = |limit| {
+        let mut config = macc_core::load_canonical_config(&paths.config_path).unwrap();
+        config
+            .automation
+            .coordinator
+            .as_mut()
+            .unwrap()
+            .max_review_cycles = Some(limit);
+        macc_core::save_canonical_config(&paths, &config).unwrap();
+    };
+    set_limit(1);
+    let mut snapshot = db.load_snapshot().unwrap();
+    let rt = &mut snapshot.registry.find_task_mut("A").unwrap().task_runtime;
+    rt.completion_kind = None;
+    rt.current_phase = Some("fix".into());
+    rt.review_cycles = Some(2);
+    rt.set_last_error_details("E901", "review_budget", "correction blocked");
+    db.save_snapshot(&snapshot).unwrap();
+    let before = db.load_snapshot().unwrap().registry;
+    let out = run(
+        root,
+        &["retry", "A", "--tool", "other"],
+        Some(b"yes\n"),
+        false,
+    );
+    assert!(!out.status.success(), "{out:?}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("[y/N]"));
+    assert_eq!(db.load_snapshot().unwrap().registry, before);
+    set_limit(2);
+    let out = run(root, &["retry", "A"], Some(b"yes\n"), false);
+    assert!(out.status.success(), "{out:?}");
+    let after = db.load_snapshot().unwrap().registry;
+    let resumed = after.find_task("A").unwrap();
+    assert_eq!(resumed.state, "changes_requested");
+    assert_eq!(resumed.current_phase(), "fix");
+    assert_eq!(resumed.worktree, before.find_task("A").unwrap().worktree);
+    assert_eq!(
+        resumed.task_runtime.claim_id.as_deref(),
+        Some("retained-dev")
+    );
+    assert_eq!(resumed.task_runtime.review_cycles, Some(2));
+}

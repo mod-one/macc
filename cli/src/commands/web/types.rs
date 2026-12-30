@@ -803,6 +803,7 @@ pub(crate) struct ApiRegistryTask {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retained_attempt: Option<String>,
     pub checkpoint_prelaunch: bool,
+    pub retry_block_reason: Option<String>,
     /// Explanation of the task completion result/error.
     pub result_explanation: Option<String>,
     /// Verdict reported by a scheduler-visible gate task.

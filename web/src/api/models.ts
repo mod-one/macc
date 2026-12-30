@@ -787,6 +787,7 @@ export interface ApiRegistryTask {
   lastError: string | null;
   lastErrorCode: string | null;
   checkpointPrelaunch?: boolean;
+  retryBlockReason?: string | null;
   retainedAttempt?: string | null;
   resultExplanation: string | null;
   gateVerdict?: string | null;

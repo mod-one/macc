@@ -157,6 +157,14 @@ fn apply_inner(
             "Task '{task_id}' is blocked by a dependency. Resolve or unblock the root task shown in its error instead."
         )));
     }
+    if task.current_phase() == "fix"
+        && task.task_runtime.last_error_origin.as_deref() == Some("review_budget")
+    {
+        let limit = env_cfg
+            .max_review_cycles
+            .or_else(|| coordinator_cfg.and_then(|c| c.max_review_cycles));
+        crate::coordinator::review_budget::ensure_resume_available(task, limit)?;
+    }
     if patch.is_some() {
         if task.task_runtime.last_error_code.as_deref() != Some("E902")
             || task.task_runtime.completion_kind.as_deref() != Some("error_with_changes")

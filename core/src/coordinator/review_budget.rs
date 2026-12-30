@@ -168,7 +168,6 @@ pub(crate) fn correction_allowed(used: usize, limit: Option<usize>) -> bool {
 fn pending_correction(task: &Task) -> bool {
     task.workflow_state() == Some(WorkflowState::ChangesRequested)
         || (task.workflow_state() == Some(WorkflowState::Blocked)
-            && task.task_runtime.last_error_origin.as_deref() == Some("review_budget")
             && task.task_runtime.current_phase.as_deref() == Some("fix"))
 }
 

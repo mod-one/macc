@@ -6,6 +6,7 @@ pub struct CoordinatorReader {
     pub(super) root: PathBuf,
     pub(crate) sqlite: SqliteStorage,
     pub(crate) mode: CoordinatorStorageMode,
+    pub max_review_cycles: Option<usize>,
     fallback: bool,
 }
 
@@ -38,6 +39,9 @@ impl CoordinatorReader {
         }
         Ok(Self {
             root: paths.root.clone(),
+            max_review_cycles: env
+                .max_review_cycles
+                .or_else(|| cfg.and_then(|c| c.max_review_cycles)),
             sqlite: SqliteStorage::read_only(storage),
             mode: crate::coordinator::engine::resolve_storage_mode(env, cfg)?,
             fallback: env

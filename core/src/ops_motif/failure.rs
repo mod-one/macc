@@ -2,6 +2,7 @@
 use super::{load_task_registry, log_ops_action};
 use crate::coordinator::{
     control_plane,
+    failure_retry::Retry,
     model::{Task, TaskRegistry},
     worker_activity, RuntimeStatus, WorkflowState,
 };
@@ -29,7 +30,8 @@ impl FailureAction<'_> {
         paths: &ProjectPaths,
         registry: &'a TaskRegistry,
         id: &str,
-    ) -> Result<&'a Task> {
+        limit: Option<usize>,
+    ) -> Result<(&'a Task, Option<Retry>)> {
         let mut matches = registry.tasks.iter().filter(|t| t.id == id);
         let task = matches
             .next()
@@ -46,28 +48,38 @@ impl FailureAction<'_> {
                 task.state
             )));
         }
-        worker_activity::ensure_available(&paths.root, registry, task)?;
-        if let Self::Retry { .. } = self {
-            crate::session_store::checkpoints::recovery::guard_fresh_retry(task)?;
-        }
-        Ok(task)
+        let retry = if let Self::Retry { .. } = self {
+            Some(Retry::checked(&paths.root, registry, task, limit)?)
+        } else {
+            worker_activity::ensure_available(&paths.root, registry, task)?;
+            None
+        };
+        Ok((task, retry))
     }
 
-    fn change(self, task: &mut Task) {
-        let state = match self {
+    fn change(
+        self,
+        task: &mut Task,
+        retry: Option<Retry>,
+        limit: Option<usize>,
+        now: &str,
+    ) -> Result<()> {
+        match self {
             Self::Salvage => {
                 task.set_workflow_state(WorkflowState::ChangesRequested);
-                return;
+                task.touch_state_changed(now);
+                return Ok(());
             }
             Self::Retry { tool } => {
                 if let Some(tool) = tool {
                     task.tool = Some(tool.to_owned());
                 }
-                WorkflowState::Todo
+                return retry
+                    .ok_or_else(|| MaccError::Validation("Retry was not validated".into()))?
+                    .apply(task, limit, now);
             }
-            Self::Abandon => WorkflowState::Abandoned,
-        };
-        task.set_workflow_state(state);
+            Self::Abandon => task.set_workflow_state(WorkflowState::Abandoned),
+        }
         task.clear_assignment();
         let runtime = task.ensure_runtime();
         runtime.set_status(RuntimeStatus::Idle);
@@ -75,6 +87,8 @@ impl FailureAction<'_> {
         runtime.started_at = None;
         runtime.current_phase = None;
         runtime.clear_last_error_details();
+        task.touch_state_changed(now);
+        Ok(())
     }
 }
 
@@ -88,8 +102,20 @@ pub fn apply_failure_action(
 ) -> Result<bool> {
     let config = crate::load_canonical_config(&paths.config_path)?;
     let registry = load_task_registry(paths, &config)?;
-    let expected = action.eligible(paths, &registry, id)?;
+    let limit = config
+        .automation
+        .coordinator
+        .as_ref()
+        .and_then(|cfg| cfg.max_review_cycles);
+    let (expected, retry) = action.eligible(paths, &registry, id, limit)?;
     let prompt = match action {
+        FailureAction::Retry { tool } if retry != Some(Retry::Fresh) => {
+            let suffix = tool.map(|t| format!(" using {t}")).unwrap_or_default();
+            format!(
+                "Resume retained {} for task {id}{suffix}",
+                expected.current_phase()
+            )
+        }
         FailureAction::Retry { tool: Some(tool) } => format!("Requeue task {id} using {tool}"),
         FailureAction::Retry { tool: None } => format!("Requeue task {id}"),
         FailureAction::Salvage => format!("Preserve work and mark task {id} as changes_requested"),
@@ -105,6 +131,18 @@ pub fn apply_failure_action(
     }
 
     let _phase = control_plane::acquire_phase_driver(&paths.root)?;
+    if matches!(action, FailureAction::Retry { .. })
+        && crate::load_canonical_config(&paths.config_path)?
+            .automation
+            .coordinator
+            .as_ref()
+            .and_then(|cfg| cfg.max_review_cycles)
+            != limit
+    {
+        return Err(MaccError::Validation(
+            "Review limit changed during confirmation. Inspect the current failure.".into(),
+        ));
+    }
     let mode = config
         .automation
         .coordinator
@@ -114,7 +152,7 @@ pub fn apply_failure_action(
         .parse::<CoordinatorStorageMode>()
         .map_err(MaccError::Validation)?;
     edit_registry(paths, mode, |current| {
-        if action.eligible(paths, current, id)? != expected {
+        if action.eligible(paths, current, id, limit)? != (expected, retry) {
             return Err(MaccError::Validation(format!(
                 "Task {id} changed during confirmation. Review the current failure."
             )));
@@ -123,8 +161,7 @@ pub fn apply_failure_action(
         let task = current
             .find_task_mut(id)
             .ok_or_else(|| MaccError::Validation(format!("Task not found: {id}")))?;
-        action.change(task);
-        task.touch_state_changed(&now);
+        action.change(task, retry, limit, &now)?;
         crate::coordinator_storage::operator::reconcile(current, id, &now)?;
         Ok(())
     })?;

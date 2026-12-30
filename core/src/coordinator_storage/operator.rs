@@ -1,7 +1,8 @@
 //! Interactive decisions are bound to one task, never to the age of a list page.
 use super::{edit_registry_at, CoordinatorReader, MaccError, Result, Task, TaskRegistry};
 use crate::coordinator::{
-    control, review_budget, task_selector, worker_activity, RuntimeStatus, WorkflowState,
+    control, failure_retry::Retry, review_budget, task_selector, worker_activity, RuntimeStatus,
+    WorkflowState,
 };
 use crate::session_store::checkpoints::recovery;
 
@@ -35,7 +36,14 @@ pub enum Action {
 }
 
 impl Action {
-    fn apply(self, task: &mut Task, now: &str) -> Result<()> {
+    fn apply(
+        self,
+        registry: &mut TaskRegistry,
+        index: usize,
+        reader: &CoordinatorReader,
+        now: &str,
+    ) -> Result<()> {
+        let task = &mut registry.tasks[index];
         let state = task.workflow_state();
         let status = task.runtime_status();
         if task.is_merged()
@@ -56,34 +64,25 @@ impl Action {
         }
         match self {
             Self::Requeue => {
+                // Preserve the existing prelaunch/E902 validation response.
                 recovery::guard_fresh_retry(task)?;
-                if state != Some(WorkflowState::Blocked)
-                    && !matches!(
-                        status,
-                        RuntimeStatus::Failed | RuntimeStatus::Stale | RuntimeStatus::Paused
-                    )
-                {
-                    return Err(conflict(format!(
-                        "Task {} cannot be requeued from state {}",
-                        task.id, task.state
-                    )));
-                }
-                task.set_workflow_state(WorkflowState::Todo);
+                let limit = reader.max_review_cycles;
+                let plan = Retry::checked(&reader.root, registry, &registry.tasks[index], limit)
+                    .map_err(|e| conflict(e.to_string()))?;
+                return plan.apply(&mut registry.tasks[index], limit, now);
             }
             Self::Abandon => task.set_workflow_state(WorkflowState::Abandoned),
             Self::Reassign(tool) => {
-                if task.is_active() {
-                    return Err(conflict(format!("Task {} is active", task.id)));
+                if !matches!(state, Some(WorkflowState::Todo | WorkflowState::Blocked)) {
+                    return Err(conflict(format!(
+                        "Task {} cannot be reassigned from {}",
+                        task.id, task.state
+                    )));
                 }
                 if tool.trim().is_empty() {
                     return Err(MaccError::Validation(
                         "reassign action requires a non-empty tool".into(),
                     ));
-                }
-                if task.task_runtime.completion_kind.as_deref() != Some("error_with_changes")
-                    && !recovery::prelaunch_block(task)
-                {
-                    task.clear_assignment();
                 }
                 task.tool = Some(tool.trim().to_owned());
                 task.updated_at = Some(now.into());
@@ -96,22 +95,7 @@ impl Action {
             }
         }
         task.touch_state_changed(now);
-        task.clear_assignment();
-        let runtime = task.ensure_runtime();
-        runtime.set_status(RuntimeStatus::Idle);
-        runtime.pid = None;
-        runtime.current_phase = None;
-        runtime.last_error = None;
-        runtime.clear_last_error_details();
-        runtime.last_heartbeat = None;
-        runtime.clear_attempt_start();
-        runtime.attempt = None;
-        runtime.completion_kind = None;
-        runtime.merge_result_pending = Some(false);
-        runtime.merge_result_file = None;
-        runtime.merge_worker_pid = None;
-        runtime.merge_result_started_at = None;
-        runtime.delayed_until = None;
+        task.clear_failed_assignment();
         Ok(())
     }
 
@@ -225,7 +209,7 @@ pub fn edit_task(
             worker_activity::ensure_available(&reader.root, registry, task)
                 .map_err(|e| conflict(e.to_string()))?;
         }
-        action.apply(&mut registry.tasks[index], &now)?;
+        action.apply(registry, index, reader, &now)?;
         reconcile(registry, id, &now)?;
         Ok(registry.tasks[index].clone())
     })

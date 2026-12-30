@@ -213,6 +213,7 @@ const Registry: React.FC = () => {
     if (kind === 'reassign' && !reassignTool) return;
     const expectedRevision = task.revision;
     setActionError(null);
+    setResumeFeedback(null);
     setEditing(true);
     setDialog(null);
     try {
@@ -223,6 +224,9 @@ const Registry: React.FC = () => {
       } else {
         await reassignTask(task.id, { kind, expectedRevision, tool: reassignTool, justification: reassignJustification });
         setReassignJustification('');
+        if (task.state === 'blocked') {
+          setResumeFeedback({ task: task.id, message: 'Tool saved. The worker and failure are retained. Resolve the hold and resume separately.' });
+        }
       }
     } catch (error) {
       setActionError({ id: task.id, message: error instanceof Error ? error.message : String(error) });
@@ -233,6 +237,8 @@ const Registry: React.FC = () => {
   };
 
   const cannotEdit = !isOwner || editing || !selectedTask?.revision;
+  const cannotRetry = cannotEdit || selectedTask?.state !== 'blocked' || !!selectedTask.retryBlockReason;
+  const canReassign = selectedTask?.state === 'blocked' || selectedTask?.state === 'todo';
 
   const handleExport = () => {
     const blob = new Blob([JSON.stringify(tasks, null, 2)], { type: 'application/json' });
@@ -386,13 +392,13 @@ const Registry: React.FC = () => {
           <div className="flex items-center gap-3">
             <Button
               onClick={selectedTask?.checkpointPrelaunch ? handleResume : () => submitEdit(selectedTask, 'requeue')}
-              disabled={selectedTask?.checkpointPrelaunch ? !isOwner || pendingAction !== null : cannotEdit}
+              disabled={selectedTask?.checkpointPrelaunch ? !isOwner || pendingAction !== null : cannotRetry}
               className="flex-1 gap-2"
             >
               <Icons.RefreshIcon className="h-4 w-4" />
-              {selectedTask?.checkpointPrelaunch ? 'Resume retained work' : 'Requeue'}
+              {selectedTask?.checkpointPrelaunch ? 'Resume retained work' : selectedTask?.worktree ? 'Retry retained phase' : 'Requeue'}
             </Button>
-            <Button disabled={cannotEdit} onClick={() => {
+            <Button disabled={cannotEdit || !canReassign} onClick={() => {
               setReassignTool(selectedTask?.tool || '');
               if (selectedTask) setDialog({ kind: 'reassign', task: selectedTask });
             }} className="flex-1 gap-2">
@@ -411,6 +417,9 @@ const Registry: React.FC = () => {
             {actionError?.id === selectedTask.id && <p role="alert">{actionError.message}</p>}
             {resumeFeedback?.task === selectedTask.id && (
               <p role="status" className="whitespace-pre-wrap">{resumeFeedback.message}</p>
+            )}
+            {selectedTask.state === 'blocked' && !selectedTask.checkpointPrelaunch && selectedTask.retryBlockReason && (
+              <p className="whitespace-pre-wrap">{selectedTask.retryBlockReason}</p>
             )}
             {selectedTask.state === 'blocked' && !selectedTask.checkpointPrelaunch && (
               <section className="space-y-3 rounded-md border border-[var(--border)] p-3">
@@ -567,7 +576,9 @@ const Registry: React.FC = () => {
         open={dialog?.kind === 'reassign'}
         onOpenChange={(open) => !open && setDialog(null)}
         title="Reassign Task Tool"
-        description="Changing the tool keeps the current task state. Please provide a reason for the reassignment."
+        description={dialog?.task.state === 'blocked'
+          ? 'Changing the tool preserves the worker, phase and failure. Resolve the hold and resume separately.'
+          : 'Changing the tool keeps the current task state and worker assignment.'}
         confirmLabel="Reassign"
         onConfirm={() => submitEdit(dialog?.task ?? null, 'reassign')}
       >

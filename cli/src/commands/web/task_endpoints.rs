@@ -67,8 +67,8 @@ pub(super) async fn get_registry_task_handler(
     State(state): State<WebState>,
     Path(task_id): Path<String>,
 ) -> std::result::Result<Json<ApiRegistryTask>, ApiError> {
-    let mut snapshot =
-        macc_core::coordinator_storage::CoordinatorReader::for_project(&state.paths)?.snapshot()?;
+    let reader = macc_core::coordinator_storage::CoordinatorReader::for_project(&state.paths)?;
+    let mut snapshot = reader.snapshot()?;
     macc_core::coordinator_storage::refresh_worker_heartbeats(&state.paths, &mut snapshot.registry)
         .map_err(ApiError::from)?;
     let task = snapshot
@@ -78,6 +78,7 @@ pub(super) async fn get_registry_task_handler(
     let events_by_task = collect_registry_events(&snapshot.events);
     Ok(Json(task_to_api(
         task,
+        reader.max_review_cycles,
         events_by_task
             .get(task.id.as_str())
             .map(Vec::as_slice)
@@ -467,6 +468,8 @@ pub(super) async fn task_stop_handler(
 
     Ok(Json(task_to_api(
         task,
+        macc_core::coordinator_storage::CoordinatorReader::for_project(&state.paths)?
+            .max_review_cycles,
         events_by_task
             .get(task.id.as_str())
             .map(Vec::as_slice)
