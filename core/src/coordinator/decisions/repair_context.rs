@@ -11,6 +11,21 @@ pub struct RepairBinding {
     pub candidate: String,
     pub revision: String,
     pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrated: Option<IntegratedRepair>,
+}
+
+/// The published source remains immutable. These are the reviewed worker
+/// layers after merging that source, never replacement publication authority.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct IntegratedRepair {
+    pub reference: String,
+    pub index: String,
+    pub content: String,
+}
+
+fn is_oid(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 impl RepairBinding {
@@ -25,18 +40,21 @@ impl RepairBinding {
     }
 
     pub fn verify_files(&self, repo: &Path, revision: &str) -> crate::Result<()> {
-        if self.paths.is_empty()
-            || ![&self.candidate, &self.revision].iter().all(|sha| {
-                matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
-            })
-        {
+        if self.paths.is_empty() || !is_oid(&self.revision) {
             return Err(error("Invalid repair candidate or worker revision"));
+        }
+        self.compare(repo, &self.candidate, revision)
+    }
+
+    fn compare(&self, repo: &Path, expected: &str, revision: &str) -> crate::Result<()> {
+        if !is_oid(expected) {
+            return Err(error("Invalid repair tree"));
         }
         let mut args = vec![
             "--literal-pathspecs",
             "diff",
             "--quiet",
-            &self.candidate,
+            expected,
             revision,
             "--",
         ];
@@ -56,6 +74,35 @@ impl RepairBinding {
     pub fn verify_worker(&self, worker: &Path) -> crate::Result<()> {
         if crate::git::head_commit(worker)? != self.revision {
             return Err(error(format!("{REPAIR_HANDOFF_CODE}: DM_STALE: retained worker revision differs from the verified repair handoff")));
+        }
+        if let Some(result) = &self.integrated {
+            for (base, tip) in [
+                (&self.candidate, &result.reference),
+                (&result.reference, &self.revision),
+            ] {
+                if !is_oid(base)
+                    || !is_oid(tip)
+                    || !crate::git::run_git_output_mapped(
+                        worker,
+                        &["merge-base", "--is-ancestor", base, tip],
+                        "verify published repair ancestry",
+                    )?
+                    .status
+                    .success()
+                {
+                    return Err(error(format!(
+                        "{REPAIR_HANDOFF_CODE}: published repair ancestry changed"
+                    )));
+                }
+            }
+            self.verify_files(worker, &result.reference)?;
+            let index = crate::coordinator::repair_handoff::git(worker, &["write-tree"])?;
+            self.compare(worker, &result.index, &index)?;
+            return self.compare(
+                worker,
+                &result.content,
+                &crate::git::worktree_content_tree(worker)?,
+            );
         }
         self.verify_files(worker, "HEAD")?;
         self.verify_files(worker, &crate::git::worktree_content_tree(worker)?)

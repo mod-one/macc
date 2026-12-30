@@ -475,13 +475,24 @@ See [worker repair handoff](adr/WORKER_REPAIR_HANDOFF.md) for the ownership rule
 On an authorized unblock, MACC pins the worker's full non-ignored content and its
 original index as private Git refs under `refs/macc/recovery/`. The handoff record
 in `.macc/log/repair-handoff/` identifies both refs and the old/reference commits.
-It computes three-way merges before touching the worker. A conflicting merge
-leaves its HEAD, index and files unchanged and names the recovery ref. A clean
-merge preserves the task branch and existing committed history, incorporates the
-prerequisite repair, and leaves unfinished content uncommitted. Previously staged
-work remains recoverable from the index snapshot; the reconciled pending changes
-are unstaged. Ignored local files are never overwritten by a repair. No worker
-`reset --hard`, clean or forced checkout is used.
+After publication the supervisor verifies the exact approved files and commit
+ancestry on the reference. It merges worker history, the index and unfinished
+content separately. For text conflicts within the published paths, a configured
+repair agent can combine both versions in a disposable checkout. A resolution
+that simply takes either side, edits other paths or leaves conflict markers
+stops the handoff.
+
+When the worker and repair contribute to the same files, MACC checks the combined
+result in a second private checkout. The configured tests and independent
+verification must pass. At least one check must be enabled. Failure leaves
+the original worker intact and the published commit available for retry.
+Successful reconciliation preserves the worker branch, history, staged edits and
+unstaged changes. Only the worker receives the combined changes.
+
+MACC records the verified worker revision, index and content for the repair
+paths. It checks them again when the performer acknowledges startup. A retry
+after checkout can recover that receipt from the linked worktree without
+publishing or resolving the same conflict again.
 
 The `repair_resume` runtime marker authorizes one same-worktree dispatch without
 consuming the implementation-error retry budget. The next claim consumes it;

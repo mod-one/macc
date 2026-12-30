@@ -437,6 +437,7 @@ impl Candidate {
 
     pub fn verify_files(&self, repo: &Path, revision: &str) -> Result<()> {
         dm::RepairBinding {
+            integrated: None,
             candidate: self.commit.clone(),
             revision: self.base.clone(),
             paths: self.paths.clone(),

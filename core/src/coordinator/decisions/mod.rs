@@ -12,7 +12,7 @@ mod repair_context;
 pub use compliance::{
     review_compliance_for_task, ComplianceFinding, ReviewComplianceBlock, COMPLIANCE_BLOCK_KEY,
 };
-pub use repair_context::{RepairBinding, REPAIR_HANDOFF_CODE};
+pub use repair_context::{IntegratedRepair, RepairBinding, REPAIR_HANDOFF_CODE};
 mod delegation;
 mod diagnostic;
 pub(crate) use delegation::verified as verified_delegated_gates;

@@ -9,6 +9,13 @@ pub(crate) mod checkout;
 use checkout::checkout_content;
 mod merge;
 mod overlay;
+mod published;
+pub use published::Published;
+
+enum Preview<'a> {
+    Overlay(&'a Overlay),
+    Published(&'a Advance),
+}
 pub mod restore;
 pub use advance::Advance;
 pub use merge::ConflictResolver;
@@ -79,63 +86,23 @@ fn reconcile_inner(
     reference: &str,
     expected_head: Option<&str>,
     published_prd: Option<&super::decisions::PublishedPrd>,
-    overlay: Option<&Overlay>,
+    preview: Option<Preview<'_>>,
     before_checkout: impl FnOnce(&str) -> Result<()>,
 ) -> Result<String> {
-    let path = task.worktree_path().map(Path::new).ok_or_else(|| {
-        MaccError::Validation(format!("Task {} has no retained worktree", task.id))
-    })?;
-    let branch = task
-        .branch()
-        .ok_or_else(|| MaccError::Validation("Retained task has no branch".into()))?;
-    let canonical = std::fs::canonicalize(path).map_err(|source| MaccError::Io {
-        path: path.display().to_string(),
-        action: "locate retained task".into(),
-        source,
-    })?;
-    let pool =
-        std::fs::canonicalize(root.join(".macc/worktree")).map_err(|source| MaccError::Io {
-            path: root.display().to_string(),
-            action: "locate worker pool".into(),
-            source,
-        })?;
-    if canonical.parent() != Some(pool.as_path())
-        || crate::git::git_common_dir(path)?
-            .canonicalize()
-            .map_err(crate::persistent::error)?
-            != crate::git::git_common_dir(root)?
-                .canonicalize()
-                .map_err(crate::persistent::error)?
-        || git(path, &["branch", "--show-current"])? != branch
-        || super::worktree_roles::reserved(path)
-    {
-        return Err(super::worktree_roles::conflict(format!("Retained worktree ownership changed; task={} claim={} path={} expected_branch={} actual_branch={}; refusing reconciliation; recover ownership before retrying",task.id,task.task_runtime.claim_id.as_deref().unwrap_or("-"),path.display(),branch,git(path,&["rev-parse","--abbrev-ref","HEAD"])?)));
-    }
-    if task
-        .task_runtime
-        .pid
-        .is_some_and(crate::coordinator::helpers::is_pid_running)
-    {
-        return Err(MaccError::Validation(
-            "Retained worker is still running; reconciliation deferred".into(),
-        ));
-    }
-    let _lock = crate::fs_lock::AdvisoryLock::acquire(
-        &path.join(".macc/repair-handoff.lock"),
-        std::time::Duration::ZERO,
-        "retained task reconciliation",
-    )?;
-    checkout::available(path, branch)?;
+    let (path, branch, _lock) = owned_worker(root, task)?;
     let head = git(path, &["rev-parse", "HEAD"])?;
     if expected_head.is_some_and(|expected| expected != head) {
         return Err(MaccError::Validation(
             "Candidate changed before retained task reconciliation".into(),
         ));
     }
-    let target = git(
-        root,
-        &["rev-parse", "--verify", &format!("refs/heads/{reference}")],
-    )?;
+    let reference_head = || {
+        git(
+            root,
+            &["rev-parse", "--verify", &format!("refs/heads/{reference}")],
+        )
+    };
+    let target = reference_head()?;
     if let Some(prd) = published_prd {
         if head != target && prd.is_only_reference_change(root, &head, &target)? {
             return Ok(head);
@@ -144,6 +111,13 @@ fn reconcile_inner(
     let tree = crate::git::worktree_content_tree(path)?;
     let index_tree = git(path, &["write-tree"])?;
     let (snapshot, index, backup) = pin_original(path, &head, &tree, &index_tree, false)?;
+    if let Some(Preview::Published(plan)) = preview {
+        if plan.target != target || plan.backup() != backup || plan.branch != branch {
+            return Err(MaccError::Validation(
+                "Published repair preview is stale. Reference, worker or index changed".into(),
+            ));
+        }
+    }
     report(root, &task.id, Step::SnapshotPinned);
     let log = root.join(".macc/log/repair-handoff");
     std::fs::create_dir_all(&log).map_err(|source| MaccError::Io {
@@ -168,7 +142,7 @@ fn reconcile_inner(
     })?;
     restore::record(root, task, path, &head, &snapshot, &index)?;
     super::recovery_refs::retain_for_task(root, &task.id, &backup);
-    if let Some(overlay) = overlay {
+    if let Some(Preview::Overlay(overlay)) = preview {
         return overlay.install(path, reference);
     }
     if head == target {
@@ -191,23 +165,17 @@ fn reconcile_inner(
             ))
         }
     }
-    let merged = merge_tree(path, &snapshot, &target, &backup)?;
-    // Preserve committed worker history independently of its unfinished edits.
-    let base_tree = merge_tree(path, &head, &target, &backup)?;
-    let base = if git(path, &["rev-parse", &format!("{target}^{{tree}}")])? == base_tree {
-        // A merge commit still retains divergent committed worker ancestry.
-        let ancestor = crate::git::run_git_output_mapped(
-            path,
-            &["merge-base", "--is-ancestor", &head, &target],
-            "inspect repair ancestry",
-        )?;
-        if !matches!(ancestor.status.code(), Some(0 | 1)) {
-            return Err(checkout::failure(
-                &ancestor,
-                "Cannot inspect repair ancestry",
-            ));
-        }
-        if ancestor.status.success() {
+    let (base, merged, merged_index) = if let Some(Preview::Published(plan)) = preview {
+        (
+            plan.base.clone(),
+            plan.merged.clone(),
+            plan.next_index.clone(),
+        )
+    } else {
+        let merged = merge_tree(path, &snapshot, &target, &backup)?;
+        // Preserve committed worker history independently of its unfinished edits.
+        let base_tree = merge_tree(path, &head, &target, &backup)?;
+        let base = if git(path, &["merge-base", &head, &target])? == head {
             target.clone()
         } else {
             git(
@@ -223,27 +191,19 @@ fn reconcile_inner(
                     "wip: reconcile prerequisite repair with retained task history",
                 ],
             )?
-        }
-    } else {
-        git(
-            path,
-            &[
-                "commit-tree",
-                &base_tree,
-                "-p",
-                &head,
-                "-p",
-                &target,
-                "-m",
-                "wip: reconcile prerequisite repair with retained task history",
-            ],
-        )?
+        };
+        // Keep staging independent of unfinished worker edits, including partial staging.
+        let merged_index = merge_tree(path, &index, &target, &backup)?;
+        (base, merged, merged_index)
     };
-    // Keep staging independent of unfinished worker edits, including partial staging.
-    let merged_index = merge_tree(path, &index, &target, &backup)?;
     report(root, &task.id, Step::MergeValidated);
     let mut _checkpoint_guard = None;
     checkout_content(path, &tree, &merged, &head, &backup, || {
+        if reference_head()? != target {
+            return Err(MaccError::Validation(
+                "Reference changed before checkout".into(),
+            ));
+        }
         if git(path, &["write-tree"])? != index_tree {
             return Err(MaccError::Validation(
                 "Worker index changed before checkout".into(),
@@ -275,7 +235,10 @@ fn reconcile_inner(
         )));
     }
     git(path, &["read-tree", &merged_index])?;
-    if crate::git::worktree_content_tree(path)? != merged {
+    if crate::git::worktree_content_tree(path)? != merged
+        || reference_head()? != target
+        || git(path, &["write-tree"])? != merged_index
+    {
         return Err(MaccError::Validation(format!(
             "Reconciled content changed. Work preserved at {backup}"
         )));
@@ -379,6 +342,57 @@ fn merge_tree(path: &Path, local: &str, target: &str, backup: &str) -> Result<St
         .next()
         .unwrap_or_default()
         .into())
+}
+
+fn owned_worker<'a>(
+    root: &Path,
+    task: &'a Task,
+) -> Result<(&'a Path, &'a str, crate::fs_lock::AdvisoryLock)> {
+    let path = task.worktree_path().map(Path::new).ok_or_else(|| {
+        MaccError::Validation(format!("Task {} has no retained worktree", task.id))
+    })?;
+    let branch = task
+        .branch()
+        .ok_or_else(|| MaccError::Validation("Retained task has no branch".into()))?;
+    let canonical = std::fs::canonicalize(path).map_err(|source| MaccError::Io {
+        path: path.display().to_string(),
+        action: "locate retained task".into(),
+        source,
+    })?;
+    let pool =
+        std::fs::canonicalize(root.join(".macc/worktree")).map_err(|source| MaccError::Io {
+            path: root.display().to_string(),
+            action: "locate worker pool".into(),
+            source,
+        })?;
+    if canonical.parent() != Some(pool.as_path())
+        || crate::git::git_common_dir(path)?
+            .canonicalize()
+            .map_err(crate::persistent::error)?
+            != crate::git::git_common_dir(root)?
+                .canonicalize()
+                .map_err(crate::persistent::error)?
+        || git(path, &["branch", "--show-current"])? != branch
+        || super::worktree_roles::reserved(path)
+    {
+        return Err(super::worktree_roles::conflict(format!("Retained worktree ownership changed; task={} claim={} path={} expected_branch={} actual_branch={}; refusing reconciliation; recover ownership before retrying",task.id,task.task_runtime.claim_id.as_deref().unwrap_or("-"),path.display(),branch,git(path,&["rev-parse","--abbrev-ref","HEAD"])?)));
+    }
+    if task
+        .task_runtime
+        .pid
+        .is_some_and(crate::coordinator::helpers::is_pid_running)
+    {
+        return Err(MaccError::Validation(
+            "Retained worker is still running; reconciliation deferred".into(),
+        ));
+    }
+    let _lock = crate::fs_lock::AdvisoryLock::acquire(
+        &path.join(".macc/repair-handoff.lock"),
+        std::time::Duration::ZERO,
+        "retained task reconciliation",
+    )?;
+    checkout::available(path, branch)?;
+    Ok((path, branch, _lock))
 }
 
 #[cfg(test)]

@@ -3,12 +3,12 @@ use super::*;
 
 pub struct Advance {
     pub(super) head: String,
-    branch: String,
+    pub(super) branch: String,
     index: String,
     content: String,
     pub(super) target: String,
-    base: String,
-    next_index: String,
+    pub(super) base: String,
+    pub(super) next_index: String,
     pub(super) merged: String,
     backup: String,
 }
@@ -117,10 +117,14 @@ impl Advance {
                 ],
             )?
         };
+        // Apply pending edits to the reconciled history. Both snapshots have
+        // HEAD as parent, so Git reuses a resolved history conflict instead of
+        // asking for three potentially inconsistent resolutions.
+        let incoming = if role == "published" { &base } else { &target };
         let merged = if head == target {
             content.clone()
         } else {
-            merge::combine(path, &local, &target, &backup, role, resolver).await?
+            merge::combine(path, &local, incoming, &backup, role, resolver).await?
         };
         let next_index = if head == target {
             index.clone()
@@ -132,7 +136,7 @@ impl Advance {
             merge::combine(
                 path,
                 &staged,
-                &target,
+                incoming,
                 &backup,
                 &format!("{role}-index"),
                 resolver,

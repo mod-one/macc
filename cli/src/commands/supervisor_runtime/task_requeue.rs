@@ -53,8 +53,9 @@ pub(super) fn requeue(
             // this state. Resetting it to todo would discard the delivered
             // work's progress (tests passed, review recorded). Only drop the
             // dead process reference.
-            let mut registry = registry;
-            let task = registry.find_task_mut(id).unwrap();
+            let expected = task;
+            let mut updated = expected.clone();
+            let task = &mut updated;
             if task.has_worktree_attached() {
                 let reference =
                     macc_core::config::CoordinatorConfigResolved::resolve(config).reference_branch;
@@ -65,15 +66,12 @@ pub(super) fn requeue(
                 )?;
             }
             task.ensure_runtime().pid = None;
-            macc_core::coordinator::state::coordinator_state_registry_save(
-                &paths.root,
-                &args,
-                &registry.to_value()?,
-            )?;
+            macc_core::coordinator::state::replace_phase_task(paths, &args, expected, task)?;
         } else {
             // Crash recovery runs only with the coordinator stopped; preserve committed work for reconciliation.
-            let mut registry = registry;
-            let task = registry.find_task_mut(id).unwrap();
+            let expected = task;
+            let mut updated = expected.clone();
+            let task = &mut updated;
             let reference =
                 macc_core::config::CoordinatorConfigResolved::resolve(config).reference_branch;
             let base = if task.has_worktree_attached() {
@@ -95,11 +93,7 @@ pub(super) fn requeue(
             task.ensure_runtime().pid = None;
             task.ensure_runtime()
                 .set_status(macc_core::coordinator::RuntimeStatus::Idle);
-            macc_core::coordinator::state::coordinator_state_registry_save(
-                &paths.root,
-                &args,
-                &registry.to_value()?,
-            )?;
+            macc_core::coordinator::state::replace_phase_task(paths, &args, expected, task)?;
         }
     }
     Ok(())
@@ -107,14 +101,16 @@ pub(super) fn requeue(
 
 /// Reconcile the original worker even when an operator already moved the task
 /// to todo. Replays after a partial handoff keep the original assignment.
-pub(super) fn resume_published(
+pub(super) async fn resume_published(
     paths: &ProjectPaths,
     canonical: &CanonicalConfig,
     candidate: &super::candidate::Candidate,
+    progress: &super::report::Progress<'_>,
+    report: &mut super::report::Intervention,
 ) -> Result<()> {
+    use macc_core::coordinator::decisions as dm;
     use macc_core::coordinator::{model::TaskRegistry, repair_handoff, state};
     use serde_json::json;
-    use std::path::Path;
     let config = canonical.automation.coordinator.as_ref();
     let mut args = std::collections::BTreeMap::new();
     if let Some(mode) = config.and_then(|c| c.storage_mode.as_ref()) {
@@ -143,24 +139,62 @@ pub(super) fn resume_published(
                 "Repaired root {id} is no longer eligible for worker handoff"
             )));
         }
-        let revision = if task.has_worktree_attached() {
-            let revision = repair_handoff::reconcile_task(&paths.root, task, &reference)?;
-            let worker = Path::new(task.worktree_path().unwrap());
-            candidate.verify_files(worker, &revision)?;
-            candidate.verify_files(worker, &macc_core::git::worktree_content_tree(worker)?)?;
+        let expected = task.clone();
+        let plan = if task.has_worktree_attached() {
+            Some(
+                super::repair::published::preview(
+                    canonical, progress, report, candidate, task, &reference,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        progress.policy.ensure_not_stopped(paths)?;
+        let current_config = macc_core::load_canonical_config(&paths.config_path)?;
+        if current_config.automation.supervisor != canonical.automation.supervisor
+            || current_config.automation.coordinator != canonical.automation.coordinator
+        {
+            return Err(MaccError::Validation(
+                "Recovery configuration changed during handoff. Retry with the updated policy."
+                    .into(),
+            ));
+        }
+        candidate.check(&paths.root, progress.config)?;
+        if let Some(wait) = dm::pending_for_task(&paths.root, id)? {
+            return Err(MaccError::Validation(wait.reason()));
+        }
+        // Never save the pre-validation registry over changes to another task.
+        let current = load()?;
+        let fresh = current
+            .find_task(id)
+            .ok_or_else(|| MaccError::Validation(format!("Repaired task {id} disappeared")))?;
+        if fresh != &expected {
+            return Err(MaccError::Validation(format!(
+                "Repaired task {id} changed during handoff"
+            )));
+        }
+        let binding = if let Some(plan) = plan {
+            let binding = plan.install(&paths.root, task, &reference)?;
             task.ensure_runtime().extra.insert(
                 repair_handoff::RESUME_KEY.into(),
-                json!({"base":revision,"evidence":candidate.proof}),
+                json!({"base":binding.revision,"evidence":candidate.proof}),
             );
-            revision
+            binding
         } else {
-            super::workspace::target(&paths.root, config)?.base
+            dm::RepairBinding {
+                candidate: candidate.commit.clone(),
+                revision: super::workspace::target(&paths.root, config)?.base,
+                paths: candidate.paths.clone(),
+                integrated: None,
+            }
         };
-        task.ensure_runtime().extra.insert(
-            repair_handoff::CANDIDATE_KEY.into(),
-            json!({"incident":candidate.incident,"candidate":candidate.commit,"revision":revision,"paths":candidate.paths}),
-        );
-        state::coordinator_state_registry_save(&paths.root, &args, &registry.to_value()?)?;
+        let mut record = json!(binding);
+        record["incident"] = json!(candidate.incident);
+        task.ensure_runtime()
+            .extra
+            .insert(repair_handoff::CANDIDATE_KEY.into(), record);
+        state::replace_phase_task(paths, &args, &expected, task)?;
         // Checkpoint recovery during unblock now observes the published files
         // and their bound context, even when it rejects the first preflight.
         if needs_requeue {

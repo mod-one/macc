@@ -7,6 +7,37 @@ use super::{
 use macc_core::{coordinator::repair_handoff::Overlay, MaccError, Result};
 use std::path::Path;
 
+pub(super) fn prepare_checkout(root: &Path, dest: &Path, agent: Option<&Agent>) -> Result<()> {
+    let local = dest.join(".macc");
+    if local.is_symlink() {
+        return Err(MaccError::Validation(
+            "Unsafe .macc symlink in worker candidate".into(),
+        ));
+    }
+    std::fs::create_dir_all(&local).map_err(|e| super::io(&local, e))?;
+    let exclude = dest.join(".git/info/exclude");
+    let rules = super::repair::git(
+        root,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/exclude",
+        ],
+    )?;
+    let mut contents = match std::fs::read(&rules) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+        Err(e) => return Err(super::io(Path::new(&rules), e)),
+    };
+    contents.extend_from_slice(b"\n/.macc/\n");
+    std::fs::write(&exclude, contents).map_err(|e| super::io(&exclude, e))?;
+    if let Some(agent) = agent {
+        agent.prepare_settings(dest)?;
+    }
+    Ok(())
+}
+
 pub(super) struct Preview {
     checkout: tempfile::TempDir,
     pub patch: Overlay,
@@ -50,31 +81,7 @@ impl Preview {
         let checkout = tempfile::tempdir().map_err(|e| super::io(root, e))?;
         let dest = checkout.path();
         patch.checkout(root, dest)?;
-        let local = dest.join(".macc");
-        if local.is_symlink() {
-            return Err(MaccError::Validation(
-                "Unsafe .macc symlink in worker candidate".into(),
-            ));
-        }
-        std::fs::create_dir_all(&local).map_err(|e| super::io(&local, e))?;
-        let exclude = dest.join(".git/info/exclude");
-        let rules = super::repair::git(
-            root,
-            &[
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-path",
-                "info/exclude",
-            ],
-        )?;
-        let mut contents = match std::fs::read(&rules) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
-            Err(e) => return Err(super::io(Path::new(&rules), e)),
-        };
-        contents.extend_from_slice(b"\n/.macc/\n");
-        std::fs::write(&exclude, contents).map_err(|e| super::io(&exclude, e))?;
-        agent.prepare_settings(dest)?;
+        prepare_checkout(root, dest, Some(agent))?;
         let preview = Self { checkout, patch };
         preview.check()?;
         Ok(Some(preview))

@@ -1,4 +1,5 @@
 //! Isolated repair, independent verification, and integration against an exact base.
+pub(super) mod published;
 use super::report::{Intervention, Progress};
 use super::tool::Agent;
 use super::validation_results::{self, Comparison};

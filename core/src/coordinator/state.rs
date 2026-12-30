@@ -373,12 +373,16 @@ pub(crate) fn record_retry_group(
     Ok(())
 }
 
-pub(crate) fn replace_phase_task(
+/// Persist one phase transition only if its complete assignment is still current.
+pub fn replace_phase_task(
     paths: &ProjectPaths,
     args: &BTreeMap<String, String>,
     expected: &Task,
     next: &Task,
 ) -> Result<()> {
+    if next.id != expected.id {
+        return Err(stale_phase_assignment(expected));
+    }
     let now = now_iso();
     let storage = CoordinatorStoragePaths::from_project_paths(paths);
     match resolve_storage_mode(args)? {

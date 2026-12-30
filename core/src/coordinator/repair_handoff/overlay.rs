@@ -85,7 +85,7 @@ impl Overlay {
             reference,
             Some(&self.advance.head),
             None,
-            Some(self),
+            Some(Preview::Overlay(self)),
             |_| Ok(()),
         )
     }

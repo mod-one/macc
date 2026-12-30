@@ -738,3 +738,217 @@ fn unchanged_refusal_is_cached_only_for_the_same_worker_binding() {
         .extra
         .contains_key("retained_reconciliation_inputs"));
 }
+
+struct CombineLog;
+
+#[async_trait::async_trait]
+impl ConflictResolver for CombineLog {
+    async fn resolve(&self, checkout: &Path, stage: &str, conflicts: &[String]) -> Result<()> {
+        assert_eq!(stage, "worker-history");
+        assert_eq!(conflicts, ["CHANGELOG.md"]);
+        let log = checkout.join("CHANGELOG.md");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("worker") && text.contains("supervisor"));
+        std::fs::write(log, "supervisor\nworker\nold\n").unwrap();
+        Ok(())
+    }
+}
+
+fn published_fixture() -> (tempfile::TempDir, Task, String, Vec<String>) {
+    let (tmp, t) = fixture();
+    let w = Path::new(t.worktree_path().unwrap());
+    std::fs::write(w.join("CHANGELOG.md"), "worker\nold\n").unwrap();
+    std::fs::write(
+        w.join("source.txt"),
+        "one\ntwo\nthree\nfour\nfive\nsix\nworker\n",
+    )
+    .unwrap();
+    git(w, &["add", "."]).unwrap();
+    git(w, &["commit", "-qm", "delivery"]).unwrap();
+    std::fs::write(w.join("pending.txt"), "staged").unwrap();
+    git(w, &["add", "pending.txt"]).unwrap();
+    std::fs::write(w.join("pending.txt"), "unfinished").unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("CHANGELOG.md"), "supervisor\nold\n").unwrap();
+    std::fs::write(
+        root.join("source.txt"),
+        "supervisor\ntwo\nthree\nfour\nfive\nsix\nseven\n",
+    )
+    .unwrap();
+    git(root, &["add", "."]).unwrap();
+    git(root, &["commit", "-qm", "prerequisite"]).unwrap();
+    let repair = git(root, &["rev-parse", "HEAD"]).unwrap();
+    (
+        tmp,
+        t,
+        repair,
+        vec!["CHANGELOG.md".into(), "source.txt".into()],
+    )
+}
+
+#[tokio::test]
+async fn published_repair_preserves_both_sides_and_binds_the_combined_files() {
+    let (tmp, mut t, repair, paths) = published_fixture();
+    let root = tmp.path();
+    let w = std::path::PathBuf::from(t.worktree_path().unwrap());
+    let original = git(&w, &["rev-parse", "HEAD"]).unwrap();
+    let preview = Published::preview(root, &mut t, "main", &repair, &paths, Some(&CombineLog))
+        .await
+        .unwrap();
+    assert!(preview.needs_validation());
+    let check = tempfile::tempdir().unwrap();
+    preview.checkout(root, check.path()).unwrap();
+    assert_eq!(git(&w, &["rev-parse", "HEAD"]).unwrap(), original);
+    assert_eq!(
+        std::fs::read_to_string(check.path().join("CHANGELOG.md")).unwrap(),
+        "supervisor\nworker\nold\n"
+    );
+    let binding = preview.install(root, &t, "main").unwrap();
+    assert_eq!(git(root, &["rev-parse", "HEAD"]).unwrap(), repair);
+    assert_eq!(git(&w, &["rev-parse", "HEAD^1"]).unwrap(), original);
+    assert_eq!(git(&w, &["rev-parse", "HEAD^2"]).unwrap(), repair);
+    assert_eq!(git(&w, &["show", ":pending.txt"]).unwrap(), "staged");
+    assert_eq!(
+        std::fs::read_to_string(w.join("pending.txt")).unwrap(),
+        "unfinished"
+    );
+    assert_eq!(
+        git(&w, &["show", "HEAD:source.txt"]).unwrap(),
+        "supervisor\ntwo\nthree\nfour\nfive\nsix\nworker"
+    );
+    binding.verify_worker(&w).unwrap();
+    assert!(binding.verify_files(&w, "HEAD").is_err());
+    // Crash window: the registry has not received the binding yet.
+    let interrupted = Published::preview(root, &mut t, "main", &repair, &paths, None)
+        .await
+        .unwrap();
+    assert_eq!(interrupted.binding(), &binding);
+    t.ensure_runtime().extra.insert(
+        CANDIDATE_KEY.into(),
+        serde_json::to_value(&binding).unwrap(),
+    );
+    let replay = Published::preview(root, &mut t, "main", &repair, &paths, None)
+        .await
+        .unwrap();
+    assert!(!replay.needs_validation());
+    assert_eq!(replay.install(root, &t, "main").unwrap(), binding);
+    std::fs::write(w.join("source.txt"), "drift").unwrap();
+    assert!(binding.verify_worker(&w).is_err());
+    assert!(
+        Published::preview(root, &mut t, "main", &repair, &paths, None)
+            .await
+            .is_err()
+    );
+    git(&w, &["add", "source.txt"]).unwrap();
+    git(
+        &w,
+        &["restore", "--source=HEAD", "--worktree", "source.txt"],
+    )
+    .unwrap();
+    assert!(binding.verify_worker(&w).is_err());
+}
+
+#[tokio::test]
+async fn published_repair_refuses_unresolved_conflicts_and_late_edits() {
+    let (tmp, mut t, repair, paths) = published_fixture();
+    let root = tmp.path();
+    let w = std::path::PathBuf::from(t.worktree_path().unwrap());
+    let original = git(&w, &["rev-parse", "HEAD"]).unwrap();
+    assert!(
+        Published::preview(root, &mut t, "main", &repair, &paths, None)
+            .await
+            .is_err()
+    );
+    let preview = Published::preview(root, &mut t, "main", &repair, &paths, Some(&CombineLog))
+        .await
+        .unwrap();
+    std::fs::write(w.join("pending.txt"), "late edit").unwrap();
+    assert!(preview.install(root, &t, "main").is_err());
+    assert_eq!(git(&w, &["rev-parse", "HEAD"]).unwrap(), original);
+    assert_eq!(
+        std::fs::read_to_string(w.join("pending.txt")).unwrap(),
+        "late edit"
+    );
+}
+
+#[tokio::test]
+async fn published_clean_merge_checks_staged_and_unstaged_edits_to_the_same_path() {
+    let (tmp, mut task) = fixture();
+    let root = tmp.path();
+    let worker = std::path::PathBuf::from(task.worktree_path().unwrap());
+    let file = worker.join("source.txt");
+    let original = std::fs::read_to_string(&file).unwrap();
+    let staged = original.replace("six", "staged");
+    let dirty = staged.replace("seven", "unfinished");
+    std::fs::write(&file, &staged).unwrap();
+    git(&worker, &["add", "source.txt"]).unwrap();
+    std::fs::write(&file, &dirty).unwrap();
+    std::fs::write(
+        root.join("source.txt"),
+        original.replace("one", "published"),
+    )
+    .unwrap();
+    git(root, &["commit", "-qam", "prerequisite"]).unwrap();
+    let candidate = crate::git::head_commit(root).unwrap();
+    let paths = ["source.txt".to_string()];
+    let preview = Published::preview(root, &mut task, "main", &candidate, &paths, None)
+        .await
+        .unwrap();
+    assert!(preview.needs_validation());
+    let binding = preview.install(root, &task, "main").unwrap();
+    binding.verify_worker(&worker).unwrap();
+    assert_eq!(
+        git(&worker, &["show", ":source.txt"]).unwrap(),
+        staged.replace("one", "published").trim()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        dirty.replace("one", "published")
+    );
+}
+
+#[tokio::test]
+async fn published_resolution_cannot_take_one_side_or_follow_a_moving_reference() {
+    struct TakeReference;
+    #[async_trait::async_trait]
+    impl ConflictResolver for TakeReference {
+        fn require_combined_resolution(&self) -> bool {
+            true
+        }
+        async fn resolve(&self, dest: &Path, _: &str, _: &[String]) -> Result<()> {
+            std::fs::write(dest.join("CHANGELOG.md"), "supervisor\nold\n").unwrap();
+            Ok(())
+        }
+    }
+    let (tmp, mut task, candidate, paths) = published_fixture();
+    let root = tmp.path();
+    let worker = std::path::PathBuf::from(task.worktree_path().unwrap());
+    let head = crate::git::head_commit(&worker).unwrap();
+    assert!(Published::preview(
+        root,
+        &mut task,
+        "main",
+        &candidate,
+        &paths,
+        Some(&TakeReference)
+    )
+    .await
+    .is_err());
+    let preview = Published::preview(
+        root,
+        &mut task,
+        "main",
+        &candidate,
+        &paths,
+        Some(&CombineLog),
+    )
+    .await
+    .unwrap();
+    git(root, &["commit", "--allow-empty", "-qm", "reference moved"]).unwrap();
+    assert!(preview.install(root, &task, "main").is_err());
+    assert_eq!(crate::git::head_commit(&worker).unwrap(), head);
+    assert_eq!(
+        git(&worker, &["show", ":CHANGELOG.md"]).unwrap(),
+        "worker\nold"
+    );
+}

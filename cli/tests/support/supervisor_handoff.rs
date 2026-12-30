@@ -635,3 +635,108 @@ fn scoped_merge_retry_after_technical_failure_preserves_the_source_round() {
     assert_eq!(git_out(&worker, &["rev-parse", "HEAD"]), worker_head);
     assert_eq!(git_out(root, &["show", "HEAD:defect.txt"]), "broken");
 }
+
+/// Introduce overlap during approval, after the source candidate was checked.
+/// Its exact commit must remain the only delivery on master.
+fn joint_repair(accept: bool) {
+    use macc_core::coordinator::decisions as dm;
+    let tmp = fixture(false);
+    let root = tmp.path();
+    edit_config(root,"    reference_branch: master","    reference_branch: master\n    prd_file: prd.json\n    decisions:\n      enabled: true\n      human_question_min_risk: low");
+    edit_config(
+        root,
+        "    tool: fake",
+        "    tool: fake\n    auto_restart: false\n    max_repair_rounds: 1",
+    );
+    edit_config(
+        root,
+        "test $(cat defect.txt) = fixed",
+        "grep -qx fixed defect.txt",
+    );
+    std::fs::write(
+        root.join("prd.json"),
+        r#"{"tasks":[{"id":"ROOT","title":"Repair prerequisite","dependencies":[]}]}"#,
+    )
+    .unwrap();
+    git(root, &["commit", "-am", "Bind task plan"]);
+    let script = root.join(".macc/fake-agent.sh");
+    let agent=std::fs::read_to_string(&script).unwrap().replace("case \"$1\" in",r#"case "$1" in
+ *"Resolve only the merge conflicts"*) grep -q '^<<<<<<<' defect.txt; printf 'fixed\nworker\n' > defect.txt ;;
+ *"Independently verify the combined"*) grep -qx worker defect.txt; grep -qx fixed defect.txt; printf '%s' '{"candidate_verdict":"VERDICT","explanation":"checked both changes"}' > .macc/supervisor-verification.json ;;"#)
+    .replace("VERDICT",if accept {"verified"}else{"defective"});
+    std::fs::write(script, agent).unwrap();
+    let worker = attach_worker(root);
+    let _supervisor = start(root);
+    let waiting = settled(root, "awaiting_approval");
+    let commit = waiting["intervention"]["commit"].as_str().unwrap();
+    let (mut store, plan) = dm::active_plan(root).unwrap();
+    let policy = dm::policy(root).unwrap();
+    let d = store
+        .decisions(&plan.id)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.request.idempotency_key.contains(commit))
+        .unwrap();
+    std::fs::write(worker.join("defect.txt"), "worker\n").unwrap();
+    git(&worker, &["commit", "-am", "Retained task changes"]);
+    let old = git_out(&worker, &["rev-parse", "HEAD"]);
+    store
+        .answer_structured(
+            &d.id,
+            d.version,
+            "Publish this verified version",
+            Some(format!("publish-{commit}")),
+            "Operator",
+            false,
+            &policy,
+        )
+        .unwrap();
+    let result = settled(
+        root,
+        if accept {
+            "repair_integrated"
+        } else {
+            "resume_pending"
+        },
+    );
+    assert_eq!(git_out(root, &["rev-parse", "HEAD"]), commit);
+    assert_eq!(git_out(root, &["show", "HEAD:defect.txt"]), "fixed");
+    assert!(worker.join("pending.txt").exists());
+    if !accept {
+        assert!(result["intervention"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("checked both changes"));
+        assert_eq!(git_out(&worker, &["rev-parse", "HEAD"]), old);
+        assert_eq!(
+            std::fs::read_to_string(worker.join("defect.txt")).unwrap(),
+            "worker\n"
+        );
+        return;
+    }
+    assert_eq!(git_out(&worker, &["rev-parse", "HEAD^1"]), old);
+    assert_eq!(
+        git_out(&worker, &["show", "HEAD:defect.txt"]),
+        "fixed\nworker"
+    );
+    let (ctx, _) = store
+        .issue(&plan, "ROOT", "joint", "dev", &worker, &policy)
+        .unwrap();
+    assert!(ctx.repair.as_ref().unwrap().integrated.is_some());
+    store
+        .issued(&plan.id, "joint", "dev", &ctx.render(), &policy)
+        .unwrap();
+    store
+        .acknowledge_repair_start(&plan.id, "joint", "dev", &ctx.context_digest)
+        .unwrap();
+}
+
+#[test]
+fn published_conflict_is_verified_and_acknowledged_on_the_original_worker() {
+    joint_repair(true);
+}
+
+#[test]
+fn rejected_combination_preserves_the_original_worker_and_publication() {
+    joint_repair(false);
+}

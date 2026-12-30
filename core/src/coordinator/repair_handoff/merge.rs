@@ -5,6 +5,10 @@ use std::path::Component;
 
 #[async_trait::async_trait]
 pub trait ConflictResolver: Sync {
+    fn require_combined_resolution(&self) -> bool {
+        false
+    }
+
     async fn resolve(&self, checkout: &Path, stage: &str, conflicts: &[String]) -> Result<()>;
 }
 
@@ -161,6 +165,13 @@ pub(super) async fn combine(
                 file.to_str().ok_or_else(fail)?,
             ],
         )?;
+        if resolver.require_combined_resolution() {
+            for side in [left, right] {
+                if git(path, &["rev-parse", "--verify", &format!("{side}:{name}")])? == blob {
+                    return Err(fail());
+                }
+            }
+        }
         run(&["update-index", "--cacheinfo", &mode, &blob, name])?;
     }
     let resolved = run(&["write-tree"])?;

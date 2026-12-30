@@ -655,7 +655,7 @@ async fn deliver(
         "Checking verified files and reconciling retained workers",
     )?;
     progress.policy.ensure_not_stopped(paths)?;
-    let handoff = (|| -> Result<()> {
+    let handoff = async {
         if !candidate.decisions.is_empty() {
             macc_core::coordinator::decisions::Store::open(&paths.root)?.complete_source_repairs(
                 &candidate.decisions,
@@ -664,8 +664,9 @@ async fn deliver(
                 &candidate.proof,
             )?;
         }
-        super::task_requeue::resume_published(paths, canonical, &candidate)
-    })();
+        super::task_requeue::resume_published(paths, canonical, &candidate, progress, report).await
+    }
+    .await;
     if let Err(e) = handoff {
         report.status = "resume_pending".into();
         report.detail = e.to_string();
