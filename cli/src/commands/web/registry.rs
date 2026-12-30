@@ -117,6 +117,7 @@ pub(super) async fn apply_action(
             "run-testing" => Action::Testing,
             "run-review" => Action::Review {
                 limit: cfg.and_then(|c| c.max_review_cycles),
+                testing_enabled: cfg.is_some_and(|c| c.phases.testing.enabled),
             },
             other => {
                 return Err(ApiError::validation(format!(
@@ -136,14 +137,6 @@ pub(super) async fn apply_action(
                     .find_task(&task_id)
                     .ok_or_else(|| not_found_task(&task_id))?,
             )?,
-        };
-        let _phase_guard = if matches!(command, Action::Review { .. }) {
-            Some(
-                macc_core::coordinator::control_plane::acquire_phase_driver(&state.paths.root)
-                    .map_err(|error| ApiError::conflict(error.to_string(), None))?,
-            )
-        } else {
-            None
         };
         let updated = operator::edit_task(&reader, &task_id, &expected, command).map_err(
             |error| match error {

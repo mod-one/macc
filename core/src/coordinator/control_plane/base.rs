@@ -606,7 +606,7 @@ fn check_and_emit_skipped_phases(
     let task_id = task.id.clone();
     let runtime = task.ensure_runtime();
 
-    if !phases.testing.enabled {
+    if !phases.testing.enabled && !runtime.test_requested() {
         let already_emitted = runtime
             .extra
             .get("test_skipped_emitted")
@@ -628,7 +628,7 @@ fn check_and_emit_skipped_phases(
         }
     }
 
-    if !phases.review.enabled {
+    if !phases.review.enabled && !runtime.extra.contains_key("review_refresh_required") {
         let already_emitted = runtime
             .extra
             .get("review_skipped_emitted")
@@ -811,6 +811,13 @@ async fn advance_owned(
     let mut skipped_phases_changed = false;
     for task in &mut registry_typed.tasks {
         use crate::coordinator::WorkflowState;
+        if let Some(mode) = task.unverified_web_phase() {
+            coordinator_engine::block_unapplicable_phase_outcome(
+                task, mode, "idle phase has no execution result. Inspect the retained assignment before recovery", &now,
+            );
+            skipped_phases_changed = true;
+            continue;
+        }
         if crate::coordinator::review_budget::reconsider(task, max_review_cycles, &now) {
             skipped_phases_changed = true;
         }

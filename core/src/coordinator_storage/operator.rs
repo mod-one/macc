@@ -28,7 +28,10 @@ pub enum Action {
     Reassign(String),
     Abandon,
     Testing,
-    Review { limit: Option<usize> },
+    Review {
+        limit: Option<usize>,
+        testing_enabled: bool,
+    },
 }
 
 impl Action {
@@ -86,42 +89,85 @@ impl Action {
                 task.updated_at = Some(now.into());
                 return Ok(());
             }
-            Self::Review { limit } => {
-                review_budget::ensure_review_available(task, limit)
-                    .map_err(|e| conflict(e.to_string()))?;
-                task.set_workflow_state(WorkflowState::Reviewing);
+            Self::Testing | Self::Review { .. } => {
+                self.request_phase(task)?;
+                task.updated_at = Some(now.into());
+                return Ok(());
+            }
+        }
+        task.touch_state_changed(now);
+        task.clear_assignment();
+        let runtime = task.ensure_runtime();
+        runtime.set_status(RuntimeStatus::Idle);
+        runtime.pid = None;
+        runtime.current_phase = None;
+        runtime.last_error = None;
+        runtime.clear_last_error_details();
+        runtime.last_heartbeat = None;
+        runtime.clear_attempt_start();
+        runtime.attempt = None;
+        runtime.completion_kind = None;
+        runtime.merge_result_pending = Some(false);
+        runtime.merge_result_file = None;
+        runtime.merge_worker_pid = None;
+        runtime.merge_result_started_at = None;
+        runtime.delayed_until = None;
+        Ok(())
+    }
+
+    // A request is not a phase result. The driver owns the launch, budget
+    // reservation, and transition after the matching worker returns.
+    fn request_phase(self, task: &mut Task) -> Result<()> {
+        let rt = &task.task_runtime;
+        let completed = (task.workflow_state(), rt.current_phase.as_deref());
+        let candidate = matches!(
+            completed,
+            (Some(WorkflowState::InProgress), Some("dev" | "fix"))
+        );
+        let tested = matches!(completed, (Some(WorkflowState::Testing), Some("test")));
+        if let Self::Review { limit, .. } = self {
+            review_budget::ensure_review_available(task, limit)
+                .map_err(|e| conflict(e.to_string()))?;
+        }
+        if rt.status() != RuntimeStatus::PhaseDone
+            || rt.last_error_code.is_some()
+            || rt.last_error.is_some()
+            || rt.last_error_message.is_some()
+            || !rt.unmet_preconditions.is_empty()
+            || rt.merge_result_pending == Some(true)
+            || rt.reserved_review_attempts() > 0
+            || rt.correction_pending()
+            || rt.test_requested()
+            || rt.extra.contains_key("decision_wait")
+            || rt.extra.contains_key("compliance_correction_pending")
+            || rt.completion_kind.as_deref() == Some("error_with_changes")
+            || task.blocked_on_external.is_some() && !task.external_block_is_cleared()
+            || [task.branch(), task.worktree_path(), rt.claim_id.as_deref()]
+                .iter()
+                .any(|v| v.is_none_or(|s| s.trim().is_empty()))
+        {
+            return Err(conflict(format!(
+                "Task {} needs an assigned, completed phase with no pending work or holds. Resolve the current failure or correction first.", task.id
+            )));
+        }
+        match self {
+            Self::Testing if candidate => task.task_runtime.request_test(),
+            Self::Review {
+                testing_enabled, ..
+            } if (tested || (candidate && !testing_enabled))
+                && !rt.extra.contains_key("review_refresh_required") =>
+            {
                 task.task_runtime.extra.insert(
                     "review_refresh_required".into(),
                     serde_json::json!("Operator requested review"),
                 );
             }
-            Self::Testing => task.set_workflow_state(WorkflowState::Testing),
-        }
-        task.touch_state_changed(now);
-        let phase = match task.workflow_state() {
-            Some(WorkflowState::Testing) => Some("test"),
-            Some(WorkflowState::Reviewing) => Some("review"),
             _ => {
-                task.clear_assignment();
-                None
+                return Err(conflict(format!(
+                    "Task {} cannot run that phase from {}. Complete the preceding phases first.",
+                    task.id, task.state
+                )))
             }
-        };
-        let runtime = task.ensure_runtime();
-        runtime.set_status(RuntimeStatus::Idle);
-        runtime.pid = None;
-        runtime.current_phase = phase.map(str::to_owned);
-        runtime.last_error = None;
-        runtime.clear_last_error_details();
-        runtime.last_heartbeat = None;
-        runtime.clear_attempt_start();
-        if phase.is_none() {
-            runtime.attempt = None;
-            runtime.completion_kind = None;
-            runtime.merge_result_pending = Some(false);
-            runtime.merge_result_file = None;
-            runtime.merge_worker_pid = None;
-            runtime.merge_result_started_at = None;
-            runtime.delayed_until = None;
         }
         Ok(())
     }
@@ -134,6 +180,17 @@ pub fn edit_task(
     expected: &str,
     action: Action,
 ) -> Result<Task> {
+    let phase = matches!(action, Action::Testing | Action::Review { .. });
+    let _driver = if phase {
+        let guard = crate::coordinator::control_plane::acquire_phase_driver(&reader.root)
+            .map_err(|e| conflict(e.to_string()))?;
+        if let Some(wait) = crate::coordinator::decisions::pending_for_task(&reader.root, id)? {
+            return Err(conflict(wait.reason()));
+        }
+        Some(guard)
+    } else {
+        None
+    };
     edit_registry_at(reader.sqlite.paths.clone(), reader.mode, |registry| {
         let index = registry
             .tasks
@@ -152,12 +209,22 @@ pub fn edit_task(
                 "Task {id} changed. Refresh the task and review the current state before retrying."
             )));
         }
-        if matches!(action, Action::Testing | Action::Review { .. }) {
-            if let Some((resource, lock)) = registry.conflicting_locks(task).next() {
-                return Err(conflict(lock.describe(resource)));
-            }
-        }
         let now = chrono::Utc::now().to_rfc3339();
+        if phase {
+            let satisfied = task_selector::effective_dependency_ids(
+                registry,
+                registry.external_merged_task_ids.iter(),
+            );
+            if task.dependencies.iter().any(|id| !satisfied.contains(id))
+                || crate::coordinator::rate_limit::is_task_delayed(task, &now)
+            {
+                return Err(conflict(format!(
+                    "Task {id} is delayed or waiting for dependencies"
+                )));
+            }
+            worker_activity::ensure_available(&reader.root, registry, task)
+                .map_err(|e| conflict(e.to_string()))?;
+        }
         action.apply(&mut registry.tasks[index], &now)?;
         reconcile(registry, id, &now)?;
         Ok(registry.tasks[index].clone())

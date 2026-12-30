@@ -143,7 +143,18 @@ impl PhaseJob {
     }
 
     pub fn matches_task(&self, task: &Task) -> bool {
-        self.task.state == task.state && self.task.same_phase_assignment(task)
+        use crate::coordinator::model::TaskRuntime;
+        let launch = &self.task.task_runtime;
+        let current = &task.task_runtime;
+        self.task.state == task.state
+            && self.task.same_phase_assignment(task)
+            && launch.attempt == current.attempt
+            && launch.run_id == current.run_id
+            && launch.coordinator_epoch == current.coordinator_epoch
+            && launch.current_phase == current.current_phase
+            && launch.phase_started_at == current.phase_started_at
+            && launch.extra.get(TaskRuntime::TEST_REQUEST)
+                == current.extra.get(TaskRuntime::TEST_REQUEST)
     }
 
     pub fn needs_context_refresh(&self) -> bool {
@@ -232,6 +243,30 @@ mod tests {
 
     fn task() -> Task {
         serde_json::from_value(serde_json::json!({"id":"REVIEW", "state":"testing"})).unwrap()
+    }
+
+    #[tokio::test]
+    async fn phase_result_belongs_to_one_launch_and_operator_request() {
+        let mut launch = task();
+        launch.state = "in_progress".into();
+        launch.task_runtime.request_test();
+        launch
+            .task_runtime
+            .start_phase("test", "2026-12-29T10:00:00Z");
+        let (mut job, release) = slow_job(launch.clone());
+        release.send(()).unwrap();
+        job.wait().await;
+        assert!(job.matches_task(&launch));
+        let mut replaced = launch.clone();
+        replaced.task_runtime.request_test();
+        assert!(!job.matches_task(&replaced));
+        let mut restarted = launch.clone();
+        restarted
+            .task_runtime
+            .start_phase("test", "2026-12-29T10:00:02Z");
+        assert!(!job.matches_task(&restarted));
+        launch.task_runtime.claim_id = Some("replacement".into());
+        assert!(!job.matches_task(&launch));
     }
 
     #[tokio::test]

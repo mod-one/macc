@@ -1063,21 +1063,23 @@ Response 200: updated `ApiRegistryTask` object.
 
 ### POST `/api/v1/registry/tasks/{id}/run-testing`
 
-Purpose: force/manually trigger the testing phase for a task.
-
-Path parameters:
-- `id` (string, required): registry task ID
-
-Response 200: updated `ApiRegistryTask` object.
+Request one native test for an assigned `in_progress` task after a completed
+`dev` or `fix` phase. The request remains pending even when automatic testing
+is off. Only a successful test result for that launch advances the task to
+`testing`. A failed test blocks the task and records the failure.
 
 ### POST `/api/v1/registry/tasks/{id}/run-review`
 
-Purpose: force/manually trigger the review phase for a task.
+Request native review after a successful test, or after completed development
+or correction when testing is disabled. The coordinator enforces
+`max_review_cycles` at dispatch. A manual request grants no extra review slot.
 
-Path parameters:
-- `id` (string, required): registry task ID
-
-Response 200: updated `ApiRegistryTask` object.
+Both requests take the registry task ID in the path and accept an optional
+`expectedRevision` in the JSON body. HTTP 200 returns the updated
+`ApiRegistryTask` with its previous workflow state. A running coordinator
+picks up the request on its next advance. HTTP 409 indicates a stale revision,
+a busy phase driver, or an ineligible task. Neither request clears failures,
+bypasses pending corrections, or reopens held, active or terminal tasks.
 
 ---
 

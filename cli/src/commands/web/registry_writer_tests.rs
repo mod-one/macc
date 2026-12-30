@@ -55,7 +55,7 @@ fn fixture() -> (tempfile::TempDir, Router, SqliteStorage) {
     (dir, build_web_router(state), store)
 }
 
-async fn post(app: Router, path: &str, body: Value) -> (StatusCode, Value) {
+pub(super) async fn post(app: Router, path: &str, body: Value) -> (StatusCode, Value) {
     let response = app
         .oneshot(
             Request::builder()
@@ -247,10 +247,20 @@ async fn configured_json_writer_serializes_edits_and_rejects_stale_publication()
 
 #[tokio::test]
 async fn phase_actions_revalidate_the_assignment_and_resource_owner() {
-    let (_dir, app, store) = fixture();
+    let (dir, app, store) = fixture();
     let mut snapshot = store.load_snapshot().unwrap();
     let task = snapshot.registry.find_task_mut("A").unwrap();
     task.exclusive_resources = vec!["device".into()];
+    task.state = "in_progress".into();
+    task.task_runtime.set_status(RuntimeStatus::PhaseDone);
+    task.task_runtime.current_phase = Some("dev".into());
+    task.task_runtime.last_error_code = None;
+    task.task_runtime.claim_id = Some("original".into());
+    task.worktree = Some(TaskWorktree {
+        worktree_path: Some(dir.path().display().to_string()),
+        branch: Some("candidate".into()),
+        ..Default::default()
+    });
     store.save_snapshot(&snapshot).unwrap();
     let get = app
         .clone()
@@ -278,8 +288,9 @@ async fn phase_actions_revalidate_the_assignment_and_resource_owner() {
         let response = post(app.clone(), path, body.clone()).await;
         assert_eq!(response.0, StatusCode::CONFLICT, "{path} {}", response.1);
     }
-    let started = post(app, "A/run-testing", json!({})).await;
-    assert_eq!(started.0, StatusCode::OK, "{}", started.1);
+    let requested = post(app, "A/run-testing", json!({})).await;
+    assert_eq!(requested.0, StatusCode::OK, "{}", requested.1);
+    assert_eq!(requested.1["state"], "in_progress");
     let after = store.load_snapshot().unwrap();
     assert_eq!(after.registry.resource_locks["device"].task_id, "D");
     assert_eq!(

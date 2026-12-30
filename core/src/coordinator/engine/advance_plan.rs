@@ -1,6 +1,52 @@
 //! Plan validation, review/correction cycles and delivery without skipping a requested fix.
 use super::fsm::{AdvancePlan, PhaseTransition};
-use crate::coordinator::WorkflowState;
+use crate::coordinator::{
+    model::{Task, TaskRuntime},
+    WorkflowState,
+};
+
+impl TaskRuntime {
+    pub(crate) const TEST_REQUEST: &'static str = "operator_test_required";
+
+    pub(crate) fn request_test(&mut self) {
+        self.extra.insert(
+            Self::TEST_REQUEST.into(),
+            serde_json::json!(uuid::Uuid::new_v4()),
+        );
+    }
+
+    pub(crate) fn test_requested(&self) -> bool {
+        self.extra.contains_key(Self::TEST_REQUEST)
+    }
+}
+
+impl Task {
+    // Older Web actions wrote the destination state and reset the runtime to
+    // idle before any job ran. Never infer a successful phase from this pair.
+    pub(crate) fn unverified_web_phase(&self) -> Option<&'static str> {
+        if self.task_runtime.status.as_deref() != Some("idle")
+            || self.task_runtime.phase_started_at.is_some()
+        {
+            return None;
+        }
+        match (
+            self.workflow_state(),
+            self.task_runtime.current_phase.as_deref(),
+        ) {
+            (Some(WorkflowState::Testing), Some("test")) => Some("test"),
+            (Some(WorkflowState::Reviewing), Some("review")) => Some("review"),
+            _ => None,
+        }
+    }
+}
+
+fn run_test() -> AdvancePlan {
+    AdvancePlan::RunPhase(PhaseTransition {
+        mode: "test",
+        next_state: WorkflowState::Testing,
+        runtime_phase: "test",
+    })
+}
 
 /// Resolve every source of a review request before testing the shared limit.
 pub(crate) fn plan_task(
@@ -12,6 +58,13 @@ pub(crate) fn plan_task(
     let Some(state) = task.workflow_state() else {
         return AdvancePlan::Noop;
     };
+    if task.unverified_web_phase().is_some() {
+        return AdvancePlan::Noop;
+    }
+    // A one-shot test is required even if automatic testing is off at restart.
+    if state == WorkflowState::InProgress && task.task_runtime.test_requested() {
+        return run_test();
+    }
     // The single automatic conflict-resolution phase is not a review
     // correction: it never depends on the review budget.
     if state == WorkflowState::ChangesRequested
@@ -75,11 +128,7 @@ pub fn plan_advance(
     match state {
         WorkflowState::InProgress => {
             if phases.testing.enabled {
-                AdvancePlan::RunPhase(PhaseTransition {
-                    mode: "test",
-                    next_state: WorkflowState::Testing,
-                    runtime_phase: "test",
-                })
+                run_test()
             } else if review_available {
                 AdvancePlan::RunPhase(PhaseTransition {
                     mode: "review",

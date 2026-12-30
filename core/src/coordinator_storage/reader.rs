@@ -3,6 +3,7 @@ use super::*;
 use crate::{config::CoordinatorConfig, coordinator::types::CoordinatorEnvConfig};
 
 pub struct CoordinatorReader {
+    pub(super) root: PathBuf,
     pub(crate) sqlite: SqliteStorage,
     pub(crate) mode: CoordinatorStorageMode,
     fallback: bool,
@@ -36,6 +37,7 @@ impl CoordinatorReader {
             storage.registry_json_path = paths.root.join(file);
         }
         Ok(Self {
+            root: paths.root.clone(),
             sqlite: SqliteStorage::read_only(storage),
             mode: crate::coordinator::engine::resolve_storage_mode(env, cfg)?,
             fallback: env

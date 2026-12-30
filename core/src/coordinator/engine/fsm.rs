@@ -332,7 +332,9 @@ fn transition_workflow_state(
         }
 
         // --- Failure transitions ---
-        (WorkflowState::InProgress, WorkflowEvent::PhaseFailed("dev")) => WorkflowState::Blocked,
+        (WorkflowState::InProgress, WorkflowEvent::PhaseFailed("dev" | "test")) => {
+            WorkflowState::Blocked
+        }
         (WorkflowState::InProgress, WorkflowEvent::PhaseFailed("review")) => WorkflowState::Blocked,
         (WorkflowState::Testing, WorkflowEvent::PhaseFailed("test")) => WorkflowState::InProgress,
         (WorkflowState::Reviewing, WorkflowEvent::PhaseFailed("review")) => WorkflowState::Blocked,
@@ -526,7 +528,12 @@ pub fn apply_phase_outcome_in_registry(
 /// Error code for a phase outcome the FSM could not apply.
 pub const E910_PHASE_OUTCOME_UNAPPLICABLE: &str = "E910";
 
-fn block_unapplicable_phase_outcome(task: &mut Task, mode: &str, message: &str, now: &str) {
+pub(crate) fn block_unapplicable_phase_outcome(
+    task: &mut Task,
+    mode: &str,
+    message: &str,
+    now: &str,
+) {
     let from = task.state.clone();
     let detail = format!(
         "The {mode} phase result of {} could not be applied from state '{from}' ({message}). The task is blocked with its worktree and commits kept; inspect it, then run `macc coordinator unblock-task --task {} --evidence \"<evidence>\"` to resume.",
@@ -836,6 +843,11 @@ pub(crate) fn apply_phase_success_typed(
     super::phase_failure::clear(runtime);
     runtime.set_status(RuntimeStatus::PhaseDone);
     runtime.current_phase = Some(transition.runtime_phase.to_string());
+    if transition.mode == "test" {
+        runtime
+            .extra
+            .remove(crate::coordinator::model::TaskRuntime::TEST_REQUEST);
+    }
     if transition.mode == "fix" {
         runtime.extra.remove("review_objections");
         if runtime

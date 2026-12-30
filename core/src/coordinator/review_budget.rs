@@ -116,6 +116,12 @@ impl TaskRuntime {
         }
     }
 
+    pub(crate) fn correction_pending(&self) -> bool {
+        self.review_usage
+            .as_ref()
+            .is_some_and(|u| u.state == ReviewState::ChangesRequested)
+    }
+
     pub(crate) fn review_needs_verdict(&self) -> bool {
         self.review_usage
             .as_ref()
