@@ -1396,6 +1396,7 @@ impl SqliteStorage {
             )
             .map_err(sql_err)?;
         let mut task = parse_task_payload(&change.task_id, &task_raw)?;
+        task.require_released()?;
 
         task.state = change.new_state.clone();
         task.updated_at = Some(change.now.clone());

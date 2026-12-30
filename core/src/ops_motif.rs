@@ -1124,7 +1124,7 @@ pub fn get_failure_summary(
         "inspect files and resolve conflicts manually".to_string()
     };
 
-    Ok(FailureSummary {
+    let mut summary = FailureSummary {
         task_id: task_id.to_string(),
         normalized_cause,
         error_code,
@@ -1144,7 +1144,16 @@ pub fn get_failure_summary(
             "Abandon".to_string(),
         ],
         evidence_refs: vec![],
-    })
+    };
+    if task.manual_review_held() {
+        summary.retryable = false;
+        summary.user_action_required = true;
+        summary.last_safe_state = "Blocked for manual review".into();
+        summary.affected_worktree = task.worktree_path().map(str::to_owned);
+        summary.recommended_action = task.review_instructions();
+        summary.guarded_actions = vec!["Inspect diff".into(), "Release after review".into()];
+    }
+    Ok(summary)
 }
 
 pub fn apply_preset_to_config(config: &mut CanonicalConfig, preset_name: &str) -> Result<()> {

@@ -5382,7 +5382,7 @@ fi
         );
 
         std::fs::write(&registry_path, serde_json::to_string(&registry).unwrap()).unwrap();
-        approve(&["Preserve work and mark task AUTH-014 as changes_requested [y/N]? "]);
+        approve(&["Preserve work and hold task AUTH-014 for manual review [y/N]? "]);
         run_with_engine(
             Cli {
                 cwd: temp_base.to_string_lossy().into(),
@@ -5401,7 +5401,8 @@ fi
 
         let registry_content = std::fs::read_to_string(&registry_path).unwrap();
         let registry_after_salvage: TaskRegistry = serde_json::from_str(&registry_content).unwrap();
-        assert_eq!(registry_after_salvage.tasks[0].state, "changes_requested");
+        assert_eq!(registry_after_salvage.tasks[0].state, "blocked");
+        assert!(registry_after_salvage.tasks[0].manual_review_held());
 
         std::fs::write(&registry_path, serde_json::to_string(&registry).unwrap()).unwrap();
         approve(&[

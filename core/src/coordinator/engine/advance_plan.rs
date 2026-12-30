@@ -58,7 +58,7 @@ pub(crate) fn plan_task(
     let Some(state) = task.workflow_state() else {
         return AdvancePlan::Noop;
     };
-    if task.unverified_web_phase().is_some() {
+    if task.manual_review_held() || task.unverified_web_phase().is_some() {
         return AdvancePlan::Noop;
     }
     // A one-shot test is required even if automatic testing is off at restart.

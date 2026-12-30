@@ -50,6 +50,9 @@ pub fn resumable_by_restart(incident: &Incident) -> bool {
 /// A task left between phases (testing, reviewing…) by a stopped engine is
 /// part of the incident too: it is what the restarted run must resume.
 pub fn repair_candidate(task: &Task) -> bool {
+    if task.manual_review_held() {
+        return false;
+    }
     let requeued_owner = task.state == "todo"
         && task.task_runtime.last_error_code.as_deref() == Some("E903")
         && crate::coordinator::phase_diagnostics::decision_wait_id(task).is_some()
@@ -86,6 +89,9 @@ pub fn parked_retained_worktree(task: &Task) -> bool {
 
 /// An explicit PRD prerequisite may be diagnosed for a resume check without becoming repairable.
 pub fn diagnostic_candidate(task: &Task) -> bool {
+    if task.manual_review_held() {
+        return false;
+    }
     repair_candidate(task)
         || (task.state == "blocked"
             && !task.is_human_approval_gate()

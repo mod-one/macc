@@ -23,6 +23,7 @@ pub mod ipc;
 pub mod logs;
 pub mod loop_breaker;
 pub mod managed_command_registry;
+pub mod manual_review;
 pub mod model;
 pub mod model_routing;
 pub mod phase_diagnostics;

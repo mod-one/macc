@@ -530,6 +530,8 @@ pub struct TaskReview {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct TaskRuntime {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_review_hold: Option<super::manual_review::ManualReviewHold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,

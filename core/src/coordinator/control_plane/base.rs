@@ -442,6 +442,11 @@ pub fn sync_registry_from_prd_native(
             continue;
         }
         let before = by_id.remove(&id);
+        if let Some(held) = before.as_ref().filter(|task| task.manual_review_held()) {
+            // Synchronize the latest contract only after the retained work is released.
+            merged.push(held.clone());
+            continue;
+        }
         let mut task = before.clone().unwrap_or_else(|| Task {
             id: id.clone(),
             state: "todo".to_string(),
@@ -528,6 +533,14 @@ pub fn sync_registry_from_prd_native(
         merged.push(task);
     }
 
+    // A PRD edit must not silently orphan a worker under inspection.
+    merged.extend(
+        stored
+            .tasks
+            .iter()
+            .filter(|t| t.manual_review_held() && by_id.contains_key(&t.id))
+            .cloned(),
+    );
     let tasks_changed = registry.tasks != merged;
     registry.tasks = merged;
     crate::prd_queue::sync_dependencies(repo_root, prd_file, &mut registry)?;
@@ -810,6 +823,9 @@ async fn advance_owned(
     let now = now_iso_coordinator();
     let mut skipped_phases_changed = false;
     for task in &mut registry_typed.tasks {
+        if task.manual_review_held() {
+            continue;
+        }
         use crate::coordinator::WorkflowState;
         if let Some(mode) = task.unverified_web_phase() {
             coordinator_engine::block_unapplicable_phase_outcome(

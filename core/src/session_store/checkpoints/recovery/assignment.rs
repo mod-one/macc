@@ -7,7 +7,8 @@ use crate::coordinator::{
 };
 
 pub fn prelaunch_block(task: &Task) -> bool {
-    task.state == "blocked"
+    !task.manual_review_held()
+        && task.state == "blocked"
         && !task.is_human_approval_gate()
         && task.blocked_on_external.is_none()
         && task.task_runtime.current_phase.as_deref() == Some("dev")

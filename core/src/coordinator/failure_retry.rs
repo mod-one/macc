@@ -19,6 +19,7 @@ impl Retry {
     /// Static eligibility for the registry inspector. The writer also checks
     /// the task revision, decision owner and worker activity before applying.
     pub fn plan(task: &Task, limit: Option<usize>) -> Result<Self> {
+        task.require_released()?;
         let rt = &task.task_runtime;
         let refuse =
             |reason: &str| MaccError::Validation(format!("Cannot retry {}: {reason}", task.id));

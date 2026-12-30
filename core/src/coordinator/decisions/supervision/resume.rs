@@ -150,9 +150,9 @@ fn independent_work(
                 .gate
                 .as_ref()
                 .is_some_and(|gate| gate.is_human_approval())
-            && !registry
-                .find_task(&task.id)
-                .is_some_and(|t| t.satisfies_dependants() || t.state == "abandoned")
+            && !registry.find_task(&task.id).is_some_and(|t| {
+                t.manual_review_held() || t.satisfies_dependants() || t.state == "abandoned"
+            })
             && task.dependencies.iter().all(|id| satisfied.contains(id))
         {
             return Ok(true);
@@ -333,6 +333,13 @@ impl Store {
         item.context_digest = None;
         item.worker_started_at = None;
         item.acknowledged_at = None;
+        if task.manual_review_held() {
+            item.status = "blocked".into();
+            item.reason = Some(task.review_instructions());
+            // Only this worker is suspended. Independent roots can launch.
+            item.blocks_launch = false;
+            return Ok(());
+        }
         if task.satisfies_dependants() {
             item.status = "not_required".into();
             item.reason = Some("Task already delivered; plan application did not reopen it".into());

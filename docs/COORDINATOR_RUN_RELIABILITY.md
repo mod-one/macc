@@ -274,8 +274,8 @@ the proposed changes before publishing again.
 
 ## Confirming failure actions
 
-The CLI asks once for `macc failure retry <TASK_ID>` (including `--tool`)
-and `macc failure salvage <TASK_ID>`. It asks twice for
+The CLI asks once for retry (including `--tool`), salvage and release.
+It asks twice for
 `macc failure abandon <TASK_ID>` and `macc failure restore <TASK_ID>`.
 Each prompt requires its own `y` or `yes` answer. A blank line, EOF or any other answer cancels the
 action. Neither a pipe nor Cargo environment variables grant consent.
@@ -284,6 +284,25 @@ These commands have no blanket `--yes` option.
 Only idle blocked tasks are eligible. MACC rechecks the task after the
 operator answers and refuses a changed assignment or failure. A merged task
 cannot be abandoned or retried.
+
+### Holding a failed worker for inspection
+
+`macc failure salvage <TASK_ID>` keeps the task blocked and records a manual
+review hold on the current assignment. The original phase, error, claim,
+branch and review budget are preserved. Sync, restart and advance skip
+recovery for this task. Independent tasks can still run.
+
+1. Read the hold ID and failure with `macc failure show <TASK_ID>`.
+2. Inspect the worktree, including untracked evidence. Use
+   `macc failure inspect-diff <TASK_ID>` for tracked changes.
+3. Run `macc failure release <TASK_ID> --hold <HOLD_ID> --evidence "<review findings>"`
+   and confirm once. MACC records the findings against that hold and checks
+   that the assignment still matches. A stale ID cannot release a newer hold.
+
+Release removes only the manual hold. Normal recovery checks still apply to
+the original failure. The operator review grants no approval or reviewer slot.
+
+### Retrying a failed worker
 
 CLI retry and Web retry/requeue require a failed attempt. A retained phase
 keeps its worker, claim and charged reviews. Changing the tool in Registry

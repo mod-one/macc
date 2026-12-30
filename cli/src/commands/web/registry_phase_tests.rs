@@ -355,3 +355,49 @@ async fn manual_review_respects_busy_driver_and_disabled_automatic_phases() {
 
 #[path = "registry_retry_tests.rs"]
 mod retry;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restored_limit_and_web_actions_cannot_bypass_operator_review() {
+    use macc_core::ops_motif::failure::{apply_failure_action, FailureAction};
+    let mut c = Case::new(1);
+    runner(&c);
+    c.set(|a| {
+        a.state = "blocked".into();
+        let rt = &mut a.task_runtime;
+        rt.set_status(RuntimeStatus::Failed);
+        rt.current_phase = Some("fix".into());
+        rt.review_cycles = Some(2);
+        rt.set_last_error_details("E901", "review_budget", "limit reduced");
+    });
+    let paths = ProjectPaths::from_root(c.dir.path());
+    assert!(apply_failure_action(&paths, "A", FailureAction::Salvage, |_| Ok(true)).unwrap());
+    let held = c.task();
+    let hold = held.task_runtime.manual_review_hold.as_ref().unwrap();
+    c.cfg.max_review_cycles = Some(2);
+    Case::write_config(c.dir.path(), &c.cfg);
+    c.refused().await;
+    for action in ["retry", "requeue", "abandon", "reassign"] {
+        let (status, body) = post(
+            c.app.clone(),
+            &format!("A/{action}"),
+            json!({"kind":action,"tool":"other"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{action}: {body}");
+    }
+    c.advance(&mut CoordinatorRunState::new()).await;
+    assert_eq!(c.task(), held);
+    assert!(!paths.root.join(".macc/invocations").exists());
+    let release = FailureAction::Release {
+        hold: &hold.id,
+        evidence: "inspected the candidate",
+    };
+    assert!(apply_failure_action(&paths, "A", release, |_| Ok(true)).unwrap());
+    execute(&c, "fix").await;
+    assert_eq!(c.task().task_runtime.review_cycles, Some(2));
+    assert_eq!(
+        fs::read_to_string(paths.root.join(".macc/invocations")).unwrap(),
+        "fix\n"
+    );
+}

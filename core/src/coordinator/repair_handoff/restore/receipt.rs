@@ -116,6 +116,7 @@ pub(super) fn resolve(paths: &ProjectPaths, id: &str, check_resources: bool) -> 
             .ok_or_else(|| roles::conflict("Task has no assigned worktree"))?,
     );
     if task.workflow_state() != Some(WorkflowState::Blocked)
+        || task.manual_review_held()
         || !worker_activity::idle(task)
         || !path.is_absolute()
         || !roles::performer(root, path)

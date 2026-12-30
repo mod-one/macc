@@ -13,6 +13,7 @@ use crate::{MaccError, ProjectPaths, Result};
 pub enum FailureAction<'a> {
     Retry { tool: Option<&'a str> },
     Salvage,
+    Release { hold: &'a str, evidence: &'a str },
     Abandon,
 }
 
@@ -21,6 +22,7 @@ impl FailureAction<'_> {
         match self {
             Self::Retry { .. } => "retry",
             Self::Salvage => "salvage",
+            Self::Release { .. } => "release",
             Self::Abandon => "abandon",
         }
     }
@@ -48,6 +50,10 @@ impl FailureAction<'_> {
                 task.state
             )));
         }
+        match self {
+            Self::Release { hold, evidence } => task.check_release(hold, evidence)?,
+            _ => task.require_released()?,
+        }
         let retry = if let Self::Retry { .. } = self {
             Some(Retry::checked(&paths.root, registry, task, limit)?)
         } else {
@@ -66,10 +72,10 @@ impl FailureAction<'_> {
     ) -> Result<()> {
         match self {
             Self::Salvage => {
-                task.set_workflow_state(WorkflowState::ChangesRequested);
-                task.touch_state_changed(now);
+                task.hold_for_review(now);
                 return Ok(());
             }
+            Self::Release { hold, evidence } => return task.release_review(hold, evidence, now),
             Self::Retry { tool } => {
                 if let Some(tool) = tool {
                     task.tool = Some(tool.to_owned());
@@ -118,7 +124,8 @@ pub fn apply_failure_action(
         }
         FailureAction::Retry { tool: Some(tool) } => format!("Requeue task {id} using {tool}"),
         FailureAction::Retry { tool: None } => format!("Requeue task {id}"),
-        FailureAction::Salvage => format!("Preserve work and mark task {id} as changes_requested"),
+        FailureAction::Salvage => format!("Preserve work and hold task {id} for manual review"),
+        FailureAction::Release {hold,..} => format!("Record review and release hold {hold} on task {id}, leaving the original failure blocked"),
         FailureAction::Abandon => format!("Clear the assignment and abandon task {id}"),
     };
     if !confirm(&format!("{prompt} [y/N]? "))? {

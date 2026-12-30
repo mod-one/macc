@@ -287,6 +287,9 @@ pub fn stopped(paths: &ProjectPaths, selected: Option<&str>) -> Result<Option<St
 }
 
 fn retained_checkpoint(task: &crate::coordinator::model::Task) -> bool {
+    if task.manual_review_held() {
+        return false;
+    }
     use crate::coordinator::phase_diagnostics;
     phase_diagnostics::retained_phase_precondition(task)
         && phase_diagnostics::checkpoint_drift(task)

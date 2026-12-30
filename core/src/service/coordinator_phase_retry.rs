@@ -96,6 +96,7 @@ pub fn coordinator_retry_phase<E: crate::engine::Engine + ?Sized>(
         )));
     };
 
+    task.require_released()?;
     if skip {
         return crate::coordinator::state::skip_retained_phase(paths, &state_args, task, &phase);
     }

@@ -59,6 +59,7 @@ pub(super) fn reconcile_task_from(
     published_prd: Option<&super::decisions::PublishedPrd>,
     before_checkout: impl FnOnce(&str) -> Result<()>,
 ) -> Result<String> {
+    task.require_released()?;
     let _locks = super::worktree_roles::retained_locks(root, task)?;
     super::worktree_recovery::recover_reserved(root, task)?;
     reconcile_inner(

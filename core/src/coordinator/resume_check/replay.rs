@@ -323,7 +323,7 @@ fn sweep(
             break;
         };
         let task = &mut registry.tasks[index];
-        if task.state != "blocked" {
+        if task.manual_review_held() || task.state != "blocked" {
             continue;
         }
         if !parked {

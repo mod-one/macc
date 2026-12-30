@@ -44,6 +44,8 @@ impl Action {
         now: &str,
     ) -> Result<()> {
         let task = &mut registry.tasks[index];
+        task.require_released()
+            .map_err(|e| conflict(e.to_string()))?;
         let state = task.workflow_state();
         let status = task.runtime_status();
         if task.is_merged()
@@ -226,6 +228,14 @@ pub(super) fn check_snapshot(current: &serde_json::Value, next: &TaskRegistry) -
     };
     for task in &next.tasks {
         if let Some(expected) = edits.get(&task.id) {
+            if let Some(hold) = expected.get("manual_review_hold").and_then(|v| v.as_str()) {
+                if !task.matches_review_hold(hold) {
+                    return Err(conflict(format!(
+                        "Cannot overwrite the manual review hold on task {}",
+                        task.id
+                    )));
+                }
+            }
             if next.extra.get(EDITS).and_then(|v| v.get(&task.id)) != Some(expected) {
                 return Err(conflict(format!(
                     "Task {} changed during coordinator publication. Reload the registry before retrying.", task.id
@@ -237,13 +247,21 @@ pub(super) fn check_snapshot(current: &serde_json::Value, next: &TaskRegistry) -
 }
 
 pub(crate) fn reconcile(registry: &mut TaskRegistry, id: &str, now: &str) -> Result<()> {
+    let revision = uuid::Uuid::new_v4();
+    let token = match registry
+        .find_task(id)
+        .and_then(|t| t.task_runtime.manual_review_hold.as_ref())
+    {
+        Some(hold) => serde_json::json!({"revision":revision,"manual_review_hold":hold.id}),
+        None => serde_json::json!(revision),
+    };
     let edits = registry
         .extra
         .entry(EDITS.to_owned())
         .or_insert_with(|| serde_json::json!({}))
         .as_object_mut()
         .ok_or_else(|| conflict("Invalid operator revision metadata"))?;
-    edits.insert(id.to_owned(), serde_json::json!(uuid::Uuid::new_v4()));
+    edits.insert(id.to_owned(), token);
     task_selector::reconcile_after_edit(registry, id, now);
     let previous = registry.resource_locks.clone();
     registry.recompute_resource_locks(now);

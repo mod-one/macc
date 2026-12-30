@@ -64,6 +64,9 @@ fn apply_decisions(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Resu
     let p = policy(root)?;
     if !p.enabled {
         for task in &mut registry.tasks {
+            if task.manual_review_held() {
+                continue;
+            }
             if task
                 .task_runtime
                 .extra
@@ -115,6 +118,9 @@ fn apply_decisions(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Resu
         registry.external_merged_task_ids.iter(),
     );
     for task in &mut registry.tasks {
+        if task.manual_review_held() {
+            continue;
+        }
         if task.is_merged() {
             continue;
         }

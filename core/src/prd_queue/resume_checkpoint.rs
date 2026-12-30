@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 fn retained_wait(task: &crate::coordinator::model::Task) -> bool {
     let diagnostics = crate::coordinator::phase_diagnostics::context_refresh_blocked(task);
     task.state == "blocked"
+        && !task.manual_review_held()
         && !task.is_human_approval_gate()
         && task.task_runtime.last_error_code.as_deref() == Some("E903")
         && (diagnostics

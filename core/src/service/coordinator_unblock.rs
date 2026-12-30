@@ -22,6 +22,7 @@ pub(super) fn execute(
     let task = registry.find_task(task_id).ok_or_else(|| {
         MaccError::Validation(format!("Cannot unblock unknown task '{task_id}'."))
     })?;
+    task.require_released()?;
     let request = Request::new(task, evidence)?;
     submit(paths, coordinator_cfg, env_cfg, &request)
 }
@@ -118,6 +119,7 @@ fn apply_inner(
     let task = registry.find_task(task_id).ok_or_else(|| {
         MaccError::Validation(format!("Cannot unblock unknown task '{task_id}'."))
     })?;
+    task.require_released()?;
     let prior = task.task_runtime.extra.get("unblock_control");
     if let Some(receipt) = prior.filter(|r| r["request_id"] == request.request_id) {
         if receipt["request_hash"] != request.digest()? {

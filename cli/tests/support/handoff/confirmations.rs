@@ -93,8 +93,8 @@ fn failure_actions_need_explicit_answers_and_a_current_failure() {
 
     for (action, state) in [
         ("retry", "todo"),
-        ("salvage", "changes_requested"),
         ("abandon", "abandoned"),
+        ("salvage", "blocked"),
     ] {
         // Reset only the fixture tasks on the latest registry revision. Each
         // accepted CLI action invalidates the previous full snapshot.
@@ -206,4 +206,127 @@ fn cli_retry_preserves_a_held_fix_until_the_limit_is_restored() {
         Some("retained-dev")
     );
     assert_eq!(resumed.task_runtime.review_cycles, Some(2));
+}
+
+#[test]
+fn salvaged_worker_survives_sync_advance_and_restart_until_reviewed_release() {
+    use macc_core::coordinator::engine::build_advance_actions;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let db = fixture::setup(root);
+    let worker = root.join(".macc/worktree/worker-01");
+    let files = || {
+        (
+            fixture::git(&worker, &["rev-parse", "HEAD"]),
+            fixture::git(&worker, &["diff", "--cached", "--binary"]),
+            fixture::git(&worker, &["diff", "--binary"]),
+            fixture::git(&worker, &["status", "--short", "-uall"]),
+            fs::read(worker.join("worktree.prd.json")).unwrap(),
+        )
+    };
+    let before = files();
+    let original = db.load_snapshot().unwrap().registry;
+    let a = original.find_task("A").unwrap();
+    let yes = Some(&b"yes\n"[..]);
+    let out = run(root, &["salvage", "A"], yes, false);
+    assert!(out.status.success(), "{out:?}");
+    let held = db.load_snapshot().unwrap();
+    let task = held.registry.find_task("A").unwrap();
+    let hold = task.task_runtime.manual_review_hold.as_ref().unwrap();
+    assert_eq!(hold.reason, "Acceptance incomplete");
+    assert_eq!(hold.binding["claim"], "retained-dev");
+    assert_eq!(hold.binding["worktree"]["branch"], a.branch().unwrap());
+    let show = run(root, &["show", "A"], None, false);
+    assert!(show.status.success(), "{show:?}");
+    assert!(String::from_utf8_lossy(&show.stdout)
+        .contains(&format!("failure release A --hold {}", hold.id)));
+    let verify = || {
+        let reg = db.load_snapshot().unwrap().registry;
+        let current = reg.find_task("A").unwrap();
+        assert_eq!(current.state, "blocked");
+        assert_eq!(current.worktree, a.worktree);
+        assert_eq!(
+            current.task_runtime.last_error_code.as_deref(),
+            Some("E902")
+        );
+        assert_eq!(current.task_runtime.claim_id, a.task_runtime.claim_id);
+        assert_eq!(current.task_runtime.manual_review_hold.as_ref(), Some(hold));
+        assert!(!macc_core::supervisor::incident::repair_candidate(current));
+        let actions = build_advance_actions(
+            &reg.to_value().unwrap(),
+            &Default::default(),
+            "2026-12-29T10:00:00Z",
+            Some(1),
+            &Default::default(),
+            true,
+        )
+        .unwrap();
+        assert!(actions.is_empty(), "{actions:?}");
+        assert!(!root.join(".macc/launches").exists());
+    };
+    verify();
+    let mut stale = held.clone();
+    stale
+        .registry
+        .find_task_mut("A")
+        .unwrap()
+        .task_runtime
+        .manual_review_hold = None;
+    assert!(db.save_snapshot(&stale).is_err());
+    for action in ["retry", "salvage", "abandon", "restore"] {
+        let out = run(root, &[action, "A"], Some(b"yes\nyes\n"), false);
+        assert!(!out.status.success(), "{out:?}");
+    }
+    for action in ["sync", "advance"] {
+        let out = command(root, MACC)
+            .args(["coordinator", action])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        verify();
+    }
+    // The local provider exits immediately if a regression dispatches A.
+    fs::write(root.join(".macc/finish"), "").unwrap();
+    let out = command(root, MACC)
+        .args(["coordinator", "run", "--no-client", "--no-supervisor"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    super::wait(root, "restart to record the manual stop", || {
+        db.get_latest_coordinator_run()
+            .unwrap()
+            .is_some_and(|run| run.run_id.starts_with("queue-") && run.status == "blocked")
+    });
+    verify();
+    assert_eq!(files(), before);
+
+    let release = |id: &str, evidence: &str, input| {
+        run(
+            root,
+            &["release", "A", "--hold", id, "--evidence", evidence],
+            input,
+            false,
+        )
+    };
+    assert!(!release("stale", "reviewed", yes).status.success());
+    assert!(!release(&hold.id, "  ", yes).status.success());
+    for input in [None, Some(&b"no\n"[..])] {
+        let out = release(&hold.id, "reviewed", input);
+        assert!(out.status.success(), "{out:?}");
+        verify();
+    }
+    let out = release(&hold.id, "checked staged and local edits", yes);
+    assert!(out.status.success(), "{out:?}");
+    let reg = db.load_snapshot().unwrap().registry;
+    let released = reg.find_task("A").unwrap();
+    assert!(!released.manual_review_held());
+    assert_eq!(released.state, "blocked");
+    assert_eq!(released.worktree, a.worktree);
+    let mut rt = released.task_runtime.clone();
+    let proof = rt.extra.remove("last_manual_review").unwrap();
+    assert_eq!(proof["hold"]["id"], hold.id);
+    assert_eq!(proof["evidence"], "checked staged and local edits");
+    assert_eq!(rt, a.task_runtime);
+    assert!(!release(&hold.id, "replay", yes).status.success());
+    assert_eq!(files(), before);
 }

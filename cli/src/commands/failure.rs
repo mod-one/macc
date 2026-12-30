@@ -27,10 +27,20 @@ pub enum FailureCommands {
         #[arg(long)]
         tool: Option<String>,
     },
-    /// Salvage task and preserve branches/artifacts
+    /// Hold failed work for manual review and preserve branches/artifacts
     Salvage {
         /// ID of the task to salvage
         task_id: String,
+    },
+    /// Record the operator review and release only the matching salvage hold
+    Release {
+        task_id: String,
+        /// Hold ID from macc failure show
+        #[arg(long)]
+        hold: String,
+        /// Findings from the manual inspection
+        #[arg(long)]
+        evidence: String,
     },
     /// Restore the failed worker from the latest Git backup bound to this task and claim
     Restore {
@@ -87,7 +97,11 @@ impl Command for FailureCommand {
                             .last_error_code
                             .as_deref()
                             .unwrap_or("E901");
-                        let state = &task.state;
+                        let state = if task.manual_review_held() {
+                            "manual_review"
+                        } else {
+                            &task.state
+                        };
                         println!(
                             "{:<12} {:<30} {:<10} {:<15}",
                             task.id, title, err_code, state
@@ -127,6 +141,13 @@ impl Command for FailureCommand {
             }
             FailureCommands::Salvage { task_id } => {
                 change_failure(&paths, task_id, FailureAction::Salvage)?;
+            }
+            FailureCommands::Release {
+                task_id,
+                hold,
+                evidence,
+            } => {
+                change_failure(&paths, task_id, FailureAction::Release { hold, evidence })?;
             }
             FailureCommands::Restore { task_id } => {
                 use crate::services::interaction::CliInteraction;
@@ -223,8 +244,9 @@ fn change_failure(
             println!("Retry scheduled for task {id}. Resume the coordinator to continue.")
         }
         FailureAction::Salvage => {
-            println!("Work preserved for task {id}. State set to changes_requested.")
+            println!("Work preserved for task {id}. Held for manual review. See `macc failure show {id}`.")
         }
+        FailureAction::Release {..} => println!("Review recorded for task {id}. Hold released. The original failure remains blocked for normal recovery."),
         FailureAction::Abandon => println!("Task {id} marked as abandoned."),
     }
     Ok(())

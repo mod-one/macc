@@ -139,6 +139,9 @@ fn next_dispatch(registry: &TaskRegistry, config: &TaskSelectorConfig) -> NextDi
     let mut candidates: Vec<(i32, String, String, SelectedTask)> = Vec::new();
 
     for task in &registry.tasks {
+        if task.manual_review_held() {
+            continue;
+        }
         if task.workflow_state() != Some(crate::coordinator::WorkflowState::Todo) {
             continue;
         }
@@ -270,6 +273,9 @@ pub enum DispatchWait {
 }
 
 fn blocked_task_reason(task: &Task) -> String {
+    if task.manual_review_held() {
+        return task.review_instructions();
+    }
     if task.workflow_state() == Some(crate::coordinator::WorkflowState::Rejected) {
         let by = task
             .task_runtime
@@ -728,6 +734,9 @@ fn reconcile_blocks(
         let mut pass_changed = false;
 
         for task in &mut registry.tasks {
+            if task.manual_review_held() {
+                continue;
+            }
             if affected.is_some_and(|ids| !ids.contains(&task.id)) {
                 continue;
             }
