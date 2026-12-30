@@ -457,6 +457,17 @@ cause and unchanged diagnostics are deduplicated.
 After a merge, MACC detaches a clean worker at its integrated commit and records that commit in the worker metadata. A later PRD can reuse the slot after checking its ownership, Git state and ancestry against the next task's base. Checkout preserves ignored files and refuses a path collision. Dirty workers, unmerged commits and slots assigned to a retained retry stay available for recovery. `max_parallel` limits concurrent tasks. Retained workers and the integration and supervisor worktrees can raise the directory count above that limit.
 
 Recovery returns to the retained test, correction, review or publication phase.
+
+For a blocked task with a failed test, use
+`macc coordinator retry-phase --retry-task <task-id> --retry-phase test`.
+This queues one required test on the retained worker and preserves the failure
+diagnostic and claim. If the coordinator is stopped, start it with
+`macc coordinator run`. The TUI starts the run after a successful retry request.
+The test runs even when automatic testing is disabled. A failed retry blocks the
+task again. Only a successful result for the current request permits advancement
+to `testing`. At that point use the normal coordinator run to continue.
+The retry consumes no review slot and does not support `--skip`.
+
 When recovery requires a fresh independent review, MACC can schedule it even
 if optional reviews are disabled. Every reviewer attempt counts toward the
 same [per-task review limit](REVIEW_CYCLES.md) (`max_review_cycles`).

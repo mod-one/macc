@@ -2884,15 +2884,32 @@ impl AppState {
         self.coordinator_paused
     }
 
+    pub(crate) fn pause_target(&self) -> (Option<&str>, Option<&str>) {
+        let summary = self.coordinator_pause_summary.as_ref();
+        let task = self
+            .coordinator_pause_task_id
+            .as_deref()
+            .filter(|v| *v != "-" && !v.is_empty())
+            .or_else(|| summary.and_then(|s| s.task_id.as_deref()));
+        let phase = self
+            .coordinator_pause_phase
+            .as_deref()
+            .filter(|p| *p != "run")
+            .or_else(|| {
+                summary
+                    .filter(|s| s.task_id.as_deref() == task)
+                    .and_then(|s| s.phase.as_deref())
+            });
+        (task, phase)
+    }
+
     pub fn retry_after_coordinator_pause(&mut self) {
-        let Some(task_id) = self.coordinator_pause_task_id.clone() else {
+        let (Some(task_id), phase) = self.pause_target() else {
             self.resume_after_coordinator_pause();
             return;
         };
-        let phase = self
-            .coordinator_pause_phase
-            .clone()
-            .unwrap_or_else(|| "dev".to_string());
+        let task_id = task_id.to_owned();
+        let phase = phase.unwrap_or("dev").to_owned();
         self.coordinator_pause_error = None;
         self.coordinator_pause_command = None;
         self.coordinator_pause_task_id = None;
@@ -2930,6 +2947,9 @@ impl AppState {
     }
 
     pub fn skip_after_coordinator_pause(&mut self) {
+        if matches!(self.pause_target().1, Some("test" | "testing")) {
+            return;
+        }
         let Some(task_id) = self.coordinator_pause_task_id.clone() else {
             self.resume_after_coordinator_pause();
             return;

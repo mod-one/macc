@@ -413,6 +413,27 @@ fn queue_transition_pause_does_not_offer_or_execute_phase_actions() {
 }
 
 #[test]
+fn retained_test_pause_offers_retry_without_skip() {
+    let (_dir, mut s) = fixture();
+    s.goto_screen(Screen::CoordinatorLive);
+    s.coordinator_pause_error = Some("[E901] Local test failed".into());
+    s.coordinator_pause_task_id = Some("A".into());
+    for phase in ["test", "testing"] {
+        s.coordinator_pause_phase = Some(phase.into());
+        let screen = text(&render(&s, 160, 50));
+        assert!(screen.contains(&format!("task=A phase={phase}")));
+        assert!(screen.contains("successful test on the retained worker"));
+        assert!(!screen.contains("skip failed phase"));
+        for key in [KeyCode::Char('r'), KeyCode::Enter] {
+            assert!(command_catalog::resolve(&s, key, false).is_some());
+        }
+        assert!(command_catalog::resolve(&s, KeyCode::Char('s'), false).is_none());
+        handle_key(&mut s, KeyCode::Char('s'));
+        assert!(s.has_coordinator_pause_prompt());
+    }
+}
+
+#[test]
 fn recorded_preconditions_expose_only_relevant_pause_actions() {
     let (_dir, mut s) = fixture();
     s.goto_screen(Screen::CoordinatorLive);

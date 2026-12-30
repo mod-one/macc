@@ -984,6 +984,11 @@ pub fn coordinator_execute_command<E: crate::engine::Engine + ?Sized>(
             let canonical = request.canonical.ok_or_else(|| {
                 MaccError::Validation("retry-phase requires canonical config".into())
             })?;
+            if matches!(phase.as_str(), "test" | "testing") && !skip {
+                result.resume_message = Some(format!(
+                    "Test retry queued for {task_id}. If the coordinator is stopped, run `macc coordinator run` to execute it."
+                ));
+            }
             let mut args = vec![
                 "--retry-task".to_string(),
                 task_id,

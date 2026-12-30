@@ -234,16 +234,19 @@ fn pause_commands(state: &AppState) -> Vec<Command> {
             (k::ESC, "Keep stopped"),
         ]);
     }
-    rows(vec![
+    let mut commands = vec![
         (k::ch('d'), "Inspect decision / failed check"),
         (k::ch('r'), "Retry failed phase"),
         (k::ENTER, "Retry failed phase"),
-        (k::ch('s'), "Skip failed phase"),
         (k::ch('o'), "Open logs"),
         (k::ch('u'), "Resume retained work"),
         (k::ch('c'), "Continue"),
         (k::ESC, "Keep stopped"),
-    ])
+    ];
+    if !matches!(state.pause_target().1, Some("test" | "testing")) {
+        commands.insert(3, (k::ch('s'), "Skip failed phase"));
+    }
+    rows(commands)
 }
 mod execute;
 pub(crate) use execute::execute;

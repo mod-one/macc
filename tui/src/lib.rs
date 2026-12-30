@@ -1860,25 +1860,7 @@ fn render_coordinator_pause_overlay(f: &mut Frame, state: &AppState) {
     let message_with_status = format!("{diagnostic_label}{message}");
     let message = message_with_status.as_str();
     let command_name = state.coordinator_pause_command.as_deref().unwrap_or("run");
-    let task = state
-        .coordinator_pause_task_id
-        .as_deref()
-        .filter(|v| *v != "-" && !v.is_empty())
-        .or_else(|| summary.and_then(|s| s.task_id.as_deref()));
-    let phase = state
-        .coordinator_pause_phase
-        .as_deref()
-        .filter(|p| *p != "run")
-        .or_else(|| {
-            summary
-                .filter(|s| s.task_id.as_deref() == task)
-                .and_then(|s| s.phase.as_deref())
-        });
-    let retry_target = match (task, phase) {
-        (Some(task), Some(phase)) => format!("task={task} phase={phase}"),
-        (Some(task), None) => format!("task={task} phase=dev"),
-        _ => "global/blocking (no task context)".into(),
-    };
+    let (task, phase) = state.pause_target();
     let (title, text, border) = if let Some(s) = summary.filter(|s| s.scoped_prd.is_some()) {
         (
             "Worker reuse blocked",
@@ -1906,8 +1888,8 @@ fn render_coordinator_pause_overlay(f: &mut Frame, state: &AppState) {
         (
             "Coordinator paused — Tool unavailable",
             format!(
-                "{retry_target}\n\n{}\n\n{}\n\n[r] Retry phase after correction   [o] Logs   [Esc] Keep stopped",
-                s.cause, s.next_action
+                "{}\n\n{}\n\n{}\n\n[r] Retry phase after correction   [o] Logs   [Esc] Keep stopped",
+                retry_target(task, phase), s.cause, s.next_action
             ),
             crate::ui::theme().warn,
         )
@@ -1918,10 +1900,10 @@ fn render_coordinator_pause_overlay(f: &mut Frame, state: &AppState) {
     } else {
         pause_overlay_content(
             message,
-            &retry_target,
+            phase,
             command_name,
             summary.and_then(|s| s.error_code.as_deref()),
-            summary.and_then(|s| s.task_id.as_deref()),
+            task,
             summary
                 .map(|s| s.unmet_preconditions.as_slice())
                 .unwrap_or(&[]),
@@ -1968,9 +1950,17 @@ fn render_coordinator_pause_overlay(f: &mut Frame, state: &AppState) {
 fn precondition_stop(message: &str, code: Option<&str>, unmet: &[String]) -> bool {
     code == Some("E903") || message.contains("[E903]") || !unmet.is_empty()
 }
+fn retry_target(task: Option<&str>, phase: Option<&str>) -> String {
+    match (task, phase) {
+        (Some(task), Some(phase)) => format!("task={task} phase={phase}"),
+        (Some(task), None) => format!("task={task} phase=dev"),
+        _ => "global/blocking (no task context)".into(),
+    }
+}
+
 fn pause_overlay_content(
     message: &str,
-    retry_target: &str,
+    phase: Option<&str>,
     command_name: &str,
     error_code: Option<&str>,
     blocked_task_id: Option<&str>,
@@ -2058,6 +2048,12 @@ fn pause_overlay_content(
             crate::ui::theme().warn,
         );
     }
+    let retry_target = retry_target(blocked_task_id, phase);
+    let skip = if matches!(phase, Some("test" | "testing")) {
+        "- A successful test on the retained worker is required before advancing."
+    } else {
+        "- Press 's': skip failed phase (move task to todo)"
+    };
     // RL-TUI-007: show a specific banner when quota is exhausted (E602).
     let is_quota_error = message.contains("quota_exhausted")
         || message.contains("E602")
@@ -2066,7 +2062,7 @@ fn pause_overlay_content(
         (
             "Coordinator Paused — Quota Exhausted",
             format!(
-                "PAUSED: Quota exhausted.\n\n{}\n\nTarget:\n- {}\n\nOptions:\n- Wait for quota reset, then press 'u' to resume\n- Switch to another tool in your macc config, then press 'u'\n- Press 'r' or Enter: retry failed phase\n- Press 's': skip failed phase (move task to todo)\n- Press Esc: stop and keep paused state\n\nCommand: {}\n",
+                "PAUSED: Quota exhausted.\n\n{}\n\nTarget:\n- {}\n\nOptions:\n- Wait for quota reset, then press 'u' to resume\n- Switch to another tool in your macc config, then press 'u'\n- Press 'r' or Enter: retry failed phase\n{skip}\n- Press Esc: stop and keep paused state\n\nCommand: {}\n",
                 message, retry_target, command_name
             ),
         )
@@ -2074,7 +2070,7 @@ fn pause_overlay_content(
         (
             "Coordinator Error",
             format!(
-                "Coordinator Paused (blocking error)\n\n{}\n\nTarget:\n- {}\n\nFix the issue in your repo/worktree, then choose:\n\n- Press 'r' or Enter: retry failed phase, then resume run\n- Press 's': skip failed phase (move task to todo), then resume run\n- Press 'u': resume retained work\n- Press 'o': open Logs screen\n- Press Esc: stop and keep paused state\n- Press 'c': resume run without retry\n\nCommand: {}\n",
+                "Coordinator Paused (blocking error)\n\n{}\n\nTarget:\n- {}\n\nFix the issue in your repo/worktree, then choose:\n\n- Press 'r' or Enter: retry failed phase, then resume run\n{skip}\n- Press 'u': resume retained work\n- Press 'o': open Logs screen\n- Press Esc: stop and keep paused state\n- Press 'c': resume run without retry\n\nCommand: {}\n",
                 message, retry_target, command_name
             ),
         )
@@ -2257,7 +2253,7 @@ mod pause_overlay_content_tests {
     fn stale_context_is_recovery_not_an_unsatisfied_human_request() {
         let (title, body, _) = pause_overlay_content(
             "E903: DM_STALE: native decision binding changed",
-            "task=VERIFY phase=fix",
+            Some("fix"),
             "run",
             Some("E903"),
             Some("VERIFY"),
@@ -2274,7 +2270,7 @@ mod pause_overlay_content_tests {
         let source = "E903: out_of_scope_fix packages/ui-web/test/browser/interactions.spec.ts";
         let (_, body, _) = pause_overlay_content(
             source,
-            "task=A phase=fix",
+            Some("fix"),
             "run",
             Some("E903"),
             Some("A"),
@@ -2285,7 +2281,7 @@ mod pause_overlay_content_tests {
         let finding="DM_COMPLIANCE: Decision choice v3: src/issuer.rs:26-41 conflicts with the normative transaction invariant";
         let (_, body, _) = pause_overlay_content(
             finding,
-            "task=A phase=review",
+            Some("review"),
             "run",
             Some("E903"),
             Some("A"),
@@ -2302,7 +2298,7 @@ mod pause_overlay_content_tests {
 
     #[test]
     fn checkpoint_drift_identifies_changed_fields_without_operator_evidence_advice() {
-        let (title, body, _) = pause_overlay_content("Stopped", "", "run", Some("E903"), Some("A"),
+        let (title, body, _) = pause_overlay_content("Stopped", None, "run", Some("E903"), Some("A"),
             &["MACC-CHECKPOINT-CONTEXT-DRIFT: task A. Changed fields: bindings, policy. Reconcile".into()],
             Some("macc coordinator unblock-task --task A"));
         assert!(title.contains("Checkpoint Recovery"));
@@ -2318,7 +2314,7 @@ mod pause_overlay_content_tests {
         ];
         let (title, body, _) = pause_overlay_content(
             "Validation error: Coordinator cannot continue …",
-            "task=SEC-API-003 phase=dev",
+            Some("dev"),
             "run",
             Some("E903"),
             Some("SEC-API-003"),
@@ -2344,7 +2340,7 @@ mod pause_overlay_content_tests {
     fn precondition_stop_is_recognised_from_the_message_when_no_summary_is_loaded() {
         let (title, body, _) = pause_overlay_content(
             "Task X cannot be implemented because the following precondition is not satisfied:\n  - gate rejected [E903]",
-            "global/blocking (no task context)",
+            None,
             "run",
             None,
             None,
@@ -2360,7 +2356,7 @@ mod pause_overlay_content_tests {
         let unmet = vec!["allowed_paths must include apps/web/src/config.ts".to_string()];
         let (title, body, _) = pause_overlay_content(
             "Coordinator 'run' failed in 0:21:00.\n\nCause: # Performer log for task WEB-BFF-002",
-            "task=WEB-BFF-002 phase=dev",
+            Some("dev"),
             "run",
             Some("E901"),
             Some("WEB-BFF-002"),
@@ -2376,7 +2372,7 @@ mod pause_overlay_content_tests {
     fn diagnostic_delivery_waits_for_external_verification_without_retry_menu() {
         let (title, body, _) = pause_overlay_content(
             "DM_EXTERNAL_VERIFICATION: Diagnostic report complete; release not authorized",
-            "task=VERIFY phase=review",
+            Some("review"),
             "run",
             Some("E903"),
             Some("VERIFY"),
@@ -2393,7 +2389,7 @@ mod pause_overlay_content_tests {
     fn genuine_errors_keep_the_error_overlay() {
         let (title, body, _) = pause_overlay_content(
             "sandbox denied network",
-            "task=T phase=dev",
+            Some("dev"),
             "run",
             Some("E902"),
             Some("T"),

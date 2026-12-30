@@ -9,6 +9,40 @@ use crate::coordinator::{
 use crate::{MaccError, ProjectPaths, Result};
 use std::collections::BTreeMap;
 
+/// Queue a fresh test on the retained assignment. Only the phase driver may
+/// publish Testing, after collecting a result for this specific request.
+fn retry_test(reader: &crate::coordinator_storage::CoordinatorReader, id: &str) -> Result<()> {
+    use crate::coordinator::failure_retry::Retry;
+    use crate::coordinator_storage::operator;
+
+    let registry = reader.registry()?;
+    let task = registry
+        .find_task(id)
+        .ok_or_else(|| MaccError::Validation(format!("Task not found in registry: {id}")))?;
+    if task.workflow_state() == Some(WorkflowState::Testing)
+        && task.runtime_status() == crate::coordinator::RuntimeStatus::PhaseDone
+        && task.current_phase() == "test"
+    {
+        return Err(MaccError::Validation(format!(
+            "Task {id} already completed testing. Use `macc coordinator run` to continue."
+        )));
+    }
+    if Retry::plan(task, reader.max_review_cycles)? != Retry::Test {
+        return Err(MaccError::Validation(format!(
+            "Task {id} has no retained test failure. Inspect its current phase with `macc coordinator status`."
+        )));
+    }
+    // The writer rechecks this revision, dependencies, leases and pending
+    // decisions before applying the same guarded retry as failure recovery.
+    operator::edit_task(
+        reader,
+        id,
+        &operator::revision(task)?,
+        operator::Action::Requeue,
+    )?;
+    Ok(())
+}
+
 fn review_worktree(
     paths: &ProjectPaths,
     task: &crate::coordinator::model::Task,
@@ -79,13 +113,29 @@ pub fn coordinator_retry_phase<E: crate::engine::Engine + ?Sized>(
     logger: Option<&dyn CoordinatorLog>,
 ) -> Result<()> {
     let (task_id, phase, skip) = parse_retry_phase_args(args)?;
-    let _phase_guard = if matches!(phase.as_str(), "review" | "fix" | "dev") {
+    let _phase_guard = if matches!(
+        phase.as_str(),
+        "review" | "fix" | "dev" | "test" | "testing"
+    ) {
         Some(crate::coordinator::control_plane::acquire_phase_driver(
             &paths.root,
         )?)
     } else {
         None
     };
+    if matches!(phase.as_str(), "test" | "testing") {
+        if skip {
+            return Err(MaccError::Validation(
+                "A retained test cannot be skipped. Retry the failed test without --skip.".into(),
+            ));
+        }
+        let reader = crate::coordinator_storage::CoordinatorReader::configured(
+            paths,
+            coordinator_cfg,
+            env_cfg,
+        )?;
+        return retry_test(&reader, &task_id);
+    }
     let mut state_args = BTreeMap::new();
     apply_storage_mode_args(&mut state_args, env_cfg, coordinator_cfg);
     let snapshot = engine.coordinator_state_snapshot(&paths.root, &state_args)?;
@@ -97,6 +147,11 @@ pub fn coordinator_retry_phase<E: crate::engine::Engine + ?Sized>(
     };
 
     task.require_released()?;
+    if task.task_runtime.test_requested() {
+        return Err(MaccError::Validation(format!(
+            "Task {task_id} requires a successful test before another phase. Resume the retained test first."
+        )));
+    }
     if skip {
         return crate::coordinator::state::skip_retained_phase(paths, &state_args, task, &phase);
     }
