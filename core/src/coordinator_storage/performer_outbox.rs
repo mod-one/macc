@@ -117,6 +117,48 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_file_fallback_replays_the_performers_gate_result_exactly_once() {
+        let output = std::process::Command::new("bash")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../automat/tests/test_offline_terminal_event.sh"
+            ))
+            .arg("--emit-dual-failure")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let event: CoordinatorEventRecord = serde_json::from_slice(&output.stdout).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let paths = ProjectPaths::from_root(root.path());
+        let store = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+        let conn = store.open().unwrap();
+        store.init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO task_runtime(task_id,claim_id,run_id,coordinator_epoch,workflow_state,
+                runtime_status,phase,updated_at,payload_json)
+             VALUES('T','claim','run',3,'claimed','running','dev',CURRENT_TIMESTAMP,?1)",
+            [r#"{"performer_group":{"generation":"generation"}}"#],
+        )
+        .unwrap();
+        let dir = root.path().join(DIRECTORY);
+        fs::create_dir_all(&dir).unwrap();
+        let queued = dir.join("gate.json");
+        // A crash after commit but before unlink can leave the same file for the next drain.
+        for _ in 0..2 {
+            fs::write(&queued, &output.stdout).unwrap();
+            drain(root.path()).unwrap();
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+            let rows = store.load_recent_events(10).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].event_id, event.event_id);
+            assert_eq!(rows[0].extra["performer_generation"], "generation");
+            assert_eq!(rows[0].payload["error_code"], "E908");
+            assert!(store.task_has_terminal_result_for_claim("T", "claim"));
+        }
+    }
+
     #[test]
     fn replay_binds_terminal_evidence_to_the_original_assignment_and_deduplicates() {
         let root = tempfile::tempdir().unwrap();

@@ -50,6 +50,7 @@ LAST_ERROR_CODE=""
 LAST_ERROR_ORIGIN=""
 LAST_ERROR_MESSAGE=""
 TERMINAL_EVENT_EMITTED="false"
+TERMINAL_EVENT_REJECTED="false"
 PHASE_FAILURE_REPORTED="false"
 
 PERFORMER_MAX_ITERATIONS="${PERFORMER_MAX_ITERATIONS:-50}"
@@ -172,7 +173,7 @@ fi
 on_exit() {
   local rc=$?
   heartbeat_stop
-  if [[ "$rc" -ne 0 && "$TERMINAL_EVENT_EMITTED" != "true" ]]; then
+  if [[ "$rc" -ne 0 && "$TERMINAL_EVENT_EMITTED" != "true" && "$TERMINAL_EVENT_REJECTED" != "true" ]]; then
     must_emit_performer_event "failed" "$CURRENT_PHASE" "failed" "$(build_error_payload "$rc")" || true
     TERMINAL_EVENT_EMITTED="true"
   fi
@@ -317,14 +318,14 @@ emit_performer_event() {
     return 1
   fi
   if [[ -n "$EVENT_IPC_ADDR" ]]; then
-    if send_event_via_ipc "$event_line"; then return 0; elif [[ $? -eq 2 ]]; then return 1; fi
+    if send_event_via_ipc "$event_line"; then return 0; elif [[ $? -eq 2 ]]; then return 2; fi
     local new_addr=""
     if [[ -r "$EVENT_IPC_ADDR_FILE" ]]; then
       new_addr="$(tr -d '[:space:]' < "$EVENT_IPC_ADDR_FILE")"
     fi
     if [[ -n "$new_addr" && "$new_addr" != "$EVENT_IPC_ADDR" ]]; then
       EVENT_IPC_ADDR="$new_addr"
-      if send_event_via_ipc "$event_line"; then return 0; elif [[ $? -eq 2 ]]; then return 1; fi
+      if send_event_via_ipc "$event_line"; then return 0; elif [[ $? -eq 2 ]]; then return 2; fi
     fi
   fi
   if [[ -n "$EVENT_FILE" ]]; then
@@ -339,13 +340,19 @@ emit_performer_event() {
       return 0
     fi
     LAST_EVENT_ERROR="cannot append to $EVENT_FILE: $write_error"
-    return 1
   fi
+  # A lost ACK can mean SQLite already has this event. Replay the exact
+  # original line, including its event ID and assignment generation.
   if [[ -n "$EVENT_IPC_ADDR" && ( "$event_type" == phase_result || "$event_type" == failed ) ]]; then
     local dir="$repo/.macc/state/performer-outbox" pending
     mkdir -p -- "$dir" || return 1
     pending="$(mktemp "$dir/$(date +%s%N)-XXXXXXXX")" || return 1
     if printf '%s\n' "$event_line" >"$pending" && mv -- "$pending" "$pending.json"; then
+      if [[ -n "$EVENT_FILE" ]]; then
+        local warning="Warning: file fallback failed for type=$event_type task=$EVENT_TASK_ID: $LAST_EVENT_ERROR"
+        echo "$warning" >&2
+        log_task_line "- $warning" || true
+      fi
       echo "Terminal performer event retained for coordinator replay: $event_type ($pending.json)" >&2
       return 0
     fi
@@ -445,9 +452,14 @@ must_emit_performer_event() {
   local phase="${2:-}"
   local status="${3:-}"
   local payload_json="${4:-}"
+  # A rejected terminal must not be reissued as a fresh failure if the
+  # listener disappears before the caller or EXIT trap reports failure.
+  if [[ "$TERMINAL_EVENT_REJECTED" == true ]]; then return 1; fi
   if [[ "$event_type" == phase_result && "$status" == failed ]]; then PHASE_FAILURE_REPORTED=true; fi
   if emit_performer_event "$event_type" "$phase" "$status" "$payload_json"; then
     return 0
+  elif [[ $? -eq 2 && ( "$event_type" == phase_result || "$event_type" == failed ) ]]; then
+    TERMINAL_EVENT_REJECTED=true
   fi
   if [[ -n "$EVENT_IPC_ADDR" || -n "$EVENT_FILE" ]]; then
     local source="${EVENT_SOURCE:-performer:${tool:-unknown}:${EVENT_RUN_ID}}"
@@ -1395,9 +1407,8 @@ for ((i=0; i<PERFORMER_MAX_ITERATIONS; i++)); do
     fi
     # Fatal on rejection (see the "done" path in run_tool() for the full
     # rationale): do not set TERMINAL_EVENT_EMITTED or exit 0 unless the
-    # coordinator actually accepted this terminal event. Leaving
-    # TERMINAL_EVENT_EMITTED unset on failure lets the on_exit trap's
-    # synthetic "failed" event fire as a fallback signal.
+    # terminal event has been persisted. Only transport failures permit
+    # the on_exit trap's synthetic "failed" fallback.
     if ! must_emit_performer_event "phase_result" "$CURRENT_PHASE" "done" "$(jq -nc --arg sha "$COMPLETION_COMMIT_SHA" '{
       completion_commit_sha:$sha,
       attempt: 0,

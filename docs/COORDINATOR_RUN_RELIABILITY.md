@@ -186,11 +186,17 @@ An otherwise successful exit with open streams at the deadline records
 
 ## Retry and terminal events
 
-During an IPC outage the performer atomically queues terminal events under
-`.macc/state/performer-outbox/`. The coordinator imports them before reclaiming
-dead workers and checks the originating assignment. A superseded event remains
-available as a `.rejected` file. The SQLite event ID makes repeated delivery
-idempotent.
+During an IPC outage the performer first tries the configured event file.
+A successful append completes delivery. If no file is configured or the append
+fails, the performer atomically queues the original `phase_result` or `failed`
+record under `.macc/state/performer-outbox/`. Append failures still appear on
+stderr and in the task log. A non-retryable rejection of a terminal event
+prevents fallback, including a replacement failure from the exit trap.
+
+The coordinator imports queued records before reclaiming dead workers and checks
+the originating assignment. A superseded event remains available as a
+`.rejected` file. Replay preserves the event ID and performer generation so
+SQLite records the result only once even if the IPC acknowledgement was lost.
 
 A transient internal execution attempt with another attempt available emits
 `progress/running`, not `phase_result/failed`. A terminal phase failure stops the
