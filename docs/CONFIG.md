@@ -157,10 +157,10 @@ Controls coordinator runtime defaults for `.macc/automation/coordinator.sh`.
 - `coordinator_tool`: fixed tool for coordinator phase hooks (`review`/`fix`).
 - `reference_branch`: default git base/reference branch used when a task does not define `base_branch`.
 - `prd_file`: PRD source path (default commonly `prd.json`).
-- Task registry path is fixed to `.macc/automation/task/task_registry.json`.
-- `storage_mode` defaults to `sqlite`. Both `sqlite` and `dual-write` use SQLite as the authoritative registry. They import legacy JSON only when initializing an empty store. The legacy `json` mode uses JSON directly.
+- `storage_mode` defaults to `sqlite`. Both `sqlite` and `dual-write` use `.macc/state/coordinator.sqlite` as the authoritative registry. They import legacy JSON only when initializing an empty store. The `json` mode keeps tasks in JSON. SQLite can still contain run history and telemetry.
+- `task_registry_file` sets the JSON registry or mirror path. The default is `.macc/automation/task/task_registry.json`.
+- `macc coordinator status` prints the selected registry path. An explicit `--storage-mode` overrides the YAML for that command, including a coordinator restarted by `resume`. Set the YAML option for a persistent choice.
 - `json_compat` defaults to `false`. Enable it to refresh the JSON mirror from SQLite on startup and synchronization.
-- `task_registry_file` (legacy): ignored by current coordinator runtime.
 - `tool_priority`: preferred tool order for task assignment.
 - `max_parallel_per_tool`: per-tool concurrency limits.
 - `tool_specializations`: category-to-tools routing map.

@@ -584,25 +584,15 @@ pub fn execute_startup_recovery_sweep(
     logger: Option<&dyn Fn(String)>,
 ) -> Result<Vec<StartupRecoveryEntry>> {
     let project_paths = crate::ProjectPaths::from_root(repo_root);
-    let storage_paths =
-        crate::coordinator_storage::CoordinatorStoragePaths::from_project_paths(&project_paths);
-    let sqlite = crate::coordinator_storage::SqliteStorage::new(storage_paths);
-
-    let mut snapshot = sqlite
-        .load_snapshot()
-        .unwrap_or_else(|_| crate::coordinator_storage::CoordinatorSnapshot::empty());
-
-    sqlite.overlay_worker_heartbeats(&mut snapshot.registry)?;
+    let reader = crate::coordinator_storage::CoordinatorReader::for_project(&project_paths)?;
+    let mut registry = reader.registry()?;
 
     // ── Step 9 — deterministic PRD reconciliation from commit history ──────
     let commits =
         crate::coordinator::commit_reconciler::read_commit_range(repo_root, None, reference_branch)
             .unwrap_or_default();
-    let reconcile_report = crate::coordinator::commit_reconciler::reconcile_reference(
-        repo_root,
-        &snapshot.registry,
-        &commits,
-    )?;
+    let reconcile_report =
+        crate::coordinator::commit_reconciler::reconcile_reference(repo_root, &registry, &commits)?;
 
     let mut entries = Vec::new();
     let mut changed = false;
@@ -622,7 +612,7 @@ pub fn execute_startup_recovery_sweep(
         })
         .unwrap_or(1);
 
-    for task in &snapshot.registry.tasks {
+    for task in &registry.tasks {
         // `todo` tasks are normally none of the sweep's business, with one
         // exception: a task parked by the same-worktree retry path keeps its
         // worktree on purpose. If it has also run out of attempts it is
@@ -825,11 +815,11 @@ pub fn execute_startup_recovery_sweep(
         }
     }
 
-    // 2. Application Phase (Only runs if !dry_run, applying all mutations to snapshot)
+    // 2. Application Phase (Only runs if !dry_run, applying all mutations to the registry)
     if !dry_run && !proposed_mutations.is_empty() {
         changed = true;
         for (task_id, act, classification) in proposed_mutations {
-            if let Some(task) = snapshot.registry.find_task_mut(&task_id) {
+            if let Some(task) = registry.find_task_mut(&task_id) {
                 let branch = task.branch().unwrap_or_default().to_string();
                 let err_code = match classification.as_str() {
                     "heartbeat_stale" => Some("E413".to_string()),
@@ -893,8 +883,7 @@ pub fn execute_startup_recovery_sweep(
     }
 
     // ── Step 9b: orphaned processes (no active claim) ─────────────────────
-    let db_pids: Vec<i64> = snapshot
-        .registry
+    let db_pids: Vec<i64> = registry
         .tasks
         .iter()
         .filter_map(|t| t.runtime_pid())
@@ -919,9 +908,9 @@ pub fn execute_startup_recovery_sweep(
     // ── Step 10: persist recovery decisions (skipped when dry_run=true) ─────
     if changed && !dry_run {
         let now = now_iso_coordinator();
-        snapshot.registry.recompute_resource_locks(&now);
-        snapshot.registry.set_updated_at(now);
-        if let Err(e) = sqlite.save_snapshot(&snapshot) {
+        registry.recompute_resource_locks(&now);
+        registry.set_updated_at(now);
+        if let Err(e) = crate::coordinator::state::save_registry(&reader, registry) {
             return Err(MaccError::Coordinator {
                 code: crate::coordinator::error_normalizer::E412_RECOVERY_CLASSIFICATION_FAILED,
                 message: format!("Failed to persist recovery decisions: {}", e),

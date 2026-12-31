@@ -508,10 +508,11 @@ fn coordinator_start_command_process_with_pid(
         cmd.current_dir(root)
             .arg("--cwd")
             .arg(root)
-            .arg("coordinator")
-            .arg("control-plane-run")
-            .arg("--no-tui")
-            .args(args);
+            .arg("coordinator");
+        if let Some(reader) = crate::coordinator_storage::CoordinatorReader::current(root) {
+            cmd.arg("--storage-mode").arg(reader.mode.as_str());
+        }
+        cmd.arg("control-plane-run").arg("--no-tui").args(args);
         apply_reference_policy_args(&mut cmd, cfg);
         cmd
     } else {

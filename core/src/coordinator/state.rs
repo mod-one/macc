@@ -3,16 +3,16 @@ use crate::coordinator::{CoordinatorEventPayload, RuntimeStatus, WorkflowState};
 use crate::coordinator_storage::{
     apply_transition_sqlite_with_event, coordinator_storage_export_sqlite_to_json,
     increment_retries_sqlite, set_merge_pending_sqlite, set_merge_processed_sqlite,
-    set_runtime_sqlite_with_event, upsert_slo_warning_sqlite, CoordinatorSnapshot,
-    CoordinatorStorage, CoordinatorStorageMode, CoordinatorStoragePaths, EventMutation,
-    JsonStorage, MergePendingMutation, MergeProcessedMutation, RetryIncrementMutation,
-    RuntimeMutation, SloWarningMutation, SqliteStorage, TransitionMutation,
+    set_runtime_sqlite_with_event, upsert_slo_warning_sqlite, CoordinatorReader,
+    CoordinatorSnapshot, CoordinatorStorage, CoordinatorStorageMode, EventMutation, JsonStorage,
+    MergePendingMutation, MergeProcessedMutation, RetryIncrementMutation, RuntimeMutation,
+    SloWarningMutation, SqliteStorage, TransitionMutation,
 };
 use crate::{MaccError, ProjectPaths, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,8 @@ pub fn coordinator_state_apply_transition(
     let reviewer = args.get("reviewer").cloned().unwrap_or_default();
     let reason = args.get("reason").cloned().unwrap_or_default();
     let now = now_iso();
-    let storage_mode = resolve_storage_mode(args)?;
+    let reader = storage_reader(repo_root, args)?;
+    let storage_mode = reader.mode;
     if storage_mode != CoordinatorStorageMode::Json {
         let paths = ProjectPaths::from_root(repo_root);
         let event = parse_optional_event_mutation(args, &task_id, &new_state)?;
@@ -51,7 +52,7 @@ pub fn coordinator_state_apply_transition(
         return Ok(());
     }
 
-    let registry_path = coordinator_registry_path(repo_root);
+    let registry_path = reader.paths().registry_json_path.clone();
     let _guard = crate::coordinator_storage::lock_json_registry(&registry_path)?;
     let mut typed = TaskRegistry::from_value(&load_registry(&registry_path)?)?;
     let Some(task) = typed.find_task_mut(&task_id) else {
@@ -102,7 +103,8 @@ pub fn coordinator_state_set_runtime(
     let heartbeat_ts = args.get("heartbeat-ts").cloned().unwrap_or_default();
     let attempt = args.get("attempt").cloned().unwrap_or_default();
     let now = now_iso();
-    let storage_mode = resolve_storage_mode(args)?;
+    let reader = storage_reader(repo_root, args)?;
+    let storage_mode = reader.mode;
     if storage_mode != CoordinatorStorageMode::Json {
         let paths = ProjectPaths::from_root(repo_root);
         let event = parse_optional_event_mutation(args, &task_id, &runtime_status)?;
@@ -139,7 +141,7 @@ pub fn coordinator_state_set_runtime(
         return Ok(());
     }
 
-    let registry_path = coordinator_registry_path(repo_root);
+    let registry_path = reader.paths().registry_json_path.clone();
     let _guard = crate::coordinator_storage::lock_json_registry(&registry_path)?;
     let mut typed = TaskRegistry::from_value(&load_registry(&registry_path)?)?;
     let Some(task) = typed.find_task_mut(&task_id) else {
@@ -384,8 +386,9 @@ pub fn replace_phase_task(
         return Err(stale_phase_assignment(expected));
     }
     let now = now_iso();
-    let storage = CoordinatorStoragePaths::from_project_paths(paths);
-    match resolve_storage_mode(args)? {
+    let reader = storage_reader(&paths.root, args)?;
+    let storage = reader.paths().clone();
+    match reader.mode {
         CoordinatorStorageMode::Json => {
             let path = &storage.registry_json_path;
             let _guard = crate::coordinator_storage::lock_json_registry(path)?;
@@ -422,14 +425,14 @@ pub fn coordinator_state_save_snapshot(
     args: &BTreeMap<String, String>,
     snapshot: &CoordinatorSnapshot,
 ) -> Result<()> {
-    let mode = resolve_storage_mode(args)?;
-    let project_paths = ProjectPaths::from_root(repo_root);
-    let store_paths = CoordinatorStoragePaths::from_project_paths(&project_paths);
+    let reader = storage_reader(repo_root, args)?;
+    let mode = reader.mode;
+    let store_paths = reader.paths().clone();
     match mode {
         CoordinatorStorageMode::Json => JsonStorage::new(store_paths).save_snapshot(snapshot)?,
         CoordinatorStorageMode::DualWrite | CoordinatorStorageMode::Sqlite => {
             SqliteStorage::new(store_paths.clone()).save_snapshot(snapshot)?;
-            maybe_mirror_json(&project_paths, args)?;
+            maybe_mirror_json(&ProjectPaths::from_root(repo_root), args)?;
         }
     }
     Ok(())
@@ -442,8 +445,9 @@ pub fn coordinator_state_unlock_resource(
     clear_all: bool,
 ) -> Result<usize> {
     let paths = ProjectPaths::from_root(repo_root);
-    let storage = CoordinatorStoragePaths::from_project_paths(&paths);
-    match resolve_storage_mode(args)? {
+    let reader = storage_reader(repo_root, args)?;
+    let storage = reader.paths().clone();
+    match reader.mode {
         CoordinatorStorageMode::Json => {
             let path = &storage.registry_json_path;
             let _guard = crate::coordinator_storage::lock_json_registry(path)?;
@@ -471,6 +475,20 @@ pub fn coordinator_state_unlock_resource(
     }
 }
 
+fn edit_json_runtime(
+    reader: &CoordinatorReader,
+    id: &str,
+    edit: impl FnOnce(&mut Task),
+) -> Result<()> {
+    reader.edit_tasks(|registry| {
+        let task = registry
+            .find_task_mut(id)
+            .ok_or_else(|| MaccError::Validation(format!("Task not found in registry: {id}")))?;
+        edit(task);
+        Ok(())
+    })
+}
+
 pub fn coordinator_state_set_merge_pending(
     repo_root: &Path,
     args: &BTreeMap<String, String>,
@@ -486,6 +504,10 @@ pub fn coordinator_state_set_merge_pending(
         pid,
         now,
     };
+    let reader = storage_reader(repo_root, args)?;
+    if reader.mode == CoordinatorStorageMode::Json {
+        return edit_json_runtime(&reader, &change.task_id, |task| change.apply(task));
+    }
     set_merge_pending_sqlite(&paths, &change)?;
     maybe_mirror_json(&paths, args)?;
     Ok(())
@@ -508,6 +530,10 @@ pub fn coordinator_state_set_merge_processed(
         rc,
         now,
     };
+    let reader = storage_reader(repo_root, args)?;
+    if reader.mode == CoordinatorStorageMode::Json {
+        return edit_json_runtime(&reader, &change.task_id, |task| change.apply(task));
+    }
     set_merge_processed_sqlite(&paths, &change)?;
     maybe_mirror_json(&paths, args)?;
     Ok(())
@@ -521,6 +547,10 @@ pub fn coordinator_state_increment_retries(
     let now = args.get("now").cloned().unwrap_or_else(now_iso);
     let paths = ProjectPaths::from_root(repo_root);
     let change = RetryIncrementMutation { task_id, now };
+    let reader = storage_reader(repo_root, args)?;
+    if reader.mode == CoordinatorStorageMode::Json {
+        return edit_json_runtime(&reader, &change.task_id, |task| change.apply(task));
+    }
     increment_retries_sqlite(&paths, &change)?;
     maybe_mirror_json(&paths, args)?;
     Ok(())
@@ -549,6 +579,10 @@ pub fn coordinator_state_upsert_slo_warning(
         suggestion,
         now,
     };
+    let reader = storage_reader(repo_root, args)?;
+    if reader.mode == CoordinatorStorageMode::Json {
+        return edit_json_runtime(&reader, &change.task_id, |task| change.apply(task));
+    }
     upsert_slo_warning_sqlite(&paths, &change)?;
     maybe_mirror_json(&paths, args)?;
     Ok(())
@@ -584,9 +618,17 @@ pub fn coordinator_state_registry_save(
     args: &BTreeMap<String, String>,
     registry: &Value,
 ) -> Result<()> {
-    let mode = resolve_storage_mode(args)?;
-    let project_paths = ProjectPaths::from_root(repo_root);
-    let store_paths = CoordinatorStoragePaths::from_project_paths(&project_paths);
+    let reader = storage_reader(repo_root, args)?;
+    save_registry(&reader, TaskRegistry::from_value(registry)?)?;
+    if reader.mode != CoordinatorStorageMode::Json && should_mirror_json(args) {
+        coordinator_storage_export_sqlite_to_json(&ProjectPaths::from_root(repo_root))?;
+    }
+    Ok(())
+}
+
+pub(super) fn save_registry(reader: &CoordinatorReader, registry: TaskRegistry) -> Result<()> {
+    let store_paths = reader.paths().clone();
+    let mode = reader.mode;
     let mut snapshot = match mode {
         CoordinatorStorageMode::Json => JsonStorage::new(store_paths.clone()).load_snapshot()?,
         CoordinatorStorageMode::DualWrite | CoordinatorStorageMode::Sqlite => {
@@ -600,16 +642,13 @@ pub fn coordinator_state_registry_save(
             }
         }
     };
-    snapshot.registry = TaskRegistry::from_value(registry)?;
+    snapshot.registry = registry;
     match mode {
         CoordinatorStorageMode::Json => {
             JsonStorage::new(store_paths).save_snapshot(&snapshot)?;
         }
         CoordinatorStorageMode::DualWrite | CoordinatorStorageMode::Sqlite => {
             SqliteStorage::new(store_paths).save_snapshot(&snapshot)?;
-            if should_mirror_json(args) {
-                coordinator_storage_export_sqlite_to_json(&project_paths)?;
-            }
         }
     }
     Ok(())
@@ -626,14 +665,6 @@ fn required_arg(args: &BTreeMap<String, String>, key: &str) -> Result<String> {
         return Err(MaccError::Validation(format!("Missing --{}", key)));
     }
     Ok(value)
-}
-
-fn coordinator_registry_path(repo_root: &Path) -> PathBuf {
-    repo_root
-        .join(".macc")
-        .join("automation")
-        .join("task")
-        .join("task_registry.json")
 }
 
 fn load_registry(path: &Path) -> Result<Value> {
@@ -688,13 +719,12 @@ fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-fn resolve_storage_mode(args: &BTreeMap<String, String>) -> Result<CoordinatorStorageMode> {
-    let raw = args
-        .get("storage-mode")
-        .cloned()
-        .unwrap_or_else(|| "sqlite".to_string());
-    raw.parse::<CoordinatorStorageMode>()
-        .map_err(MaccError::Validation)
+fn storage_reader(repo_root: &Path, args: &BTreeMap<String, String>) -> Result<CoordinatorReader> {
+    let env = crate::coordinator::types::CoordinatorEnvConfig {
+        storage_mode: args.get("storage-mode").cloned(),
+        ..Default::default()
+    };
+    CoordinatorReader::configured(&ProjectPaths::from_root(repo_root), None, &env)
 }
 
 fn should_mirror_json(args: &BTreeMap<String, String>) -> bool {
@@ -751,9 +781,9 @@ fn load_snapshot_view(
     repo_root: &Path,
     args: &BTreeMap<String, String>,
 ) -> Result<CoordinatorSnapshot> {
-    let mode = resolve_storage_mode(args)?;
-    let project_paths = ProjectPaths::from_root(repo_root);
-    let store_paths = CoordinatorStoragePaths::from_project_paths(&project_paths);
+    let reader = storage_reader(repo_root, args)?;
+    let mode = reader.mode;
+    let store_paths = reader.paths().clone();
     match mode {
         CoordinatorStorageMode::Json => JsonStorage::new(store_paths).load_snapshot(),
         CoordinatorStorageMode::DualWrite | CoordinatorStorageMode::Sqlite => {
@@ -771,9 +801,9 @@ fn load_snapshot_view(
 
 /// `load_snapshot_view` without the event log, for readers of the registry.
 fn load_registry_view(repo_root: &Path, args: &BTreeMap<String, String>) -> Result<TaskRegistry> {
-    let mode = resolve_storage_mode(args)?;
-    let project_paths = ProjectPaths::from_root(repo_root);
-    let store_paths = CoordinatorStoragePaths::from_project_paths(&project_paths);
+    let reader = storage_reader(repo_root, args)?;
+    let mode = reader.mode;
+    let store_paths = reader.paths().clone();
     match mode {
         CoordinatorStorageMode::Json => Ok(JsonStorage::new(store_paths).load_snapshot()?.registry),
         CoordinatorStorageMode::DualWrite | CoordinatorStorageMode::Sqlite => {

@@ -297,3 +297,186 @@ fn dual_write_sync_preserves_operator_and_worker_state_across_restarts() {
         assert_eq!(live.resource_locks, baseline.resource_locks);
     }
 }
+
+#[test]
+fn sync_status_selection_and_resume_share_the_authoritative_registry() {
+    use macc_core::coordinator::types::CoordinatorEnvConfig;
+    use macc_core::coordinator_storage::CoordinatorReader;
+    use macc_core::prd_queue;
+    use std::fs;
+
+    for (saved, override_mode) in [
+        ("json", None),
+        ("sqlite", None),
+        ("dual-write", None),
+        ("sqlite", Some("json")),
+        ("json", Some("dual-write")),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let paths = ProjectPaths::from_root(root);
+        let mode = override_mode.unwrap_or(saved);
+        fs::create_dir(root.join(".macc")).unwrap();
+        let custom = if override_mode.is_some() {
+            "    task_registry_file: .macc/custom.json\n"
+        } else {
+            ""
+        };
+        // No provider or session services are needed for a queue on hold.
+        fs::write(
+            &paths.config_path,
+            format!(
+                "tools: {{enabled: []}}
+memory: {{enabled: false}}
+context_engine: {{enabled: false}}
+code_intelligence: {{enabled: false}}
+automation:
+  coordinator:
+    storage_mode: {saved}
+{custom}    reference_branch: main
+    prd_files: [prd.json]
+"
+            ),
+        )
+        .unwrap();
+        fs::write(root.join(".gitignore"), ".macc/\n").unwrap();
+        fs::write(
+            root.join("prd.json"),
+            r#"{"tasks":[
+            {"id":"FIX-001","title":"First","priority":"1"},
+            {"id":"FIX-002","title":"Second","priority":"2"}
+        ]}"#,
+        )
+        .unwrap();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "user.name", "Test"]);
+        git(root, &["config", "user.email", "test@example.invalid"]);
+        git(root, &["add", "prd.json", ".gitignore"]);
+        git(root, &["commit", "-qm", "base"]);
+        let invoke = |args: &[&str]| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_macc"));
+            cmd.current_dir(root).arg("coordinator");
+            if let Some(value) = override_mode {
+                cmd.args(["--storage-mode", value]);
+            }
+            cmd.args(args).output().unwrap()
+        };
+        let coordinator = |args: &[&str]| {
+            let out = invoke(args);
+            assert!(
+                out.status.success(),
+                "{saved}/{mode} {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let select = || {
+            coordinator(&[
+                "select-ready-task",
+                "--default-tool",
+                "test-tool",
+                "--enabled-tools-json",
+                r#"["test-tool"]"#,
+                "--max-parallel",
+                "2",
+                "--default-base-branch",
+                "main",
+            ])
+        };
+        let block = |id| {
+            coordinator(&[
+                "block-task",
+                "--task",
+                id,
+                "--reason",
+                "operator hold",
+                "--clears-when",
+                "approved",
+            ])
+        };
+
+        coordinator(&["sync"]);
+        let data = CoordinatorStoragePaths::from_project_paths(&paths);
+        let expected = match mode {
+            "json" if override_mode.is_some() => root.join(".macc/custom.json"),
+            "json" => data.registry_json_path.clone(),
+            _ => data.sqlite_path.clone(),
+        };
+        let status = coordinator(&["status"]);
+        assert!(
+            status.contains(&format!("Registry: {}", expected.display())),
+            "{status}"
+        );
+        assert!(status.contains("Tasks: 2\n  todo: 2"), "{status}");
+        assert!(select().starts_with("FIX-001\t"));
+        block("FIX-001");
+        assert!(select().starts_with("FIX-002\t"));
+        coordinator(&["state-increment-retries", "--task-id", "FIX-002"]);
+        block("FIX-002");
+        coordinator(&["sync"]);
+
+        let sweep = coordinator(&["recover", "--dry-run"]);
+        for id in ["FIX-001", "FIX-002"] {
+            assert!(
+                sweep
+                    .lines()
+                    .any(|line| line.starts_with(id) && line.contains("blocked_preserved")),
+                "{saved}/{mode}: {sweep}"
+            );
+        }
+
+        // Persist a stopped queue. Both operator holds must reach the resumed
+        // child without dispatching a performer or switching storage.
+        prd_queue::save(
+            root,
+            &prd_queue::Progress {
+                entries: prd_queue::validate(root, &["prd.json".into()]).unwrap(),
+                status: "blocked".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let resumed = invoke(&["resume"]);
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&resumed.stdout),
+            String::from_utf8_lossy(&resumed.stderr)
+        );
+        let archive = root.join(".macc/state/prd-queue-registry-0.json");
+        let retained: macc_core::coordinator::model::TaskRegistry = serde_json::from_slice(
+            &fs::read(&archive).unwrap_or_else(|e| panic!("{saved}/{mode}: {e}: {report}")),
+        )
+        .unwrap();
+        assert_eq!(retained.tasks.len(), 2, "{saved}/{mode}: {report}");
+        for id in ["FIX-001", "FIX-002"] {
+            assert_eq!(retained.find_task(id).unwrap().state, "blocked", "{report}");
+        }
+        let status = coordinator(&["status"]);
+        assert!(
+            status.contains("Tasks: 2") && status.contains("blocked: 2"),
+            "{status}"
+        );
+        let env = CoordinatorEnvConfig {
+            storage_mode: override_mode.map(str::to_owned),
+            ..Default::default()
+        };
+        let registry = CoordinatorReader::configured(&paths, None, &env)
+            .unwrap()
+            .registry()
+            .unwrap();
+        assert_eq!(
+            registry.find_task("FIX-002").unwrap().task_runtime.retries,
+            Some(1)
+        );
+        if mode == "json" && data.sqlite_path.is_file() {
+            assert!(SqliteStorage::read_only(data)
+                .load_registry()
+                .unwrap()
+                .tasks
+                .is_empty());
+        } else if mode != "json" {
+            assert!(!data.registry_json_path.exists());
+            assert!(!root.join(".macc/custom.json").exists());
+        }
+    }
+}

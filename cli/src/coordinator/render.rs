@@ -3,12 +3,7 @@ use macc_core::service::coordinator_workflow::CoordinatorStatus;
 pub(crate) use resume::format_summary as resume_summary;
 use std::path::Path;
 
-pub(crate) fn print_status_summary(repo_root: &Path, status: &CoordinatorStatus) {
-    let registry_path = repo_root
-        .join(".macc")
-        .join("automation")
-        .join("task")
-        .join("task_registry.json");
+pub(crate) fn print_status_summary(registry_path: &Path, status: &CoordinatorStatus) {
     println!("Registry: {}", registry_path.display());
     println!("Tasks: {}", status.total);
     println!("  todo: {}", status.todo);

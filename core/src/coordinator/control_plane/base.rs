@@ -415,9 +415,10 @@ pub fn sync_registry_from_prd_native(
     if let Err(error) = crate::coordinator::resume_check::consume_replay(repo_root, prd_file) {
         tracing::warn!(%error,"Deferred operator response replay");
     }
-    let registry_value =
-        crate::coordinator::state::coordinator_state_registry_load(repo_root, &BTreeMap::new())?;
-    let mut registry = TaskRegistry::from_value(&registry_value)?;
+    let reader = crate::coordinator_storage::CoordinatorReader::for_project(
+        &crate::ProjectPaths::from_root(repo_root),
+    )?;
+    let mut registry = reader.saved_registry()?;
     // Runs every cycle: only a registry that really changed is saved.
     let stored = registry.clone();
     let raw_prd = std::fs::read_to_string(prd_file).map_err(|e| MaccError::Io {
@@ -573,14 +574,11 @@ pub fn sync_registry_from_prd_native(
     let reconciled_blocks =
         crate::coordinator::decisions::sync_with_blocks(repo_root, prd_file, &mut registry)?;
     registry.recompute_resource_locks(&now_iso_coordinator());
+    let task_count = registry.tasks.len();
     let changed = registry != stored;
     if changed {
         registry.set_updated_at(now_iso_coordinator());
-        crate::coordinator::state::coordinator_state_registry_save(
-            repo_root,
-            &BTreeMap::new(),
-            &registry.to_value()?,
-        )?;
+        crate::coordinator::state::save_registry(&reader, registry)?;
         crate::coordinator::tick_progress::recovery::registry_published(repo_root);
     }
 
@@ -594,10 +592,7 @@ pub fn sync_registry_from_prd_native(
         let last = LAST_LOG_TS.load(Ordering::Relaxed);
 
         if tasks_changed || now.saturating_sub(last) >= 300 {
-            let _ = log.note(format!(
-                "Registry synced from PRD (tasks={})",
-                registry.tasks.len()
-            ));
+            let _ = log.note(format!("Registry synced from PRD (tasks={task_count})"));
             LAST_LOG_TS.store(now, Ordering::Relaxed);
         }
         if !reconciled_blocks.is_empty() {

@@ -2,6 +2,14 @@
 use super::*;
 use crate::{config::CoordinatorConfig, coordinator::types::CoordinatorEnvConfig};
 
+// Keep the command's resolved storage across nested engine calls, including
+// legacy entry points without an options argument. Never share it across
+// projects or set process-wide defaults for other clients.
+tokio::task_local! {
+    static COMMAND_STORAGE: CoordinatorReader;
+}
+
+#[derive(Clone)]
 pub struct CoordinatorReader {
     pub(super) root: PathBuf,
     pub(crate) sqlite: SqliteStorage,
@@ -11,6 +19,44 @@ pub struct CoordinatorReader {
 }
 
 impl CoordinatorReader {
+    pub(crate) fn current(root: &Path) -> Option<Self> {
+        COMMAND_STORAGE
+            .try_with(|reader| (reader.root == root).then(|| reader.clone()))
+            .ok()
+            .flatten()
+    }
+
+    /// Run a synchronous command using this project's resolved storage.
+    /// Nested calls on the same thread reuse the selection until the command exits.
+    pub fn with_command<T>(
+        paths: &ProjectPaths,
+        cfg: Option<&CoordinatorConfig>,
+        env: &CoordinatorEnvConfig,
+        run: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if Self::current(&paths.root).is_some() {
+            return run();
+        }
+        let reader = Self::configured(paths, cfg, env)?;
+        COMMAND_STORAGE.sync_scope(reader, run)
+    }
+
+    pub fn mode(&self) -> CoordinatorStorageMode {
+        self.mode
+    }
+
+    pub fn registry_path(&self) -> &Path {
+        if self.mode == CoordinatorStorageMode::Json {
+            &self.paths().registry_json_path
+        } else {
+            &self.paths().sqlite_path
+        }
+    }
+
+    pub(crate) fn paths(&self) -> &CoordinatorStoragePaths {
+        &self.sqlite.paths
+    }
+
     pub fn for_project(paths: &ProjectPaths) -> Result<Self> {
         Self::configured(paths, None, &CoordinatorEnvConfig::default())
     }
@@ -20,6 +66,9 @@ impl CoordinatorReader {
         cfg: Option<&CoordinatorConfig>,
         env: &CoordinatorEnvConfig,
     ) -> Result<Self> {
+        if let Some(reader) = Self::current(&paths.root) {
+            return Ok(reader);
+        }
         let saved = if cfg.is_none()
             && paths
                 .config_path
@@ -189,6 +238,33 @@ pub(crate) fn retained_performer_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_storage_is_project_local_and_restored_on_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = ProjectPaths::from_root(temp.path());
+        let other = ProjectPaths::from_root(temp.path().join("other"));
+        let env = CoordinatorEnvConfig {
+            storage_mode: Some("json".into()),
+            ..Default::default()
+        };
+        let result: Result<()> = CoordinatorReader::with_command(&paths, None, &env, || {
+            assert_eq!(
+                CoordinatorReader::for_project(&paths)?.mode,
+                CoordinatorStorageMode::Json
+            );
+            assert_eq!(
+                CoordinatorReader::for_project(&other)?.mode,
+                CoordinatorStorageMode::Sqlite
+            );
+            Err(MaccError::Validation("command failed".into()))
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            CoordinatorReader::for_project(&paths).unwrap().mode,
+            CoordinatorStorageMode::Sqlite
+        );
+    }
 
     #[test]
     fn json_registry_remains_readable_when_heartbeat_storage_is_unavailable() {

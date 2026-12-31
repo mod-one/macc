@@ -17,7 +17,8 @@ use crate::coordinator::{
     is_valid_runtime_transition, is_valid_workflow_transition, RuntimeStatus, WorkflowState,
 };
 use crate::coordinator_storage::{
-    CoordinatorStorage, CoordinatorStorageMode, CoordinatorStoragePaths, JsonStorage, SqliteStorage,
+    CoordinatorReader, CoordinatorStorage, CoordinatorStorageMode, CoordinatorStoragePaths,
+    JsonStorage, SqliteStorage,
 };
 use crate::service::coordinator::{
     coordinator_poll_managed_command_state, coordinator_start_managed_command_process,
@@ -756,6 +757,18 @@ pub fn coordinator_execute_command<E: crate::engine::Engine + ?Sized>(
     command: CoordinatorCommand,
     request: CoordinatorCommandRequest<'_>,
 ) -> Result<CoordinatorCommandResult> {
+    CoordinatorReader::with_command(paths, request.coordinator_cfg, request.env_cfg, || {
+        execute_resolved(engine, paths, command, request)
+    })
+}
+
+fn execute_resolved<E: crate::engine::Engine + ?Sized>(
+    engine: &E,
+    paths: &ProjectPaths,
+    command: CoordinatorCommand,
+    request: CoordinatorCommandRequest<'_>,
+) -> Result<CoordinatorCommandResult> {
+    let reader = CoordinatorReader::for_project(paths)?;
     let mut result = CoordinatorCommandResult::default();
     match command {
         CoordinatorCommand::Run => {
@@ -1054,9 +1067,7 @@ pub fn coordinator_execute_command<E: crate::engine::Engine + ?Sized>(
                     })?,
                 )?
             } else {
-                engine
-                    .coordinator_state_snapshot(&paths.root, &BTreeMap::new())?
-                    .registry
+                reader.registry()?
             };
             result.selected_task = select_next_ready_task_typed(&registry, &config);
         }
@@ -1257,7 +1268,7 @@ pub fn coordinator_execute_command<E: crate::engine::Engine + ?Sized>(
             crate::prd_queue::recovery::cancel_wait(&paths.root)?;
             if drain {
                 let mut active_task_ids = Vec::new();
-                let registry = sqlite.load_registry()?;
+                let registry = reader.saved_registry()?;
                 {
                     for task in registry.tasks {
                         if crate::coordinator::drain::is_pending(&task.state)
@@ -1374,11 +1385,7 @@ pub fn coordinator_execute_command<E: crate::engine::Engine + ?Sized>(
             }
         }
         CoordinatorCommand::Ps => {
-            let storage_paths =
-                crate::coordinator_storage::CoordinatorStoragePaths::from_project_paths(paths);
-            let sqlite = crate::coordinator_storage::SqliteStorage::new(storage_paths);
-            let mut registry = sqlite.load_registry()?;
-            sqlite.overlay_worker_heartbeats(&mut registry)?;
+            let registry = reader.registry()?;
             let mut processes = Vec::new();
 
             let db_pids: Vec<i64> = registry
@@ -1529,52 +1536,31 @@ pub fn coordinator_execute_command<E: crate::engine::Engine + ?Sized>(
 
             result.recovery_report = Some(reports);
         }
-        CoordinatorCommand::KillTask { task_id } => {
-            let storage_paths =
-                crate::coordinator_storage::CoordinatorStoragePaths::from_project_paths(paths);
-            let sqlite = crate::coordinator_storage::SqliteStorage::new(storage_paths);
-            let mut snapshot = sqlite.load_snapshot()?;
-            if let Some(task) = snapshot.registry.find_task_mut(&task_id) {
+        CoordinatorCommand::KillTask { ref task_id }
+        | CoordinatorCommand::AdoptTask { ref task_id } => {
+            let registry = reader.saved_registry()?;
+            let task = registry.find_task(task_id).ok_or_else(|| {
+                MaccError::Validation(format!("Task {task_id} not found in registry"))
+            })?;
+            let mut next = task.clone();
+            let message = if matches!(command, CoordinatorCommand::KillTask { .. }) {
                 if let Some(pid) = task.runtime_pid() {
                     stop_task_process(task, pid)?;
                 }
-                task.state = "blocked".to_string();
-                task.task_runtime.status = Some("idle".to_string());
-                task.clear_assignment();
-                sqlite.save_snapshot(&snapshot)?;
-                if let Some(logger) = request.logger {
-                    let _ = logger.note(format!(
-                        "Task {} process terminated and state reset to blocked.",
-                        task_id
-                    ));
-                }
+                next.state = "blocked".into();
+                next.task_runtime.status = Some("idle".into());
+                next.clear_assignment();
+                format!("Task {task_id} process terminated and state reset to blocked.")
             } else {
-                return Err(MaccError::Validation(format!(
-                    "Task {} not found in registry",
-                    task_id
-                )));
-            }
-        }
-        CoordinatorCommand::AdoptTask { task_id } => {
-            let storage_paths =
-                crate::coordinator_storage::CoordinatorStoragePaths::from_project_paths(paths);
-            let sqlite = crate::coordinator_storage::SqliteStorage::new(storage_paths);
-            let mut snapshot = sqlite.load_snapshot()?;
-            if let Some(task) = snapshot.registry.find_task_mut(&task_id) {
-                task.state = "in_progress".to_string();
-                task.task_runtime.status = Some("running".to_string());
-                sqlite.save_snapshot(&snapshot)?;
-                if let Some(logger) = request.logger {
-                    let _ = logger.note(format!(
-                        "Task {} successfully adopted by coordinator.",
-                        task_id
-                    ));
-                }
-            } else {
-                return Err(MaccError::Validation(format!(
-                    "Task {} not found in registry",
-                    task_id
-                )));
+                next.state = "in_progress".into();
+                next.task_runtime.status = Some("running".into());
+                format!("Task {task_id} successfully adopted by coordinator.")
+            };
+            let mut args = BTreeMap::new();
+            apply_storage_mode_args(&mut args, request.env_cfg, request.coordinator_cfg);
+            crate::coordinator::state::replace_phase_task(paths, &args, task, &next)?;
+            if let Some(logger) = request.logger {
+                let _ = logger.note(message);
             }
         }
     }
@@ -1622,7 +1608,7 @@ pub fn coordinator_stop(paths: &ProjectPaths, reason: &str) -> Result<()> {
 }
 
 pub fn get_coordinator_status(paths: &ProjectPaths) -> Result<CoordinatorStatus> {
-    let reader = crate::coordinator_storage::CoordinatorReader::for_project(paths)?;
+    let reader = CoordinatorReader::for_project(paths)?;
     let sqlite = &reader.sqlite;
     let registry = reader.registry()?;
     let mut status = CoordinatorStatus {
@@ -1897,6 +1883,18 @@ pub fn coordinator_sync<E: crate::engine::Engine + ?Sized>(
     env_cfg: &CoordinatorEnvConfig,
     logger: Option<&dyn CoordinatorLog>,
 ) -> Result<()> {
+    CoordinatorReader::with_command(paths, coordinator_cfg, env_cfg, || {
+        sync_resolved(engine, paths, coordinator_cfg, env_cfg, logger)
+    })
+}
+
+fn sync_resolved<E: crate::engine::Engine + ?Sized>(
+    engine: &E,
+    paths: &ProjectPaths,
+    coordinator_cfg: Option<&CoordinatorConfig>,
+    env_cfg: &CoordinatorEnvConfig,
+    logger: Option<&dyn CoordinatorLog>,
+) -> Result<()> {
     let _queue_transition_lock = crate::prd_queue::transition::begin_sync(
         &paths.root,
         coordinator_cfg,
@@ -1904,14 +1902,13 @@ pub fn coordinator_sync<E: crate::engine::Engine + ?Sized>(
     )?;
     let prd_file =
         crate::prd_queue::active_path(&paths.root, coordinator_cfg, env_cfg.prd.as_deref())?;
-    let storage_mode = coordinator_engine::resolve_storage_mode(env_cfg, coordinator_cfg)?;
+    let reader = CoordinatorReader::for_project(paths)?;
+    let storage_mode = reader.mode;
     if storage_mode != CoordinatorStorageMode::Json {
         crate::coordinator_storage::coordinator_storage_bootstrap_sqlite_from_json(paths)?;
     }
     // Finalize a published range before importing PRD changes or inferring
     // deliveries from history, both of which may change the expected revisions.
-    let reader =
-        crate::coordinator_storage::CoordinatorReader::configured(paths, coordinator_cfg, env_cfg)?;
     crate::coordinator::commit_reconciler::recover_pending(
         &paths.root,
         sync_reference(coordinator_cfg, env_cfg),
@@ -1965,8 +1962,7 @@ pub fn coordinator_sync_prd(
     }
 
     let reference_branch = sync_reference(coordinator_cfg, env_cfg);
-    let reader =
-        crate::coordinator_storage::CoordinatorReader::configured(paths, coordinator_cfg, env_cfg)?;
+    let reader = CoordinatorReader::configured(paths, coordinator_cfg, env_cfg)?;
     commit_reconciler::recover_pending(&paths.root, reference_branch, &reader)?;
     // Read commits on the reference branch
     let commits = commit_reconciler::read_commit_range(&paths.root, None, reference_branch)?;
@@ -2083,8 +2079,7 @@ pub fn coordinator_sync_unmerged_branches(
     }
 
     let base_branch = sync_reference(coordinator_cfg, env_cfg);
-    let reader =
-        crate::coordinator_storage::CoordinatorReader::configured(paths, coordinator_cfg, env_cfg)?;
+    let reader = CoordinatorReader::configured(paths, coordinator_cfg, env_cfg)?;
     let results = commit_reconciler::sync_with_reader(&paths.root, base_branch, &reader)?;
     let merged_tasks: usize = results
         .iter()
@@ -2245,8 +2240,7 @@ pub fn coordinator_block_task(
     clears_when: &str,
     tracking_id: Option<&str>,
 ) -> Result<()> {
-    let reader =
-        crate::coordinator_storage::CoordinatorReader::configured(paths, coordinator_cfg, env_cfg)?;
+    let reader = CoordinatorReader::configured(paths, coordinator_cfg, env_cfg)?;
     // A block committed during private integration must be visible to the
     // final authorization check. Serialize only with the ref update.
     let fence = crate::coordinator::delivery_evidence::publication_lock(&paths.root)?;
@@ -2431,9 +2425,7 @@ pub fn coordinator_list_approvals(
     coordinator_cfg: Option<&CoordinatorConfig>,
     env_cfg: &CoordinatorEnvConfig,
 ) -> Result<Vec<crate::coordinator::approval::PendingApproval>> {
-    let registry =
-        crate::coordinator_storage::CoordinatorReader::configured(paths, coordinator_cfg, env_cfg)?
-            .registry()?;
+    let registry = CoordinatorReader::configured(paths, coordinator_cfg, env_cfg)?.registry()?;
     Ok(crate::coordinator::approval::current_pending_approvals(
         &paths.root,
         &registry,

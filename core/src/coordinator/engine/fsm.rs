@@ -2651,8 +2651,13 @@ pub(crate) async fn run_single_prd_control_plane(
 
     let json_compat = env_cfg.json_compat.unwrap_or(cfg.json_compat);
 
-    let storage_mode = resolve_storage_mode(env_cfg, coordinator)?;
     let storage_paths = crate::ProjectPaths::from_root(repo_root);
+    let storage_mode = crate::coordinator_storage::CoordinatorReader::configured(
+        &storage_paths,
+        coordinator,
+        env_cfg,
+    )?
+    .mode;
     sync_storage_with_startup_reconcile(&storage_paths, storage_mode, json_compat, logger)?;
     crate::coordinator::tick_progress::recovery::scoped(repo_root, &run_id, next_epoch, || {
         crate::coordinator::delivery_evidence::reconcile_before_dispatch(

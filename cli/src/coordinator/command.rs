@@ -3,9 +3,8 @@ use crate::coordinator::legacy_helpers::NativeCoordinatorLogger;
 use crate::coordinator::render::print_status_summary;
 #[cfg(unix)]
 use libc;
-use macc_core::coordinator::engine as coordinator_engine;
 use macc_core::coordinator::types::CoordinatorEnvConfig;
-use macc_core::coordinator_storage::CoordinatorStorageMode;
+use macc_core::coordinator_storage::CoordinatorReader;
 use macc_core::process_ownership::{ProcessHandle, ProcessKind};
 use macc_core::service::coordinator_workflow::{
     coordinator_command_emits_runtime_events, coordinator_command_from_name, CoordinatorCommand,
@@ -117,7 +116,7 @@ impl ProjectContext {
 pub fn handle(
     absolute_cwd: &Path,
     engine: &crate::services::engine_provider::SharedEngine,
-    mut input: CoordinatorCommandInput,
+    input: CoordinatorCommandInput,
 ) -> Result<()> {
     let context = ProjectContext::load(absolute_cwd, engine)?;
     if input.preflight_only {
@@ -131,6 +130,19 @@ pub fn handle(
     if input.command_name == "sessions" {
         return handle_sessions_command(&context.paths.root, &input.extra_args);
     }
+    CoordinatorReader::with_command(
+        &context.paths,
+        context.coordinator_cfg.as_ref(),
+        &input.env_cfg.clone(),
+        || handle_resolved(&context, engine, input),
+    )
+}
+
+fn handle_resolved(
+    context: &ProjectContext,
+    engine: &crate::services::engine_provider::SharedEngine,
+    mut input: CoordinatorCommandInput,
+) -> Result<()> {
     if input.command_name == "prds" {
         if !matches!(
             input
@@ -306,16 +318,10 @@ Performers cannot commit without it. Fix this first:\n\
         // Supervisor is intentionally not spawned here — it is started inside
         // launch_coordinator_with_client after the coordinator child is known.
         let _ = macc_core::ensure_embedded_automation_scripts(paths)?;
-        if let Ok(effective_storage_mode) =
-            coordinator_engine::resolve_storage_mode(&input.env_cfg, coordinator_cfg)
-        {
-            let mode_raw = match effective_storage_mode {
-                CoordinatorStorageMode::Json => "json",
-                CoordinatorStorageMode::DualWrite => "dual-write",
-                CoordinatorStorageMode::Sqlite => "sqlite",
-            };
-            std::env::set_var("COORDINATOR_STORAGE_MODE", mode_raw);
-        }
+        std::env::set_var(
+            "COORDINATOR_STORAGE_MODE",
+            CoordinatorReader::for_project(paths)?.mode().as_str(),
+        );
         if let Some(debounce_ms) = input
             .env_cfg
             .mirror_json_debounce_ms
@@ -347,16 +353,10 @@ Performers cannot commit without it. Fix this first:\n\
 
     let _ = macc_core::ensure_embedded_automation_scripts(paths)?;
 
-    if let Ok(effective_storage_mode) =
-        coordinator_engine::resolve_storage_mode(&input.env_cfg, coordinator_cfg)
-    {
-        let mode_raw = match effective_storage_mode {
-            CoordinatorStorageMode::Json => "json",
-            CoordinatorStorageMode::DualWrite => "dual-write",
-            CoordinatorStorageMode::Sqlite => "sqlite",
-        };
-        std::env::set_var("COORDINATOR_STORAGE_MODE", mode_raw);
-    }
+    std::env::set_var(
+        "COORDINATOR_STORAGE_MODE",
+        CoordinatorReader::for_project(paths)?.mode().as_str(),
+    );
     if let Some(debounce_ms) = input
         .env_cfg
         .mirror_json_debounce_ms
@@ -517,7 +517,10 @@ Performers cannot commit without it. Fix this first:\n\
     }
 
     if let Some(status) = response.status {
-        print_status_summary(&paths.root, &status);
+        print_status_summary(
+            CoordinatorReader::for_project(paths)?.registry_path(),
+            &status,
+        );
     }
     if let Some(processes) = response.processes {
         println!(

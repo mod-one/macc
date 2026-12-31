@@ -71,6 +71,16 @@ pub enum CoordinatorStorageMode {
     Sqlite,
 }
 
+impl CoordinatorStorageMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::DualWrite => "dual-write",
+            Self::Sqlite => "sqlite",
+        }
+    }
+}
+
 impl FromStr for CoordinatorStorageMode {
     type Err = String;
 
@@ -253,6 +263,55 @@ pub struct SloWarningMutation {
     pub value: i64,
     pub suggestion: String,
     pub now: String,
+}
+
+impl MergePendingMutation {
+    pub(crate) fn apply(&self, task: &mut Task) {
+        task.task_runtime.merge_result_pending = Some(true);
+        task.task_runtime.merge_result_file = Some(self.result_file.clone());
+        task.task_runtime.merge_worker_pid = self.pid;
+        task.task_runtime.merge_result_started_at = Some(self.now.clone());
+        task.updated_at = Some(self.now.clone());
+    }
+}
+
+impl MergeProcessedMutation {
+    pub(crate) fn apply(&self, task: &mut Task) {
+        task.task_runtime.merge_result_pending = Some(false);
+        task.task_runtime.merge_result_file = None;
+        task.task_runtime.merge_worker_pid = None;
+        if !self.result_file.is_empty() {
+            task.task_runtime.last_merge_result_file = Some(self.result_file.clone());
+        }
+        if !self.status.is_empty() {
+            task.task_runtime.last_merge_result_status = Some(self.status.clone());
+        }
+        if let Some(rc) = self.rc {
+            task.task_runtime.last_merge_result_rc = Some(rc);
+        }
+        task.task_runtime.last_merge_result_at = Some(self.now.clone());
+        task.updated_at = Some(self.now.clone());
+    }
+}
+
+impl RetryIncrementMutation {
+    pub(crate) fn apply(&self, task: &mut Task) {
+        task.task_runtime.increment_retries();
+        task.updated_at = Some(self.now.clone());
+    }
+}
+
+impl SloWarningMutation {
+    pub(crate) fn apply(&self, task: &mut Task) {
+        task.task_runtime.upsert_slo_warning(
+            &self.metric,
+            self.threshold,
+            self.value,
+            &self.suggestion,
+            &self.now,
+        );
+        task.updated_at = Some(self.now.clone());
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1755,125 +1814,22 @@ impl SqliteStorage {
     }
 
     pub fn set_merge_pending(&self, change: &MergePendingMutation) -> Result<()> {
-        let mut conn = self.open()?;
-        self.init_schema(&conn)?;
-        let tx = write_transaction(&mut conn)?;
-
-        let task_raw: String = tx
-            .query_row(
-                "SELECT payload_json FROM tasks WHERE task_id=?1",
-                params![change.task_id],
-                |row| row.get(0),
-            )
-            .map_err(sql_err)?;
-        let mut task = parse_task_payload(&change.task_id, &task_raw)?;
-        task.task_runtime.merge_result_pending = Some(true);
-        task.task_runtime.merge_result_file = Some(change.result_file.clone());
-        task.task_runtime.merge_worker_pid = change.pid;
-        task.task_runtime.merge_result_started_at = Some(change.now.clone());
-        task.updated_at = Some(change.now.clone());
-
-        let state = task.state.clone();
-        let title = task.title.clone().unwrap_or_default();
-        let priority = task.priority.clone().unwrap_or_default();
-        let tool = task.tool.clone().unwrap_or_default();
-        let payload = serde_json::to_string(&task).map_err(|e| MaccError::Storage {
-            backend: "sqlite",
-            message: format!("Failed to serialize task payload: {}", e),
-        })?;
-        tx.execute(
-            "UPDATE tasks SET state=?2, title=?3, priority=?4, tool=?5, payload_json=?6, updated_at=?7 WHERE task_id=?1",
-            params![change.task_id, state, title, priority, tool, payload, change.now],
-        )
-        .map_err(sql_err)?;
-
-        self.upsert_task_runtime_row(&tx, &task, &change.now)?;
-        tx.commit().map_err(sql_err)?;
-        Ok(())
+        self.edit_runtime(&change.task_id, &change.now, |task| change.apply(task))
     }
 
     pub fn set_merge_processed(&self, change: &MergeProcessedMutation) -> Result<()> {
-        let mut conn = self.open()?;
-        self.init_schema(&conn)?;
-        let tx = write_transaction(&mut conn)?;
-
-        let task_raw: String = tx
-            .query_row(
-                "SELECT payload_json FROM tasks WHERE task_id=?1",
-                params![change.task_id],
-                |row| row.get(0),
-            )
-            .map_err(sql_err)?;
-        let mut task = parse_task_payload(&change.task_id, &task_raw)?;
-        task.task_runtime.merge_result_pending = Some(false);
-        task.task_runtime.merge_result_file = None;
-        task.task_runtime.merge_worker_pid = None;
-        if !change.result_file.is_empty() {
-            task.task_runtime.last_merge_result_file = Some(change.result_file.clone());
-        }
-        if !change.status.is_empty() {
-            task.task_runtime.last_merge_result_status = Some(change.status.clone());
-        }
-        if let Some(rc) = change.rc {
-            task.task_runtime.last_merge_result_rc = Some(rc);
-        }
-        task.task_runtime.last_merge_result_at = Some(change.now.clone());
-        task.updated_at = Some(change.now.clone());
-
-        let state = task.state.clone();
-        let title = task.title.clone().unwrap_or_default();
-        let priority = task.priority.clone().unwrap_or_default();
-        let tool = task.tool.clone().unwrap_or_default();
-        let payload = serde_json::to_string(&task).map_err(|e| MaccError::Storage {
-            backend: "sqlite",
-            message: format!("Failed to serialize task payload: {}", e),
-        })?;
-        tx.execute(
-            "UPDATE tasks SET state=?2, title=?3, priority=?4, tool=?5, payload_json=?6, updated_at=?7 WHERE task_id=?1",
-            params![change.task_id, state, title, priority, tool, payload, change.now],
-        )
-        .map_err(sql_err)?;
-
-        self.upsert_task_runtime_row(&tx, &task, &change.now)?;
-        tx.commit().map_err(sql_err)?;
-        Ok(())
+        self.edit_runtime(&change.task_id, &change.now, |task| change.apply(task))
     }
 
     pub fn increment_retries(&self, change: &RetryIncrementMutation) -> Result<()> {
-        let mut conn = self.open()?;
-        self.init_schema(&conn)?;
-        let tx = write_transaction(&mut conn)?;
-
-        let task_raw: String = tx
-            .query_row(
-                "SELECT payload_json FROM tasks WHERE task_id=?1",
-                params![change.task_id],
-                |row| row.get(0),
-            )
-            .map_err(sql_err)?;
-        let mut task = parse_task_payload(&change.task_id, &task_raw)?;
-        task.task_runtime.increment_retries();
-        task.updated_at = Some(change.now.clone());
-
-        let state = task.state.clone();
-        let title = task.title.clone().unwrap_or_default();
-        let priority = task.priority.clone().unwrap_or_default();
-        let tool = task.tool.clone().unwrap_or_default();
-        let payload = serde_json::to_string(&task).map_err(|e| MaccError::Storage {
-            backend: "sqlite",
-            message: format!("Failed to serialize task payload: {}", e),
-        })?;
-        tx.execute(
-            "UPDATE tasks SET state=?2, title=?3, priority=?4, tool=?5, payload_json=?6, updated_at=?7 WHERE task_id=?1",
-            params![change.task_id, state, title, priority, tool, payload, change.now],
-        )
-        .map_err(sql_err)?;
-        self.upsert_task_runtime_row(&tx, &task, &change.now)?;
-        tx.commit().map_err(sql_err)?;
-        Ok(())
+        self.edit_runtime(&change.task_id, &change.now, |task| change.apply(task))
     }
 
     pub fn upsert_slo_warning(&self, change: &SloWarningMutation) -> Result<()> {
+        self.edit_runtime(&change.task_id, &change.now, |task| change.apply(task))
+    }
+
+    fn edit_runtime(&self, task_id: &str, now: &str, edit: impl FnOnce(&mut Task)) -> Result<()> {
         let mut conn = self.open()?;
         self.init_schema(&conn)?;
         let tx = write_transaction(&mut conn)?;
@@ -1881,20 +1837,12 @@ impl SqliteStorage {
         let task_raw: String = tx
             .query_row(
                 "SELECT payload_json FROM tasks WHERE task_id=?1",
-                params![change.task_id],
+                params![task_id],
                 |row| row.get(0),
             )
             .map_err(sql_err)?;
-        let mut task = parse_task_payload(&change.task_id, &task_raw)?;
-        task.task_runtime.upsert_slo_warning(
-            &change.metric,
-            change.threshold,
-            change.value,
-            &change.suggestion,
-            &change.now,
-        );
-        task.updated_at = Some(change.now.clone());
-
+        let mut task = parse_task_payload(task_id, &task_raw)?;
+        edit(&mut task);
         let state = task.state.clone();
         let title = task.title.clone().unwrap_or_default();
         let priority = task.priority.clone().unwrap_or_default();
@@ -1905,10 +1853,11 @@ impl SqliteStorage {
         })?;
         tx.execute(
             "UPDATE tasks SET state=?2, title=?3, priority=?4, tool=?5, payload_json=?6, updated_at=?7 WHERE task_id=?1",
-            params![change.task_id, state, title, priority, tool, payload, change.now],
+            params![task_id, state, title, priority, tool, payload, now],
         )
         .map_err(sql_err)?;
-        self.upsert_task_runtime_row(&tx, &task, &change.now)?;
+
+        self.upsert_task_runtime_row(&tx, &task, now)?;
         tx.commit().map_err(sql_err)?;
         Ok(())
     }
@@ -2741,7 +2690,9 @@ pub fn sync_coordinator_storage(
 pub fn coordinator_storage_bootstrap_sqlite_from_json(
     project_paths: &ProjectPaths,
 ) -> Result<bool> {
-    let paths = CoordinatorStoragePaths::from_project_paths(project_paths);
+    let paths = CoordinatorReader::for_project(project_paths)?
+        .paths()
+        .clone();
     let sqlite = SqliteStorage::new(paths.clone());
     if sqlite.has_snapshot_data()? {
         return Ok(false);
@@ -2780,7 +2731,9 @@ pub(crate) fn coordinator_events_export_v1(project_paths: &ProjectPaths) -> Resu
 }
 
 fn export_snapshot(project_paths: &ProjectPaths, require_v1: bool) -> Result<()> {
-    let paths = CoordinatorStoragePaths::from_project_paths(project_paths);
+    let paths = CoordinatorReader::for_project(project_paths)?
+        .paths()
+        .clone();
     let json_store = JsonStorage::new(paths.clone());
     let sqlite_store = SqliteStorage::new(paths);
     let _guard = lock_json_registry(&json_store.paths.registry_json_path)?;
@@ -2789,7 +2742,9 @@ fn export_snapshot(project_paths: &ProjectPaths, require_v1: bool) -> Result<()>
 }
 
 pub fn coordinator_storage_verify_parity(project_paths: &ProjectPaths) -> Result<()> {
-    let paths = CoordinatorStoragePaths::from_project_paths(project_paths);
+    let paths = CoordinatorReader::for_project(project_paths)?
+        .paths()
+        .clone();
     let json_store = JsonStorage::new(paths.clone());
     let sqlite_store = SqliteStorage::new(paths);
     let json_snapshot = json_store.load_snapshot()?;

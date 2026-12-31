@@ -13,14 +13,12 @@ pub fn reconcile_before_dispatch(
     env: &CoordinatorEnvConfig,
     logger: Option<&dyn CoordinatorLog>,
 ) -> Result<()> {
-    crate::coordinator::control_plane::sync_registry_from_prd_native(root, prd, logger)?;
-    crate::service::coordinator_workflow::coordinator_sync_prd(
-        &ProjectPaths::from_root(root),
-        config,
-        env,
-        logger,
-    )?;
-    crate::coordinator::resume_check::replay_at_startup(root, prd, config, env)
+    let paths = ProjectPaths::from_root(root);
+    crate::coordinator_storage::CoordinatorReader::with_command(&paths, config, env, || {
+        crate::coordinator::control_plane::sync_registry_from_prd_native(root, prd, logger)?;
+        crate::service::coordinator_workflow::coordinator_sync_prd(&paths, config, env, logger)?;
+        crate::coordinator::resume_check::replay_at_startup(root, prd, config, env)
+    })
 }
 
 /// Hold the same fence as the authoritative approval writer through publication.

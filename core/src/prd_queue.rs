@@ -548,11 +548,10 @@ fn incomplete_tasks(
 
 fn prepare_registry_transition(
     paths: &crate::ProjectPaths,
-    storage: &crate::coordinator_storage::SqliteStorage,
+    storage: &dyn crate::coordinator_storage::CoordinatorStorage,
     progress: &mut Progress,
     entry: &Entry,
 ) -> Result<()> {
-    use crate::coordinator_storage::CoordinatorStorage;
     // Preserve completed registry tasks for diagnostics before the next PRD sync replaces them.
     let mut snapshot = storage.load_snapshot()?;
     let unsafe_tasks = delivery::unfinished_outside(&snapshot.registry, entry);
@@ -629,7 +628,9 @@ async fn run_queue(
     env: &crate::coordinator::types::CoordinatorEnvConfig,
     logger: Option<&dyn crate::coordinator::control_plane::CoordinatorLog>,
 ) -> Result<()> {
-    use crate::coordinator_storage::CoordinatorStorage;
+    use crate::coordinator_storage::{
+        CoordinatorReader, CoordinatorStorage, CoordinatorStorageMode, JsonStorage, SqliteStorage,
+    };
     let entries = validate(root, &config.prd_files)?;
     let mut progress = transition::reconcile_locked(root, config)?;
     progress.entries = entries;
@@ -637,9 +638,19 @@ async fn run_queue(
         return Err(invalid("Invalid PRD queue cursor"));
     }
     let paths = crate::ProjectPaths::from_root(root);
-    let storage = crate::coordinator_storage::SqliteStorage::new(
-        crate::coordinator_storage::CoordinatorStoragePaths::from_project_paths(&paths),
-    );
+    // Run history and control signals always use SQLite. Task delivery and
+    // transition archives must use the same registry as the entry's dispatcher.
+    let reader = CoordinatorReader::configured(&paths, Some(config), env)?;
+    let storage = SqliteStorage::new(reader.paths().clone());
+    let json;
+    let registry_store: &(dyn CoordinatorStorage + Sync) =
+        if reader.mode == CoordinatorStorageMode::Json {
+            json = JsonStorage::new(reader.paths().clone());
+            &json
+        } else {
+            crate::coordinator_storage::coordinator_storage_bootstrap_sqlite_from_json(&paths)?;
+            &storage
+        };
     continuity::finish_switch(&paths, config, &mut progress)?;
     // A new queue is only prepared in memory by transition reconciliation.
     // Publish it before refreshing concurrent supervised revisions below.
@@ -659,7 +670,7 @@ async fn run_queue(
             save(root, &progress)?;
             return Err(invalid(reason));
         }
-        prepare_registry_transition(&paths, &storage, &mut progress, &entry)?;
+        prepare_registry_transition(&paths, registry_store, &mut progress, &entry)?;
         // A stopped queue may already contain the complete native wait. Recheck
         // it before spending a run on workers that cannot make progress.
         if progress.status == "blocked" {
@@ -728,8 +739,8 @@ async fn run_queue(
             if inspect(&root.join(&entry.path))?.0.fingerprint != entry.fingerprint {
                 return Err(invalid(format!("PRD changed during execution: {}; review and reset queue progress before continuing", entry.path)));
             }
-            let snapshot = storage.load_snapshot()?;
-            let incomplete = incomplete_tasks(&entry, &snapshot.registry);
+            let registry = reader.saved_registry()?;
+            let incomplete = incomplete_tasks(&entry, &registry);
             if incomplete.is_empty() {
                 // Retire historical checkpoints before the next PRD replaces
                 // this registry. Evidence and delivery state remain intact.
@@ -740,7 +751,7 @@ async fn run_queue(
                     return Ok(false);
                 }
                 let reasons: Vec<_> = incomplete.iter().map(|id| {
-                    match snapshot.registry.find_task(id) {
+                    match registry.find_task(id) {
                         Some(task) if task.is_merged() => format!(
                             "{id}: merged but gate requires {:?}, recorded {:?}",
                             task.gate.as_ref().map(|gate| gate.required_verdict),
@@ -829,14 +840,14 @@ async fn run_queue(
             }
             return Err(error);
         }
-        let completed = storage.load_snapshot()?;
+        let completed = reader.saved_registry()?;
         crate::atomic_write(
             &paths,
             &root.join(format!(
                 ".macc/state/prd-queue-completed-{}.json",
                 progress.next
             )),
-            &serde_json::to_vec_pretty(&completed.registry).map_err(|e| invalid(e.to_string()))?,
+            &serde_json::to_vec_pretty(&completed).map_err(|e| invalid(e.to_string()))?,
         )?;
         crate::coordinator::helpers::append_coordinator_event_with_severity(
             root,

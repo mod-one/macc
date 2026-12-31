@@ -2,7 +2,7 @@
 use super::*;
 use crate::coordinator::model::TaskRegistry;
 use crate::coordinator_storage::{
-    CoordinatorStorage, CoordinatorStoragePaths, JsonStorage, SqliteStorage,
+    CoordinatorReader, CoordinatorStorage, JsonStorage, SqliteStorage,
 };
 use crate::{config::CoordinatorConfig, ProjectPaths};
 use std::time::Duration;
@@ -13,15 +13,18 @@ fn blocked(reason: impl std::fmt::Display) -> MaccError {
     invalid(format!("{CODE}: {reason}. Review `macc coordinator prds check` and `macc coordinator prds status`; explicitly accept an intended change with `macc coordinator prds reset`. Existing work is preserved; application source repair cannot resolve a queue transition."))
 }
 pub(super) fn registry(root: &Path, config: &CoordinatorConfig) -> Result<TaskRegistry> {
-    let paths = ProjectPaths::from_root(root);
-    let mut storage = CoordinatorStoragePaths::from_project_paths(&paths);
-    if let Some(file) = &config.task_registry_file {
-        storage.registry_json_path = root.join(file);
-    }
-    if config.storage_mode.as_deref() != Some("json") && storage.sqlite_path.exists() {
-        SqliteStorage::new(storage).load_registry()
+    let reader = CoordinatorReader::configured(
+        &ProjectPaths::from_root(root),
+        Some(config),
+        &Default::default(),
+    )?;
+    if reader.uses_sqlite() {
+        reader.saved_registry()
     } else {
-        Ok(JsonStorage::new(storage).load_snapshot()?.registry)
+        // Before the first SQLite bootstrap a legacy JSON registry may still own work.
+        Ok(JsonStorage::new(reader.paths().clone())
+            .load_snapshot()?
+            .registry)
     }
 }
 fn quiescent(root: &Path, config: &CoordinatorConfig) -> Result<TaskRegistry> {
@@ -145,11 +148,13 @@ fn preserve_deliveries(root: &Path, config: &CoordinatorConfig) -> Result<()> {
             current.external_merged_task_ids.insert(task.id.clone());
         }
     }
-    let mut paths = CoordinatorStoragePaths::from_project_paths(&ProjectPaths::from_root(root));
-    if let Some(file) = &config.task_registry_file {
-        paths.registry_json_path = root.join(file);
-    }
-    if config.storage_mode.as_deref() == Some("json") || !paths.sqlite_path.exists() {
+    let reader = CoordinatorReader::configured(
+        &ProjectPaths::from_root(root),
+        Some(config),
+        &Default::default(),
+    )?;
+    let paths = reader.paths().clone();
+    if !reader.uses_sqlite() {
         let store = JsonStorage::new(paths);
         let mut snapshot = store.load_snapshot()?;
         snapshot.registry = current;
