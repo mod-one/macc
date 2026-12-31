@@ -42,6 +42,124 @@ fn sync(root: &Path) -> Result<Vec<SyncBranchResult>> {
     )
 }
 
+fn second_branch(root: &Path, file: &str) {
+    git(root, &["switch", "-qc", "second", "main"]);
+    commit(root, file, "second delivery", "feat: TASK-002 - delivery");
+    git(root, &["switch", "-q", "main"]);
+}
+
+#[test]
+fn disjoint_deliveries_chain_verified_publications_in_one_sync() {
+    let (temp, store) = fixture();
+    let root = temp.path();
+    second_branch(root, "independent");
+    let start = git(root, &["rev-parse", "main"]);
+    let results = sync(root).unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(
+        results.iter().all(|r| r.status == SyncBranchStatus::Merged),
+        "{results:?}"
+    );
+    let registry = store.load_registry().unwrap();
+    let mut previous = start;
+    for (branch, id) in [("release", "TASK-001"), ("second", "TASK-002")] {
+        let task = registry.find_task(id).unwrap();
+        assert!(task.is_merged());
+        let published = task.task_runtime.extra["sync_publication_sha"]
+            .as_str()
+            .unwrap();
+        let source = git(root, &["rev-parse", branch]);
+        assert_eq!(
+            git(root, &["show", "-s", "--format=%P", published]),
+            format!("{previous} {source}")
+        );
+        previous = published.to_owned();
+    }
+    assert_eq!(git(root, &["rev-parse", "main"]), previous);
+    assert_eq!(
+        fs::read_to_string(root.join("delivery")).unwrap(),
+        "changes"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("independent")).unwrap(),
+        "second delivery"
+    );
+    assert!(!root.join(".macc/state/sync-publication.json").exists());
+}
+
+#[test]
+fn conflicting_second_delivery_preserves_the_first_and_the_source() {
+    let (temp, store) = fixture();
+    let root = temp.path();
+    second_branch(root, "delivery");
+    let second = git(root, &["rev-parse", "second"]);
+    let results = sync(root).unwrap();
+    assert_eq!(results[0].status, SyncBranchStatus::Merged);
+    assert_eq!(results[1].status, SyncBranchStatus::MergeFailed);
+    let reason = results[1].detail.as_deref().unwrap();
+    assert!(
+        reason.contains("CONFLICT") && reason.contains("delivery"),
+        "{reason}"
+    );
+    let registry = store.load_registry().unwrap();
+    assert!(registry.find_task("TASK-001").unwrap().is_merged());
+    assert_eq!(registry.find_task("TASK-002").unwrap().state, "todo");
+    assert_eq!(git(root, &["rev-parse", "second"]), second);
+    assert_eq!(
+        fs::read_to_string(root.join("delivery")).unwrap(),
+        "changes"
+    );
+    assert_eq!(git(root, &["rev-list", "--count", "--merges", "main"]), "1");
+}
+
+#[test]
+fn external_advance_after_first_publication_stops_sync_and_allows_receipt_recovery() {
+    let (temp, store) = fixture();
+    let root = temp.path();
+    second_branch(root, "independent");
+    install_hook(
+        root,
+        "post-merge",
+        r#"
+        test "$(git symbolic-ref -q HEAD)" = refs/heads/main || exit 0
+        git commit --allow-empty -qm 'concurrent writer'
+    "#,
+    );
+    let error = sync(root).unwrap_err().to_string();
+    assert!(
+        error.contains("refs/heads/main") && error.contains("moved"),
+        "{error}"
+    );
+    let external = git(root, &["rev-parse", "main"]);
+    assert_eq!(
+        git(root, &["log", "-1", "--format=%s"]),
+        "concurrent writer"
+    );
+    assert!(root.join(".macc/state/sync-publication.json").exists());
+    assert!(!root.join("independent").exists());
+    assert_eq!(
+        store
+            .load_registry()
+            .unwrap()
+            .find_task("TASK-002")
+            .unwrap()
+            .state,
+        "todo"
+    );
+
+    fs::remove_file(root.join(".git/hooks/post-merge")).unwrap();
+    let results = sync(root).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].branch, "second");
+    assert_eq!(results[0].status, SyncBranchStatus::Merged);
+    assert_eq!(git(root, &["rev-parse", "main^1"]), external);
+    assert_eq!(git(root, &["rev-list", "--count", "--merges", "main"]), "2");
+    let registry = store.load_registry().unwrap();
+    assert!(registry.find_task("TASK-001").unwrap().is_merged());
+    assert!(registry.find_task("TASK-002").unwrap().is_merged());
+    assert!(!root.join(".macc/state/sync-publication.json").exists());
+}
+
 fn block(root: &Path, id: &str) {
     coordinator_block_task(
         &ProjectPaths::from_root(root),

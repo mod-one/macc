@@ -370,10 +370,10 @@ fn sync(
             "Local branch 'refs/heads/{base_branch}' changed during sync. Retry coordinator sync."
         )));
     }
-    let mut base = tip.sha.clone();
+    let mut base = tip.clone();
     let mut results = Vec::new();
     for (branch, head) in branches {
-        let Some(candidate) = Candidate::discover(root, branch, &base, head)? else {
+        let Some(candidate) = Candidate::discover(root, branch, &base.sha, head)? else {
             continue;
         };
         if candidate.ids.is_empty() {
@@ -423,9 +423,15 @@ fn sync(
         let integration = IntegrationWorktree::acquire(root, base_branch)?;
         let published = approved.publish(root, &integration, base_branch, registry, reader);
         integration.reset()?;
+        // Only our exact publication advances the expected base. A checkout
+        // hook or another writer can move the ref even when Git exits zero.
+        // Leave the receipt for recovery if we cannot confirm the new tip.
+        if let Ok((sha, _)) = &published {
+            base.sha.clone_from(sha);
+        }
+        base.verify(root)?;
         match published {
-            Ok((sha, staged)) => {
-                base = sha;
+            Ok((_, staged)) => {
                 if let Some(receipt) = staged {
                     *registry = receipt.finish(
                         root,

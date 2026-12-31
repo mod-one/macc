@@ -631,6 +631,7 @@ pub async fn commits_ahead_of_base_async(
 
 /// A short local branch name and the exact commit used for a delivery check.
 /// Never pass a configured branch to Git's revision parser (tags take precedence).
+#[derive(Clone)]
 pub(crate) struct LocalBranchTip {
     pub name: String,
     pub sha: String,
