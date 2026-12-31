@@ -119,7 +119,7 @@ pub(super) fn clear(root: &Path) -> Result<()> {
 
 pub(crate) fn recover_pending(
     root: &Path,
-    reference: &str,
+    branch: &git::LocalBranchTip,
     reader: &CoordinatorReader,
 ) -> Result<()> {
     let path = root.join(JOURNAL);
@@ -133,21 +133,22 @@ pub(crate) fn recover_pending(
         Err(e) => return Err(error(e)),
     };
     let receipt: Receipt = serde_json::from_slice(&bytes).map_err(error)?;
+    let reference = branch.name.as_str();
     if receipt.reference != reference {
         return Err(error(format!(
             "pending publication on {}",
             receipt.reference
         )));
     }
-    let tip = git::resolve_ref(root, &format!("refs/heads/{reference}"))
-        .ok_or_else(|| error(format!("missing branch {reference}")))?;
-    if tip == receipt.base {
+    branch.verify(root)?;
+    let tip = &branch.sha;
+    if tip == &receipt.base {
         // Interrupted before Git moved the ref. Run normal authorization again.
         return clear(root);
     }
     if receipt.merge.len() != tip.len()
         || !receipt.merge.bytes().all(|b| b.is_ascii_hexdigit())
-        || !git::merge_base_is_ancestor(root, &receipt.merge, &tip)?
+        || !git::merge_base_is_ancestor(root, &receipt.merge, tip)?
         || git::resolve_ref(root, &format!("{}^1", receipt.merge)).as_ref() != Some(&receipt.base)
         || git::resolve_ref(root, &format!("{}^2", receipt.merge)).as_ref() != Some(&receipt.source)
     {

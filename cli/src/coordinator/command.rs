@@ -995,13 +995,7 @@ fn run_reference_branch_preflight(
         return Ok(());
     }
 
-    // Resolve reference_branch from env_cfg > coordinator_cfg > default.
-    let reference_branch = input
-        .env_cfg
-        .reference_branch
-        .clone()
-        .or_else(|| coordinator_cfg.and_then(|c| c.reference_branch.clone()))
-        .unwrap_or_else(|| "main".to_string());
+    let reference_branch = input.env_cfg.delivery_branch(coordinator_cfg).to_owned();
 
     let report = engine
         .inspect_reference_preflight(paths, &reference_branch, &cfg)

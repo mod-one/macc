@@ -1494,17 +1494,7 @@ fn execute_resolved<E: crate::engine::Engine + ?Sized>(
             }
 
             // ── §11.2 canonical classification via execute_startup_recovery_sweep ──
-            let reference_branch = request
-                .env_cfg
-                .reference_branch
-                .as_deref()
-                .or_else(|| {
-                    request
-                        .coordinator_cfg
-                        .and_then(|c| c.reference_branch.as_deref())
-                })
-                .unwrap_or("main");
-
+            let reference_branch = request.env_cfg.delivery_branch(request.coordinator_cfg);
             let sweep_entries = crate::coordinator::state_runtime::execute_startup_recovery_sweep(
                 &paths.root,
                 reference_branch,
@@ -1866,14 +1856,17 @@ pub fn coordinator_cleanup(
     Ok(())
 }
 
-fn sync_reference<'a>(
-    cfg: Option<&'a CoordinatorConfig>,
-    env: &'a CoordinatorEnvConfig,
-) -> &'a str {
-    env.reference_branch
-        .as_deref()
-        .or_else(|| cfg.and_then(|c| c.reference_branch.as_deref()))
-        .unwrap_or("main")
+/// Pin the local commit before importing the PRD. Recover any publication
+/// receipt first, while the expected registry revisions are still intact.
+pub(crate) fn prepare_history(
+    paths: &ProjectPaths,
+    cfg: Option<&CoordinatorConfig>,
+    env: &CoordinatorEnvConfig,
+    reader: &CoordinatorReader,
+) -> Result<crate::git::LocalBranchTip> {
+    let tip = crate::git::LocalBranchTip::resolve(&paths.root, env.delivery_branch(cfg))?;
+    crate::coordinator::commit_reconciler::recover_pending(&paths.root, &tip, reader)?;
+    Ok(tip)
 }
 
 pub fn coordinator_sync<E: crate::engine::Engine + ?Sized>(
@@ -1907,21 +1900,15 @@ fn sync_resolved<E: crate::engine::Engine + ?Sized>(
     if storage_mode != CoordinatorStorageMode::Json {
         crate::coordinator_storage::coordinator_storage_bootstrap_sqlite_from_json(paths)?;
     }
-    // Finalize a published range before importing PRD changes or inferring
-    // deliveries from history, both of which may change the expected revisions.
-    crate::coordinator::commit_reconciler::recover_pending(
-        &paths.root,
-        sync_reference(coordinator_cfg, env_cfg),
-        &reader,
-    )?;
+    let tip = prepare_history(paths, coordinator_cfg, env_cfg, &reader)?;
     engine.coordinator_sync_registry_from_prd_with_logger(&paths.root, &prd_file, logger)?;
     // Reconcile task states from commit history on the reference branch.
-    coordinator_sync_prd(paths, coordinator_cfg, env_cfg, logger)?;
+    sync_history_at(paths, &reader, &tip, logger)?;
     let sync_unmerged_branches = coordinator_cfg
         .map(|cfg| cfg.sync_unmerged_branches)
         .unwrap_or(true);
     if sync_unmerged_branches {
-        coordinator_sync_unmerged_branches(paths, coordinator_cfg, env_cfg, logger)?;
+        sync_unmerged_at(paths, &reader, &tip, logger)?;
     }
     for diagnostic in crate::session_store::checkpoints::recovery::diagnostics(&paths.root)? {
         tracing::warn!(diagnostic=%diagnostic,"Checkpoint recovery is pending");
@@ -1954,6 +1941,17 @@ pub fn coordinator_sync_prd(
     env_cfg: &CoordinatorEnvConfig,
     logger: Option<&dyn CoordinatorLog>,
 ) -> Result<crate::coordinator::commit_reconciler::ReconcileReport> {
+    let reader = CoordinatorReader::configured(paths, coordinator_cfg, env_cfg)?;
+    let tip = prepare_history(paths, coordinator_cfg, env_cfg, &reader)?;
+    sync_history_at(paths, &reader, &tip, logger)
+}
+
+pub(crate) fn sync_history_at(
+    paths: &ProjectPaths,
+    reader: &CoordinatorReader,
+    tip: &crate::git::LocalBranchTip,
+    logger: Option<&dyn CoordinatorLog>,
+) -> Result<crate::coordinator::commit_reconciler::ReconcileReport> {
     use crate::coordinator::commit_reconciler;
     use crate::coordinator::helpers::now_iso_coordinator;
 
@@ -1961,21 +1959,7 @@ pub fn coordinator_sync_prd(
         let _ = log.note("- Sync PRD: reconciling tasks from commit history".to_string());
     }
 
-    let reference_branch = sync_reference(coordinator_cfg, env_cfg);
-    let reader = CoordinatorReader::configured(paths, coordinator_cfg, env_cfg)?;
-    commit_reconciler::recover_pending(&paths.root, reference_branch, &reader)?;
-    // Read commits on the reference branch
-    let commits = commit_reconciler::read_commit_range(&paths.root, None, reference_branch)?;
-    if commits.is_empty() {
-        if let Some(log) = logger {
-            let _ = log.note(format!(
-                "- Sync PRD: no commits found on '{}', skipping",
-                reference_branch
-            ));
-        }
-        return Ok(commit_reconciler::ReconcileReport::default());
-    }
-
+    let commits = commit_reconciler::read_commit_range_at(&paths.root, None, &tip.sha)?;
     let before = reader.saved_registry()?;
     let mut registry = before.clone();
     // Reconcile
@@ -2019,10 +2003,11 @@ pub fn coordinator_sync_prd(
     // A subject that has just been recognised as merged must open its human
     // approval gate in this same pass, and a subject that moved must
     // invalidate a prior approval before anything is dispatched on it.
-    let gate_transitions = crate::coordinator::approval::reconcile_human_gates_for_project(
+    let gate_transitions = crate::coordinator::approval::reconcile_human_gates_at(
         &paths.root,
         &mut registry,
         &now,
+        Some(&tip.sha),
     )?;
     if !gate_transitions.is_empty() {
         crate::coordinator::task_selector::reconcile_task_blocks(&mut registry, &now);
@@ -2039,6 +2024,7 @@ pub fn coordinator_sync_prd(
     // History and gate checks read Git outside the SQLite writer lock.
     // Refuse stale inputs instead of replacing tasks, events and cursors.
     reader.edit_tasks(|live| {
+        tip.verify(&paths.root)?;
         if *live != before {
             return Err(MaccError::Validation(
                 "Registry changed while reconciling history. Retry macc coordinator sync.".into(),
@@ -2071,6 +2057,17 @@ pub fn coordinator_sync_unmerged_branches(
     env_cfg: &CoordinatorEnvConfig,
     logger: Option<&dyn CoordinatorLog>,
 ) -> Result<Vec<crate::coordinator::commit_reconciler::SyncBranchResult>> {
+    let reader = CoordinatorReader::configured(paths, coordinator_cfg, env_cfg)?;
+    let tip = prepare_history(paths, coordinator_cfg, env_cfg, &reader)?;
+    sync_unmerged_at(paths, &reader, &tip, logger)
+}
+
+fn sync_unmerged_at(
+    paths: &ProjectPaths,
+    reader: &CoordinatorReader,
+    tip: &crate::git::LocalBranchTip,
+    logger: Option<&dyn CoordinatorLog>,
+) -> Result<Vec<crate::coordinator::commit_reconciler::SyncBranchResult>> {
     use crate::coordinator::commit_reconciler;
     use crate::coordinator::helpers::append_coordinator_event_with_severity;
 
@@ -2078,9 +2075,8 @@ pub fn coordinator_sync_unmerged_branches(
         let _ = log.note("- Sync Branches: reconciling unmerged task branches".to_string());
     }
 
-    let base_branch = sync_reference(coordinator_cfg, env_cfg);
-    let reader = CoordinatorReader::configured(paths, coordinator_cfg, env_cfg)?;
-    let results = commit_reconciler::sync_with_reader(&paths.root, base_branch, &reader)?;
+    let base_branch = &tip.name;
+    let results = commit_reconciler::sync_with_reader(&paths.root, tip, reader)?;
     let merged_tasks: usize = results
         .iter()
         .map(|result| result.merged_task_ids.len())

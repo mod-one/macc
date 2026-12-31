@@ -2761,10 +2761,7 @@ pub(crate) async fn run_single_prd_control_plane(
     // recovery classifications to SQLite (step 10).
     // Must complete before any new dispatch (step 11).
     {
-        let reference_branch: &str = env_cfg
-            .reference_branch
-            .as_deref()
-            .unwrap_or(&cfg.reference_branch);
+        let reference_branch = env_cfg.delivery_branch(coordinator);
         // We cannot cheaply coerce &dyn CoordinatorLog into &dyn Fn(String)
         // across lifetimes, so we collect the entries and log the summary
         // ourselves using the coordinator logger.

@@ -588,9 +588,13 @@ pub fn execute_startup_recovery_sweep(
     let mut registry = reader.registry()?;
 
     // ── Step 9 — deterministic PRD reconciliation from commit history ──────
-    let commits =
-        crate::coordinator::commit_reconciler::read_commit_range(repo_root, None, reference_branch)
-            .unwrap_or_default();
+    let tip = crate::git::LocalBranchTip::resolve(repo_root, reference_branch)?;
+    let reference_branch = tip.sha.as_str();
+    let commits = crate::coordinator::commit_reconciler::read_commit_range_at(
+        repo_root,
+        None,
+        reference_branch,
+    )?;
     let reconcile_report =
         crate::coordinator::commit_reconciler::reconcile_reference(repo_root, &registry, &commits)?;
 
@@ -910,6 +914,7 @@ pub fn execute_startup_recovery_sweep(
         let now = now_iso_coordinator();
         registry.recompute_resource_locks(&now);
         registry.set_updated_at(now);
+        tip.verify(repo_root)?;
         if let Err(e) = crate::coordinator::state::save_registry(&reader, registry) {
             return Err(MaccError::Coordinator {
                 code: crate::coordinator::error_normalizer::E412_RECOVERY_CLASSIFICATION_FAILED,

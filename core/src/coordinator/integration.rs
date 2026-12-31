@@ -120,11 +120,7 @@ impl IntegrationWorktree {
         let path = crate::persistent::integration_path(repo_root)?;
         std::fs::create_dir_all(path.parent().unwrap()).map_err(crate::persistent::error)?;
 
-        let base_sha = git::resolve_ref(repo_root, base).ok_or_else(|| MaccError::Git {
-            operation: "resolve_base".into(),
-            message: format!("base branch '{}' could not be resolved", base),
-        })?;
-
+        let base_sha = git::LocalBranchTip::resolve(repo_root, base)?.sha;
         super::worktree_roles::validate_scratch(repo_root, &path, &base_sha)?;
         // Drop registrations for worktree directories that no longer exist, so
         // a manually deleted integration dir can be recreated.
@@ -355,6 +351,17 @@ mod tests {
         run_git(repo, &["add", "."]);
         run_git(repo, &["commit", "-qm", "task work"]);
         run_git(repo, &["checkout", "-q", "main"]);
+    }
+
+    #[test]
+    fn integration_starts_from_the_local_base_even_with_a_shadowing_tag() {
+        let dir = make_repo();
+        let repo = dir.path();
+        add_task_branch(repo, "other", "unpublished", "tag only");
+        run_git(repo, &["tag", "main", "other"]);
+        let wt = IntegrationWorktree::acquire(repo, "main").unwrap();
+        assert_eq!(wt.base_sha(), git::head_commit(repo).unwrap());
+        assert!(!wt.path().join("unpublished").exists());
     }
 
     #[test]

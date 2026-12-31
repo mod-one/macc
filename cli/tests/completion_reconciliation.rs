@@ -480,3 +480,155 @@ automation:
         }
     }
 }
+
+fn repo_with_shadowing_tag() -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let paths = ProjectPaths::from_root(root);
+    std::fs::create_dir(root.join(".macc")).unwrap();
+    std::fs::write(root.join(".gitignore"), ".macc/\n").unwrap();
+    std::fs::write(&paths.config_path, "tools:\n  enabled: []\nautomation:\n  coordinator:\n    reference_branch: main\n    sync_unmerged_branches: false\n    prd_files: [prd.json]\n").unwrap();
+    let prd = root.join("prd.json");
+    std::fs::write(
+        &prd,
+        r#"{"tasks":[
+        {"id":"FIX-001","title":"Only tagged","priority":"1"},
+        {"id":"FIX-002","title":"Delivered","priority":"1"}
+    ]}"#,
+    )
+    .unwrap();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.name", "Test"]);
+    git(root, &["config", "user.email", "test@example.invalid"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "base"]);
+    git(root, &["switch", "-qc", "other"]);
+    let deliver = |file: &str, id: &str| {
+        std::fs::write(root.join(file), "work").unwrap();
+        git(root, &["add", file]);
+        git(
+            root,
+            &[
+                "commit",
+                "-qm",
+                &format!("feat: {id} - delivery\n\n[macc:task {id}]"),
+            ],
+        );
+    };
+    deliver("absent", "FIX-001");
+    git(root, &["tag", "main"]);
+    git(root, &["switch", "-q", "main"]);
+    git(root, &["branch", "-D", "other"]);
+    deliver("present", "FIX-002");
+
+    temp
+}
+
+#[test]
+fn sync_and_dispatch_require_the_local_branch_even_when_a_tag_has_its_name() {
+    use macc_core::coordinator::{
+        commit_reconciler, delivery_evidence, types::CoordinatorEnvConfig,
+    };
+
+    let temp = repo_with_shadowing_tag();
+    let root = temp.path();
+    let paths = ProjectPaths::from_root(root);
+    let prd = root.join("prd.json");
+    let sync = |command: &str| {
+        Command::new(env!("CARGO_BIN_EXE_macc"))
+            .current_dir(root)
+            .args(["coordinator", command])
+            .env("MACC_INTERNAL_INVOCATION", "1")
+            .output()
+            .unwrap()
+    };
+    let config = macc_core::load_canonical_config(&paths.config_path).unwrap();
+    let startup = || {
+        delivery_evidence::reconcile_before_dispatch(
+            root,
+            &prd,
+            config.automation.coordinator.as_ref(),
+            &CoordinatorEnvConfig::default(),
+            None,
+        )
+    };
+    let db = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+    let check = || {
+        let registry = db.load_snapshot().unwrap().registry;
+        assert_eq!(registry.find_task("FIX-001").unwrap().state, "todo");
+        assert!(registry.find_task("FIX-002").unwrap().is_merged());
+        assert!(!root.join("absent").exists());
+    };
+    let output = sync("sync");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    check();
+    startup().unwrap();
+    check();
+    let ids = commit_reconciler::discover_committed_task_ids(root, "main").unwrap();
+    assert!(ids.contains("FIX-002"));
+    assert!(!ids.contains("FIX-001"));
+    assert_eq!(
+        macc_core::git::latest_commit_with_task_trailer(root, "main", "FIX-001").unwrap(),
+        None
+    );
+
+    git(root, &["branch", "-m", "trunk"]);
+    for cmd in ["sync", "sync-prd"] {
+        let output = sync(cmd);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains("refs/heads/main"),
+            "{cmd}: {error}"
+        );
+    }
+    assert!(startup()
+        .unwrap_err()
+        .to_string()
+        .contains("refs/heads/main"));
+    assert!(commit_reconciler::discover_committed_task_ids(root, "main").is_err());
+    check();
+}
+
+#[test]
+fn moving_the_local_branch_after_discovery_invalidates_the_pending_write() {
+    use macc_core::coordinator::types::CoordinatorEnvConfig;
+    struct AdvanceBranch<'a>(&'a std::path::Path);
+    impl macc_core::coordinator::control_plane::CoordinatorLog for AdvanceBranch<'_> {
+        fn note(&self, line: String) -> macc_core::Result<()> {
+            if line.contains("matched commit") {
+                git(
+                    self.0,
+                    &["commit", "--allow-empty", "-qm", "concurrent commit"],
+                );
+            }
+            Ok(())
+        }
+    }
+    let temp = repo_with_shadowing_tag();
+    let root = temp.path();
+    let paths = ProjectPaths::from_root(root);
+    let config = macc_core::load_canonical_config(&paths.config_path).unwrap();
+    // Import both tasks, then advance main after the match but before persistence.
+    macc_core::coordinator::control_plane::sync_registry_from_prd_native(
+        root,
+        &root.join("prd.json"),
+        None,
+    )
+    .unwrap();
+    let err = macc_core::service::coordinator_workflow::coordinator_sync_prd(
+        &paths,
+        config.automation.coordinator.as_ref(),
+        &CoordinatorEnvConfig::default(),
+        Some(&AdvanceBranch(root)),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("moved"), "{err}");
+    let db = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+    let registry = db.load_snapshot().unwrap().registry;
+    assert_eq!(registry.tasks.len(), 2);
+    assert!(registry.tasks.iter().all(|task| task.state == "todo"));
+}

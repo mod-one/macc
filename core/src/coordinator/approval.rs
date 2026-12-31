@@ -443,7 +443,16 @@ pub fn reconcile_human_gates_for_project(
     registry: &mut TaskRegistry,
     now: &str,
 ) -> Result<Vec<HumanGateTransition>> {
-    let transitions = evaluate_human_gates_for_project(repo_root, registry, now, false, None)?;
+    reconcile_human_gates_at(repo_root, registry, now, None)
+}
+
+pub(crate) fn reconcile_human_gates_at(
+    repo_root: &std::path::Path,
+    registry: &mut TaskRegistry,
+    now: &str,
+    tip: Option<&str>,
+) -> Result<Vec<HumanGateTransition>> {
+    let transitions = evaluate_human_gates_for_project(repo_root, registry, now, false, tip)?;
     for t in &transitions {
         let _ = crate::coordinator::helpers::append_coordinator_event_with_severity(
             repo_root,
@@ -495,16 +504,19 @@ fn evaluate_human_gates_for_project(
         };
         (ledger, Default::default())
     };
-    let branch = delivery_base
-        .map(str::to_owned)
-        .unwrap_or_else(|| reference_branch(repo_root));
+    let branch = delivery_base.is_none().then(|| reference_branch(repo_root));
     Ok(reconcile_gates(
         registry,
         now,
-        &|subject| subject_revision(repo_root, &branch, subject),
+        &|subject| match delivery_base {
+            Some(sha) => crate::git::latest_commit_with_task_trailer_at(repo_root, sha, subject)
+                .ok()
+                .flatten(),
+            None => subject_revision(repo_root, branch.as_deref()?, subject),
+        },
         &|task_id| ledger.get(task_id).cloned().unwrap_or_default(),
         &delegated,
-        delivery_base.is_some(),
+        read_only && delivery_base.is_some(),
     ))
 }
 

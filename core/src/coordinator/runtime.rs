@@ -1861,18 +1861,12 @@ where
     })?;
     let suggestion = format!("git checkout {} && git merge {}", base, branch);
 
-    if !git::rev_parse_verify(repo_root, branch).unwrap_or(false) {
-        return Ok(Err(format!(
-            "failure:local_merge step=verify_branch branch={} base={} suggestion=\"{}\"",
-            branch, base, suggestion
-        )));
-    }
-    if !git::rev_parse_verify(repo_root, base).unwrap_or(false) {
-        return Ok(Err(format!(
-            "failure:local_merge step=verify_base branch={} base={} suggestion=\"{}\"",
-            branch, base, suggestion
-        )));
-    }
+    let source = match git::LocalBranchTip::resolve(repo_root, branch) {
+        Ok(tip) => tip,
+        Err(err) => return Ok(Err(format!(
+            "failure:local_merge step=verify_branch branch={branch} base={base} error=\"{err}\" suggestion=\"{suggestion}\""
+        ))),
+    };
 
     // Integration happens in a private worktree, never in the operator's
     // checkout. See `coordinator::integration` for why.
@@ -1887,38 +1881,27 @@ where
     };
     let merge_dir = integration.path().to_path_buf();
 
-    let skipped_candidate;
-    let candidate = if review_skipped_at_limit
+    let candidate = source.sha.as_str();
+    if review_skipped_at_limit
         && merge_context
             .retained_review
             .as_ref()
             .is_none_or(|review| review.approved_commit.is_none())
     {
         let worker = Path::new(&merge_context.worktree_path);
-        skipped_candidate = git::head_commit(worker)?;
         if git::current_branch_name(worker)? != branch
             || git::is_dirty(worker)?
-            || git::resolve_ref(repo_root, &format!("refs/heads/{branch}")).as_deref()
-                != Some(&skipped_candidate)
+            || git::head_commit(worker)? != candidate
         {
             return Ok(Err(format!("Task {task_id} retained checkout does not match a clean merge candidate on {branch}")));
         }
-        &skipped_candidate
     } else if let Some(review) = &merge_context.retained_review {
-        let head = git::resolve_ref(repo_root, &format!("refs/heads/{branch}"));
-        let Some(sha) = review
-            .approved_commit
-            .as_deref()
-            .filter(|sha| head.as_deref() == Some(*sha))
-        else {
+        if review.approved_commit.as_deref() != Some(candidate) {
             return Ok(Err(format!(
                 "Task {task_id} needs a fresh review of the retained branch {branch}"
             )));
-        };
-        sha
-    } else {
-        branch
-    };
+        }
+    }
     let merge_msg = crate::commit_message::merge_commit(task_id).format();
     let merge = git::run_git_output_mapped(
         &merge_dir,

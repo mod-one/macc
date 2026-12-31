@@ -628,6 +628,56 @@ pub async fn commits_ahead_of_base_async(
     )))
 }
 
+/// A short local branch name and the exact commit used for a delivery check.
+/// Never pass a configured branch to Git's revision parser (tags take precedence).
+pub(crate) struct LocalBranchTip {
+    pub name: String,
+    pub sha: String,
+}
+
+impl LocalBranchTip {
+    pub fn resolve(root: &Path, branch: &str) -> Result<Self> {
+        let reference = format!("refs/heads/{branch}");
+        let output = run_git_output_mapped(
+            root,
+            &["show-ref", "--verify", "--hash", "--", &reference],
+            "resolve local reference branch",
+        )?;
+        if !output.status.success() {
+            return Err(MaccError::Validation(format!(
+                "Cannot resolve local branch '{reference}'. Check reference_branch and ensure the local branch has a commit. {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let kind = run_git_output_mapped(
+            root,
+            &["cat-file", "-t", &sha],
+            "verify local branch commit",
+        )?;
+        if !kind.status.success() || kind.stdout != b"commit\n" {
+            return Err(MaccError::Validation(format!(
+                "Local branch '{reference}' does not point to a commit"
+            )));
+        }
+        Ok(Self {
+            name: branch.to_owned(),
+            sha,
+        })
+    }
+
+    pub fn verify(&self, root: &Path) -> Result<()> {
+        let current = Self::resolve(root, &self.name)?;
+        if current.sha != self.sha {
+            return Err(MaccError::Validation(format!(
+                "Local branch 'refs/heads/{}' moved from {} to {}. Retry coordinator sync.",
+                self.name, self.sha, current.sha
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Latest commit on `branch` that carries the `[macc:task <task_id>]` trailer,
 /// or `None` when the task has not landed there. This is the revision a human
 /// approval of `task_id` is bound to.
@@ -636,17 +686,26 @@ pub fn latest_commit_with_task_trailer(
     branch: &str,
     task_id: &str,
 ) -> Result<Option<String>> {
+    let tip = LocalBranchTip::resolve(repo, branch)?;
+    latest_commit_with_task_trailer_at(repo, &tip.sha, task_id)
+}
+
+pub(crate) fn latest_commit_with_task_trailer_at(
+    repo: &Path,
+    sha: &str,
+    task_id: &str,
+) -> Result<Option<String>> {
     let grep = format!("--grep=\\[macc:task {}\\]", regex_escape(task_id));
     let output = run_git_output(
         repo,
-        &["log", "-1", "--format=%H", &grep, branch],
+        &["log", "-1", "--format=%H", &grep, sha, "--"],
         "find latest commit for task trailer",
     )?;
     if !output.status.success() {
         return Err(MaccError::Git {
             operation: "log".to_string(),
             message: format!(
-                "Failed to read commits for task {task_id} on {branch}: {}",
+                "Failed to read commits for task {task_id} on {sha}: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             ),
         });

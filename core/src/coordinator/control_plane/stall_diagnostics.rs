@@ -27,7 +27,7 @@ pub fn diagnose_stall_native(
     let Ok(registry_value) = registry.to_value() else {
         return crate::coordinator::engine::StallDiagnosis::default();
     };
-    let selector_cfg = build_task_selector_config(
+    let mut selector_cfg = build_task_selector_config(
         repo_root,
         &registry_value,
         canonical,
@@ -36,6 +36,7 @@ pub fn diagnose_stall_native(
         coordinator,
         state,
     );
+    let _ = load_external_deliveries(repo_root, &mut selector_cfg);
     let base_branch = selector_cfg.default_base_branch.clone();
 
     let todo_count = registry

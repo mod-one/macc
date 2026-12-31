@@ -90,21 +90,23 @@ pub(super) struct DispatchPipelineContext<'a> {
     pub(super) cfg: &'a CoordinatorConfigResolved,
 }
 
-/// Return the `external_merged_task_ids` set persisted on the registry by
-/// `sync-prd`, or `None` if the field is missing/empty so the caller can
-/// fall back to a live git scan.
-fn load_persisted_external_merged_ids(
-    registry: &serde_json::Value,
-) -> Option<std::collections::HashSet<String>> {
-    let arr = registry.get("external_merged_task_ids")?.as_array()?;
-    if arr.is_empty() {
-        return None;
+/// A diagnostic can still explain local waits without Git. Dispatch must
+/// propagate the error rather than use an unavailable branch as evidence.
+fn load_external_deliveries(
+    root: &Path,
+    selector: &mut crate::coordinator::task_selector::TaskSelectorConfig,
+) -> Result<()> {
+    if selector.external_merged_ids.is_empty() {
+        selector.external_merged_ids =
+            crate::coordinator::commit_reconciler::discover_committed_task_ids(
+                root,
+                &selector.default_base_branch,
+            )?;
+    } else {
+        // Cached cross-PRD IDs must not make a tag-only project dispatchable.
+        crate::git::LocalBranchTip::resolve(root, &selector.default_base_branch)?;
     }
-    Some(
-        arr.iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect(),
-    )
+    Ok(())
 }
 
 fn build_task_selector_config(
@@ -116,20 +118,13 @@ fn build_task_selector_config(
     coordinator: Option<&crate::config::CoordinatorConfig>,
     state: &CoordinatorRunState,
 ) -> crate::coordinator::task_selector::TaskSelectorConfig {
-    let reference_branch = env_cfg
-        .reference_branch
-        .clone()
-        .unwrap_or_else(|| cfg.reference_branch.clone());
-    // Cross-PRD dependency satisfaction: prefer the persisted set written by
-    // `macc coordinator sync(-prd)`. Falls back to a live git scan when the
-    // registry hasn't been synced yet, so a fresh project still dispatches.
-    let external_merged_ids = load_persisted_external_merged_ids(registry).unwrap_or_else(|| {
-        crate::coordinator::commit_reconciler::discover_committed_task_ids(
-            repo_root,
-            &reference_branch,
-        )
-        .unwrap_or_default()
-    });
+    let reference_branch = env_cfg.delivery_branch(coordinator).to_owned();
+    let external_merged_ids = registry["external_merged_task_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
     crate::coordinator::task_selector::TaskSelectorConfig {
         quota_keys: crate::coordinator::quota_scope::keys(
             repo_root,
@@ -200,6 +195,7 @@ pub fn waiting_for_tools_native(
         coordinator,
         state,
     );
+    let _ = load_external_deliveries(repo_root, &mut selector);
     if selector.throttle_registry.is_empty() || !selector.rate_limit_fallback_enabled {
         return false;
     }
@@ -624,7 +620,7 @@ pub(super) async fn run_dispatch_pipeline(
             repo_root,
             &BTreeMap::new(),
         )?;
-        let config = build_task_selector_config(
+        let mut config = build_task_selector_config(
             repo_root,
             &registry,
             canonical,
@@ -633,6 +629,7 @@ pub(super) async fn run_dispatch_pipeline(
             coordinator,
             state,
         );
+        load_external_deliveries(repo_root, &mut config)?;
         let mut selection_registry =
             crate::coordinator::drain::selection_registry(repo_root, &registry)?;
         if let Some(tasks) = selection_registry["tasks"].as_array_mut() {

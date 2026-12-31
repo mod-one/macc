@@ -43,3 +43,16 @@ pub struct CoordinatorEnvConfig {
     pub testing_mode: Option<String>,
     pub review_mode: Option<String>,
 }
+
+impl CoordinatorEnvConfig {
+    /// Use the same delivery branch for history, startup recovery and dispatch.
+    pub fn delivery_branch<'a>(
+        &'a self,
+        cfg: Option<&'a crate::config::CoordinatorConfig>,
+    ) -> &'a str {
+        self.reference_branch
+            .as_deref()
+            .or_else(|| cfg.and_then(|c| c.reference_branch.as_deref()))
+            .unwrap_or("main")
+    }
+}

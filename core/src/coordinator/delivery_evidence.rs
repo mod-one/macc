@@ -15,8 +15,11 @@ pub fn reconcile_before_dispatch(
 ) -> Result<()> {
     let paths = ProjectPaths::from_root(root);
     crate::coordinator_storage::CoordinatorReader::with_command(&paths, config, env, || {
+        use crate::service::coordinator_workflow::{prepare_history, sync_history_at};
+        let reader = crate::coordinator_storage::CoordinatorReader::for_project(&paths)?;
+        let tip = prepare_history(&paths, config, env, &reader)?;
         crate::coordinator::control_plane::sync_registry_from_prd_native(root, prd, logger)?;
-        crate::service::coordinator_workflow::coordinator_sync_prd(&paths, config, env, logger)?;
+        sync_history_at(&paths, &reader, &tip, logger)?;
         crate::coordinator::resume_check::replay_at_startup(root, prd, config, env)
     })
 }
@@ -132,9 +135,7 @@ pub(crate) fn retained_tip_delivered(
             return Ok(false);
         }
     }
-    let base_ref = format!("refs/heads/{base}");
-    if crate::git::latest_commit_with_task_trailer(root, &base_ref, &task.id)?.as_deref()
-        != Some(proof)
+    if crate::git::latest_commit_with_task_trailer(root, base, &task.id)?.as_deref() != Some(proof)
     {
         return Ok(false);
     }

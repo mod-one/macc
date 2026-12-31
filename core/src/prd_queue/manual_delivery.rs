@@ -147,7 +147,7 @@ fn integrated_commit(
         if git::resolve_ref(root, &retained).is_none() {
             return Ok(None);
         }
-        let Some(sha) = git::latest_commit_with_task_trailer(root, &retained, &task.id)? else {
+        let Some(sha) = git::latest_commit_with_task_trailer(root, branch, &task.id)? else {
             return Ok(None);
         };
         let message = git::run_git_output_mapped(

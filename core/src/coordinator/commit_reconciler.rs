@@ -91,11 +91,28 @@ pub struct SyncBranchResult {
 // Git log reader
 // ---------------------------------------------------------------------------
 
-/// Read commits in `base..head` (or all commits on `head` if base is None).
+/// Resolve local branch names and read commits in `base..head` (or all commits on `head` if base is None).
 ///
 /// Uses `git log --format` with a NUL-delimited format to handle multi-line
 /// commit messages reliably.
 pub fn read_commit_range(
+    repo_root: &Path,
+    base: Option<&str>,
+    head: &str,
+) -> Result<Vec<GitCommitInfo>> {
+    let head = git::LocalBranchTip::resolve(repo_root, head)?;
+    let base = base
+        .map(|name| git::LocalBranchTip::resolve(repo_root, name))
+        .transpose()?;
+    read_commit_range_at(
+        repo_root,
+        base.as_ref().map(|tip| tip.sha.as_str()),
+        &head.sha,
+    )
+}
+
+/// Only for object IDs obtained from verified local refs.
+pub(crate) fn read_commit_range_at(
     repo_root: &Path,
     base: Option<&str>,
     head: &str,
@@ -121,10 +138,6 @@ pub fn read_commit_range(
     )?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        // If the range is invalid (e.g. base doesn't exist), return empty.
-        if stderr.contains("unknown revision") || stderr.contains("bad revision") {
-            return Ok(Vec::new());
-        }
         return Err(MaccError::Validation(format!("git log failed: {}", stderr)));
     }
     let raw = String::from_utf8_lossy(&output.stdout);
@@ -180,7 +193,7 @@ fn is_terminal_state(state: &str) -> bool {
 ///
 /// Scans `git log <head_ref>` for commits whose message carries either the
 /// `[macc:task <id>]` trailer or a structured `<type>: <id> - <title>` subject,
-/// and returns the resulting set. Empty when the ref is unknown.
+/// and returns the resulting set. Unknown local branches are errors.
 ///
 /// Use this to recognise dependencies on tasks delivered in earlier PRD lots:
 /// such tasks are not in the current registry's `tasks` array, but their

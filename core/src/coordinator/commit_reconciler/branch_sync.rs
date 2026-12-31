@@ -45,7 +45,7 @@ fn local_heads(root: &Path) -> Result<BTreeMap<String, String>> {
 
 impl Candidate {
     fn discover(root: &Path, branch: String, base: &str, head: String) -> Result<Option<Self>> {
-        let commits = read_commit_range(root, Some(base), &head)?;
+        let commits = read_commit_range_at(root, Some(base), &head)?;
         let deliveries = extract_task_ids_from_commits(&commits);
         if deliveries.is_empty() && !branch_is_macc_managed(&branch) {
             return Ok(None);
@@ -332,33 +332,32 @@ pub fn sync_unmerged_branches(
     root: &Path,
     base_branch: &str,
 ) -> Result<Vec<SyncBranchResult>> {
-    sync(registry, root, base_branch, None)
+    let tip = git::LocalBranchTip::resolve(root, base_branch)?;
+    sync(registry, root, &tip, None)
 }
 
 pub(crate) fn sync_with_reader(
     root: &Path,
-    base_branch: &str,
+    tip: &git::LocalBranchTip,
     reader: &CoordinatorReader,
 ) -> Result<Vec<SyncBranchResult>> {
-    recover_pending(root, base_branch, reader)?;
-    sync(
-        &mut reader.saved_registry()?,
-        root,
-        base_branch,
-        Some(reader),
-    )
+    sync(&mut reader.saved_registry()?, root, tip, Some(reader))
 }
 
 fn sync(
     registry: &mut TaskRegistry,
     root: &Path,
-    base_branch: &str,
+    tip: &git::LocalBranchTip,
     reader: Option<&CoordinatorReader>,
 ) -> Result<Vec<SyncBranchResult>> {
+    let base_branch = tip.name.as_str();
     let mut branches = local_heads(root)?;
-    let mut base = branches
-        .remove(base_branch)
-        .ok_or_else(|| MaccError::Validation(format!("Unknown local base branch {base_branch}")))?;
+    if branches.remove(base_branch).as_ref() != Some(&tip.sha) {
+        return Err(MaccError::Validation(format!(
+            "Local branch 'refs/heads/{base_branch}' changed during sync. Retry coordinator sync."
+        )));
+    }
+    let mut base = tip.sha.clone();
     let mut results = Vec::new();
     for (branch, head) in branches {
         let Some(candidate) = Candidate::discover(root, branch, &base, head)? else {
