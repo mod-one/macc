@@ -37,3 +37,20 @@ records slots used, the last evaluated limit, corrections completed, and the
 review state. Older tasks retain their recorded review count. MACC omits the
 correction total when its history is unknown. Automatic runner retries, explicit
 retries and mandatory reviews all share the same slots.
+
+## Interrupted reviews
+
+A skipped optional review after a completed fix differs from an invocation
+that started without producing a usable verdict. The latter remains charged.
+At the limit, an interrupted invocation, a completed invocation without a
+valid verdict, or an unresolved reservation blocks publication. Inspect the
+review receipt and retained candidate. A checkpoint acknowledgement alone
+does not establish decision compliance or a verdict.
+
+The coordinator can finish the same invocation's postchecks when its native
+output and acknowledged decision receipt agree on the attempt and the current
+candidate passes verification. This path makes no provider call. A new provider
+invocation, even on a reused session, needs an available slot. Raising the
+limit permits reconsideration of a budget hold without clearing other gates.
+
+See [development and review recovery](adr/DEVELOPMENT_REVIEW_RECOVERY.md).

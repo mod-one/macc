@@ -38,6 +38,15 @@ pub(super) fn handoff(
     let Some(task) = tasks.find_task_mut(task_id) else {
         return Ok(());
     };
+    handoff_task(root, task)?;
+    *registry = tasks.to_value()?;
+    Ok(())
+}
+
+pub(super) fn handoff_task(
+    root: &std::path::Path,
+    task: &mut crate::coordinator::model::Task,
+) -> Result<()> {
     let Some(pin) = task.task_runtime.extra.get("decision_context") else {
         return Ok(());
     };
@@ -59,7 +68,6 @@ pub(super) fn handoff(
                 "review_objections".into(),
                 serde_json::json!({"attempt":attempt,"findings":failures}),
             );
-            *registry = tasks.to_value()?;
         }
     }
     Ok(())

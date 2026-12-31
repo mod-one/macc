@@ -5,7 +5,19 @@ export PATH="$ORIGINAL_PATH"
 if [[ $PPID != "$SYNC_PID" || ( $PWD != "$WORKER" && $PWD != "$ROOT" ) ]]; then exec git "$@"; fi
 git "$@"
 case "$BOUNDARY:$*" in
-    "registry:log --format="*" main") [[ $PWD == "$ROOT" ]] || exit 0 ;;
+    "registry:log "*)
+        [[ $PWD == "$ROOT" ]] || exit 0
+        # History scans use pinned revisions. Verify the durable transition
+        # instead of relying on the exact Git options or a symbolic ref.
+        python3 - "$ROOT/.macc/state/coordinator.sqlite" <<'PY' || exit 0
+import json, sqlite3, sys
+with sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True) as db:
+    row = db.execute("SELECT payload_json FROM tasks WHERE task_id='A' AND state='todo'").fetchone()
+    runtime = json.loads(row[0])["task_runtime"] if row else {}
+    if runtime.get("claim_id") != "retained-dev" or not runtime.get("repair_resume", {}).get("base"):
+        sys.exit(1)
+PY
+        ;;
     "contract-intent:ls-files -z -- worktree.prd.json"|"contract-file:ls-files -z -- worktree.prd.json")
         [[ $PWD == "$WORKER" ]] || exit 0
         # The ownership recheck runs on both sides of replacement. Interrupt

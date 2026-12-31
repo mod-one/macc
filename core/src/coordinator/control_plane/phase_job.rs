@@ -20,6 +20,7 @@ pub(crate) enum PhaseOutcome {
 }
 
 pub(crate) struct PhaseJob {
+    pub(super) owner_guard: Option<crate::fs_lock::AdvisoryLock>,
     pub(super) driver_guard: Option<crate::fs_lock::AdvisoryLock>,
     pub task: Task,
     pub mode: &'static str,
@@ -129,6 +130,7 @@ impl PhaseJob {
             }
         });
         Self {
+            owner_guard: None,
             driver_guard: None,
             task,
             mode,
@@ -156,6 +158,34 @@ impl PhaseJob {
             && launch.heartbeat_source == current.heartbeat_source
             && launch.extra.get(TaskRuntime::TEST_REQUEST)
                 == current.extra.get(TaskRuntime::TEST_REQUEST)
+    }
+
+    /// A cancelled job can settle its own reservation even when the outcome
+    /// itself is stale. Never transfer its usage to a replacement generation.
+    pub(super) fn settle_cancelled(&self, task: &mut Task) -> bool {
+        let Some(Ok(PhaseOutcome::Review(execution))) = &self.result else {
+            return false;
+        };
+        let original = &self.task.task_runtime;
+        let current = &task.task_runtime;
+        if !self.task.same_phase_assignment(task)
+            || original.heartbeat_source.is_none()
+            || current.heartbeat_source != original.heartbeat_source
+            || current.current_phase != original.current_phase
+            || current.run_id != original.run_id
+            || current.coordinator_epoch != original.coordinator_epoch
+            || current.attempt != original.attempt
+            || current.reserved_review_attempts() == 0
+            || current.reserved_review_attempts() != original.reserved_review_attempts()
+            || execution.attempts > current.reserved_review_attempts()
+        {
+            return false;
+        }
+        task.task_runtime.settle_review_attempts(execution.attempts);
+        if execution.attempts > 0 {
+            task.task_runtime.mark_incomplete_review(true);
+        }
+        true
     }
 
     pub fn needs_context_refresh(&self) -> bool {
@@ -475,6 +505,7 @@ mod tests {
         });
         (
             PhaseJob {
+                owner_guard: None,
                 driver_guard: None,
                 task,
                 mode: "review",

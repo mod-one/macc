@@ -223,3 +223,25 @@ fn active_plan_blocker_precedes_unrelated_or_ready_responses() {
     assert_eq!(from_job(selected, None, None, None).task_ids, vec!["CHILD"]);
     assert_eq!(resume::pending(selected).unwrap().status, "blocked");
 }
+
+#[test]
+fn response_readiness_does_not_hide_a_newer_operational_stop() {
+    let mut response = from_job(&job("failed"), None, None, None);
+    response.status = "resume_ready".into();
+    response.phase_started_at = Some("2026-12-30T12:00:00Z".into());
+    let mut stop = super::super::from_report(
+        &json!({"intervention":{"status":"escalated","incident":{"id":"repair-1"}}}),
+        true,
+    )
+    .unwrap();
+    stop.phase_started_at = Some("2026-12-31T02:23:00Z".into());
+    assert_eq!(
+        super::super::select(Some(response.clone()), Some(stop.clone())),
+        Some(stop.clone())
+    );
+    stop.phase_started_at = Some("2026-12-29T02:23:00Z".into());
+    assert_eq!(
+        super::super::select(Some(response.clone()), Some(stop)),
+        Some(response)
+    );
+}

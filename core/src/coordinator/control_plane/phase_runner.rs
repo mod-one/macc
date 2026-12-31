@@ -664,6 +664,13 @@ impl coordinator_runtime::PhaseExecutor for NativePhaseExecutor<'_> {
                         .as_ref()
                         .map(|(c, _)| c.context_digest.as_str()),
                 )?;
+            if mode == "review" {
+                evidence.bind_review(
+                    task,
+                    review_head_before.as_deref(),
+                    self.attempts_started.get(),
+                );
+            }
             if self
                 .cancelled
                 .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))

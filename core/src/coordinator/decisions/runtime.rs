@@ -127,7 +127,8 @@ fn apply_decisions(root: &Path, prd: &Path, registry: &mut TaskRegistry) -> Resu
         let active = task
             .task_runtime
             .pid
-            .is_some_and(crate::coordinator::helpers::is_pid_running);
+            .is_some_and(crate::coordinator::helpers::is_pid_running)
+            || crate::coordinator::control_plane::phase_owner::busy(root, task)?;
         let source = super::graph::task(&plan.graph, &task.id)?;
         if source.get("decision_disposition").is_some() {
             task.task_runtime

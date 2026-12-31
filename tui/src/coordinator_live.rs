@@ -274,6 +274,34 @@ pub(super) fn draw(f: &mut Frame, state: &AppState, body_area: Rect) {
                 Span::raw(usage.summary()),
             ]));
         }
+        if let Some(recovery) = full_task
+            .as_ref()
+            .and_then(|task| task.task_runtime.extra.get("review_recovery"))
+        {
+            detail_lines.push(Line::styled(
+                format!(
+                    "Last review recovery · {} · receipt {} · attempt {} · lease {}",
+                    recovery["status"].as_str().unwrap_or("-"),
+                    recovery["receipt"].as_str().unwrap_or("-"),
+                    recovery["attempt"].as_str().unwrap_or("-"),
+                    recovery["lease"].as_str().unwrap_or("-")
+                ),
+                Style::default().fg(theme.muted),
+            ));
+            let short = |v: &serde_json::Value| {
+                v.as_str()
+                    .unwrap_or("-")
+                    .chars()
+                    .take(12)
+                    .collect::<String>()
+            };
+            detail_lines.push(Line::styled(
+                format!("Review slots · {} started of {} reserved · retained {} · HEAD {} · dev checkpoint {}",
+                    recovery["started"],recovery["reserved"], short(&recovery["retained_revision"]),
+                    short(&recovery["revision"]),short(&recovery["development"]["checkpoint"])),
+                Style::default().fg(theme.muted),
+            ));
+        }
         if let Some(gate) = full_task.as_ref().and_then(|task| task.gate.as_ref()) {
             let verdict = full_task
                 .as_ref()

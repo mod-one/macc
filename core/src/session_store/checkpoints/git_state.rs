@@ -10,6 +10,7 @@ pub(super) struct GitState {
     pub branch: String,
     pub digest: String,
     pub content_digest: String,
+    pub committed_content_digest: Option<String>,
     pub changed: Vec<String>,
 }
 /// A cold stat cache must never turn a diff or status probe into an index writer.
@@ -193,6 +194,7 @@ pub(super) fn snapshot_inner(
         index.extend_from_slice(parent.as_bytes());
     }
     let mut evidence = Vec::new();
+    let mut deleted = Vec::new();
     let mut files = names(&git(
         root,
         &["ls-files", "-co", "--exclude-standard", "-z"],
@@ -208,6 +210,7 @@ pub(super) fn snapshot_inner(
             continue;
         }
         let path = root.join(&name);
+        let start = evidence.len();
         evidence.extend_from_slice(name.as_bytes());
         evidence.push(0);
         match std::fs::symlink_metadata(&path) {
@@ -238,16 +241,30 @@ pub(super) fn snapshot_inner(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                evidence.extend_from_slice(b"deleted")
+                evidence.extend_from_slice(b"deleted");
+                deleted.push(start..evidence.len() + 1);
             }
             Err(e) => return Err(error(e.to_string())),
         }
         evidence.push(0);
     }
+    // A deleted tracked path leaves an explicit marker until the commit
+    // removes it from the index. Keep the ordinary checkpoint digest intact.
+    let committed_content_digest = (!deleted.is_empty()).then(|| {
+        let mut present = Vec::with_capacity(evidence.len());
+        let mut offset = 0;
+        for range in deleted {
+            present.extend_from_slice(&evidence[offset..range.start]);
+            offset = range.end;
+        }
+        present.extend_from_slice(&evidence[offset..]);
+        digest(&present)
+    });
     let changed = changed_paths(root)?;
     Ok(GitState {
         revision,
         branch,
+        committed_content_digest,
         content_digest: digest(&evidence),
         digest: digest(&[index.as_slice(), evidence.as_slice()].concat()),
         changed,

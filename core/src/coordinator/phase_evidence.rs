@@ -111,6 +111,17 @@ impl PhaseEvidence {
         }
     }
 
+    pub(crate) fn bind_review(
+        &mut self,
+        task: &super::model::Task,
+        head: Option<&str>,
+        started: usize,
+    ) {
+        self.record["review"] = json!({"started":started,"claim":task.task_runtime.claim_id,
+            "worker":task.worktree_path(),"branch":task.branch(),"head":head,
+            "generation":task.task_runtime.heartbeat_source});
+    }
+
     pub fn settle(&mut self, status: &str, error: Option<&str>) -> Result<()> {
         self.record["status"] = json!(status);
         self.record["validation_error"] = json!(error);
@@ -129,7 +140,7 @@ impl Drop for PhaseEvidence {
         if let Err(error) = super::logs::aggregate_performer_logs(&self.root) {
             tracing::error!(%error,task=%self.task,phase=%self.phase,"Phase log aggregation failed; raw evidence retained");
         }
-        let message=json!({"evidence":self.path,"source":self.record["source"],"attempt":self.record["attempt"],"exit_code":self.record["exit_code"],"validation_error":self.record["validation_error"]}).to_string();
+        let message=json!({"review":self.record["review"],"evidence":self.path,"source":self.record["source"],"attempt":self.record["attempt"],"exit_code":self.record["exit_code"],"validation_error":self.record["validation_error"]}).to_string();
         if let Err(error) = super::helpers::append_coordinator_event_with_severity(
             &self.root,
             EventKind::PhaseOutputRecorded,

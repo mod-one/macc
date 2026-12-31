@@ -126,6 +126,9 @@ pub(super) fn make_with_binding(
         reason: reason.into(),
         validation: json!({"schema_ok":true,"sources_verified":true,"narrative":"deterministic; no completion inferred"}),
     };
+    if let Some(committed_digest) = git.committed_content_digest {
+        c.validation["committed_content_digest"] = json!(committed_digest);
+    }
     // Runtime is evidence only, never an instruction source or completion authority.
     let paths = crate::ProjectPaths::from_root(root);
     if root.join(".macc/state/coordinator.sqlite").exists() {

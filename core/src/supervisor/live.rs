@@ -138,7 +138,26 @@ fn select(
     // a response currently being processed. Completed repairs are not a gate.
     if response.as_ref().is_some_and(|r| r.active) {
         response
-    } else if repair.as_ref().is_some_and(|r| r.active) {
+    } else if repair.as_ref().is_some_and(|r| {
+        r.active
+            || (r.status == "escalated"
+                && response.as_ref().is_some_and(|job| {
+                    job.status == "resume_ready"
+                        && job.resume_impact.is_none()
+                        && r.phase_started_at
+                            .as_ref()
+                            .zip(job.phase_started_at.as_ref())
+                            .is_some_and(|(stop, check)| {
+                                match (
+                                    chrono::DateTime::parse_from_rfc3339(stop),
+                                    chrono::DateTime::parse_from_rfc3339(check),
+                                ) {
+                                    (Ok(stop), Ok(check)) => stop >= check,
+                                    _ => false,
+                                }
+                            })
+                }))
+    }) {
         repair
     } else {
         response.or(repair)

@@ -97,6 +97,11 @@ pub(crate) fn plan_task(
                 != Some("review"));
     if matches!(ordinary, AdvancePlan::Merge) && needs_review {
         if limit.is_some_and(|max| used >= max) {
+            // A started or uncertain review cannot be converted into a skipped
+            // optional review. A completed correction still follows the cap policy.
+            if runtime.review_needs_verdict() {
+                return AdvancePlan::ReviewBudgetExhausted;
+            }
             return AdvancePlan::MergeAfterReviewLimit;
         }
         return AdvancePlan::RunPhase(PhaseTransition {

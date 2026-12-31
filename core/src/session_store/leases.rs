@@ -50,6 +50,25 @@ pub(super) fn validate_import_identity(root: &Path, value: &Value) -> Result<()>
     }
     Ok(())
 }
+// Only a confirmed absence authorizes expiry. EPERM, a reused PID or
+// unverifiable process metadata must keep the lease fenced.
+fn confirmed_absent(pid: i64) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: signal zero checks existence and never sends a signal.
+        pid > 0
+            && unsafe { libc::kill(pid, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        !crate::coordinator::helpers::is_pid_running(pid)
+    }
+}
+
 pub(super) fn recover_in(db: &rusqlite::Connection) -> Result<usize> {
     let mut q=sql(db.prepare("SELECT logical_session_id,owner_process_id,process_identity,expires_at FROM session_leases"))?;
     let rows = sql(q.query_map([], |r| {
@@ -64,7 +83,7 @@ pub(super) fn recover_in(db: &rusqlite::Connection) -> Result<usize> {
     for row in rows {
         let (id, pid, start, expires) = sql(row)?;
         // A live process (including PID reuse) never permits automatic takeover.
-        if !crate::coordinator::helpers::is_pid_running(pid) && expires <= now() {
+        if expires <= now() && confirmed_absent(pid) {
             orphaned.push(id);
         } else {
             let _ = start;
@@ -134,7 +153,7 @@ fn blocking_lease(
     }))?;
     for row in rows {
         let (pid, expires) = sql(row)?;
-        if crate::coordinator::helpers::is_pid_running(pid) || expires > now() {
+        if expires > now() || !confirmed_absent(pid) {
             return Ok(Some((pid, expires)));
         }
     }

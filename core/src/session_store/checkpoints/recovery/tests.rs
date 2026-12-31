@@ -1504,3 +1504,6 @@ fn committed_task_work_keeps_its_checkpoint() {
         .unwrap();
     assert_ne!(state, "retired");
 }
+
+#[path = "development_tests.rs"]
+mod development_tests;

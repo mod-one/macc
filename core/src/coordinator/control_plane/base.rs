@@ -576,7 +576,10 @@ fn check_and_emit_skipped_phases(
         }
     }
 
-    if !phases.review.enabled && !runtime.extra.contains_key("review_refresh_required") {
+    if !phases.review.enabled
+        && !runtime.review_needs_verdict()
+        && !runtime.extra.contains_key("review_refresh_required")
+    {
         let already_emitted = runtime
             .extra
             .get("review_skipped_emitted")
@@ -716,11 +719,7 @@ async fn advance_owned(
                             .and_then(serde_json::Value::as_str)
                             == Some(pending.id.as_str())
                 }) {
-                    if let Ok(super::phase_job::PhaseOutcome::Review(execution)) =
-                        job.finish().await
-                    {
-                        task.task_runtime.settle_review_attempts(execution.attempts);
-                    }
+                    job.settle_cancelled(task);
                     super::phase_job::suspend(task, job.mode, &pending);
                     crate::coordinator::state::coordinator_state_registry_save(
                         repo_root,
@@ -740,6 +739,18 @@ async fn advance_owned(
                 }
             }
             if !suspended {
+                let mut retained = TaskRegistry::from_value(&registry)?;
+                if retained
+                    .find_task_mut(&job.task.id)
+                    .is_some_and(|t| job.settle_cancelled(t))
+                {
+                    registry = retained.to_value()?;
+                    crate::coordinator::state::coordinator_state_registry_save(
+                        repo_root,
+                        &BTreeMap::new(),
+                        &registry,
+                    )?;
+                }
                 append_coordinator_event(
                     repo_root,
                     EventKind::PhaseResultStale,
@@ -756,12 +767,22 @@ async fn advance_owned(
     let max_review_cycles = env_cfg.max_review_cycles.or(cfg.max_review_cycles);
     let mut registry_typed = TaskRegistry::from_value(&registry)?;
     let now = now_iso_coordinator();
+    let mut recovered_roots = Vec::new();
     let mut skipped_phases_changed = false;
     for task in &mut registry_typed.tasks {
         if task.manual_review_held() {
             continue;
         }
         use crate::coordinator::WorkflowState;
+        if !state
+            .phase_job
+            .as_ref()
+            .is_some_and(|job| job.task.id == task.id)
+            && super::phase_recovery::reconcile(repo_root, task, max_review_cycles, &now)
+        {
+            recovered_roots.push(task.id.clone());
+            skipped_phases_changed = true;
+        }
         if let Some(mode) = task.unverified_web_phase() {
             coordinator_engine::block_unapplicable_phase_outcome(
                 task, mode, "idle phase has no execution result. Inspect the retained assignment before recovery", &now,
@@ -770,6 +791,7 @@ async fn advance_owned(
             continue;
         }
         if crate::coordinator::review_budget::reconsider(task, max_review_cycles, &now) {
+            recovered_roots.push(task.id.clone());
             skipped_phases_changed = true;
         }
         let ws = task.workflow_state().unwrap_or(WorkflowState::Todo);
@@ -781,6 +803,13 @@ async fn advance_owned(
         }
     }
     if skipped_phases_changed {
+        for root in recovered_roots {
+            crate::coordinator::task_selector::reconcile_after_edit(
+                &mut registry_typed,
+                &root,
+                &now,
+            );
+        }
         registry = registry_typed.to_value()?;
     }
 
@@ -832,6 +861,9 @@ async fn advance_owned(
         }
     }
     let mut pending_phase = None;
+    // Keep ownership through the final registry write, even after the job
+    // itself leaves scope. A sync must never see a result half-collected.
+    let mut collected_owner = None;
     for action in actions {
         match action {
             coordinator_engine::AdvanceTaskAction::RunPhase {
@@ -873,6 +905,7 @@ async fn advance_owned(
                     continue;
                 }
                 let mut job = state.phase_job.take().expect("finished phase exists");
+                collected_owner = job.owner_guard.take();
                 let outcome = job.finish().await;
                 job.drain_logs(logger);
                 // Never apply a result to a replacement worktree/branch or a
@@ -915,6 +948,9 @@ async fn advance_owned(
                     let mut current = TaskRegistry::from_value(&registry)?;
                     if let Some(task) = current.find_task_mut(&task_id) {
                         task.task_runtime.settle_review_attempts(attempts);
+                        if attempts > 0 && review_result.is_err() {
+                            task.task_runtime.mark_incomplete_review(false);
+                        }
                         if let Some(review) = &mut task.task_runtime.retained_review {
                             review.approved_commit = match &review_result {
                                 Ok(coordinator_engine::ReviewVerdict::Ok) => reviewed_commit,
@@ -1206,6 +1242,7 @@ async fn advance_owned(
                     "blocked",
                     &reason,
                 )?;
+                crate::coordinator::task_selector::reconcile_after_edit(&mut typed, &task_id, &now);
                 registry = typed.to_value()?;
                 progressed = true;
             }
@@ -1236,7 +1273,9 @@ async fn advance_owned(
             let _ = log.note("- Advance done".to_string());
         }
     }
+    let mut phase_owner = None;
     if let Some((task, mode, _)) = pending_phase.as_mut() {
+        phase_owner = Some(super::phase_owner::reserve(repo_root, &task.id)?);
         // Publish the running phase in the same snapshot as the launch intent.
         let mut current = TaskRegistry::from_value(&registry)?;
         let stored = current
@@ -1264,8 +1303,9 @@ async fn advance_owned(
         &BTreeMap::new(),
         &registry,
     )?;
+    drop(collected_owner);
     if let Some((task, mode, transition)) = pending_phase {
-        state.phase_job = Some(super::phase_job::PhaseJob::start(
+        let mut job = super::phase_job::PhaseJob::start(
             repo_root.to_path_buf(),
             task,
             mode,
@@ -1273,7 +1313,9 @@ async fn advance_owned(
             coordinator_tool_override.map(str::to_owned),
             phase_runner_max_attempts,
             state.activity_wake.clone(),
-        ));
+        );
+        job.owner_guard = phase_owner;
+        state.phase_job = Some(job);
     }
     Ok(coordinator_engine::AdvanceResult {
         progressed,

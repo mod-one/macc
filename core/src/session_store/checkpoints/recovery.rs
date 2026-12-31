@@ -1,5 +1,6 @@
 //! Reviewed recovery of checkpoint/dispatch context drift. No provider-specific behavior.
 mod active;
+pub(crate) mod development;
 pub(crate) mod handoff;
 mod infrastructure;
 mod inspection;
@@ -73,6 +74,7 @@ pub fn reconcile(root: &Path, id: &str, expected: Option<&str>) -> Result<Value>
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReconcileMode<'a> {
     Integrated(&'a str),
+    Development(&'a str, &'a str),
     Operator,
     Automatic,
     AuthorizedContract,
@@ -84,12 +86,13 @@ fn reconcile_mode(
     expected: Option<&str>,
     mode: ReconcileMode<'_>,
 ) -> Result<Value> {
+    let development = matches!(mode, ReconcileMode::Development(..));
     let inspection::Inspection {
         previous,
         context,
         reviewed,
         pending,
-    } = inspection::scan(root, id, expected.is_some(), mode)?;
+    } = inspection::scan(root, id, expected.is_some() || development, mode)?;
     let context::Context {
         mut current,
         detached_worker,
@@ -108,14 +111,23 @@ fn reconcile_mode(
                 payload,
                 &binding,
                 reviewed.as_ref(),
-                expected.is_none(),
+                expected.is_none() && !development,
             )
         })
         .transpose()?;
     let interrupted = publication.as_ref().is_some_and(|(_, pending)| *pending);
+    if let ReconcileMode::Development(sha, claim) = mode {
+        if interrupted || materialization_required {
+            return Err(error(
+                "Development publication requires an intact scoped PRD",
+            ));
+        }
+        development::verify(&previous, &current, sha, claim, &binding)?;
+        current.validation["commit_claim"] = json!(claim);
+    }
     let automatic = matches!(
         mode,
-        ReconcileMode::Automatic | ReconcileMode::Integrated(_)
+        ReconcileMode::Automatic | ReconcileMode::Integrated(_) | ReconcileMode::Development(..)
     );
     // Recheck the exact receipt against the fresh scan with the task and
     // checkout reserved. Ancestor status alone cannot authorize a new HEAD.
@@ -145,6 +157,7 @@ fn reconcile_mode(
     current.id = uuid::Uuid::new_v4().to_string();
     current.reason = match mode {
         ReconcileMode::Integrated(_) => handoff::VERIFIED,
+        ReconcileMode::Development(..) => development::PUBLISHED,
         ReconcileMode::Automatic => "automatic_context_reconciliation",
         ReconcileMode::Operator => "operator_reconciliation",
         ReconcileMode::AuthorizedContract if native_decision => {
@@ -154,7 +167,7 @@ fn reconcile_mode(
     }
     .into();
     current.blocking_issues.push(match mode {
-        ReconcileMode::Automatic | ReconcileMode::Integrated(_) => "Execution context aligned without changing requirements; all criteria and existing objections require revalidation",
+        ReconcileMode::Automatic | ReconcileMode::Integrated(_) | ReconcileMode::Development(..) => "Execution context aligned without changing requirements; all criteria and existing objections require revalidation",
         ReconcileMode::Operator => "Operator accepted current sources; all criteria and existing objections require revalidation",
         ReconcileMode::AuthorizedContract => "Exact authorized plan revision reconciled; retained work is not accepted and still requires qualification under the revised contract",
     }.into());
@@ -199,6 +212,11 @@ fn reconcile_mode(
         [id],
         |r| r.get(0),
     ))?;
+    if development && validation_state != "verified" {
+        return Err(error(format!(
+            "{CODE}: cannot promote an unverified development checkpoint"
+        )));
+    }
     let needs_context_update = validation_state == "needs_reconciliation"
         || fingerprint(&previous) != fingerprint(&current)
         || materialization_required
@@ -211,13 +229,13 @@ fn reconcile_mode(
     }
     let diagnostic = json!({"detached_worker":detached_worker,"code":CODE,"task_id":previous.task_id,"checkpoint_id":id,"previous_worktree":previous.worktree,"execution_worktree":current.worktree,"previous_source_hashes":previous.source_hashes,"current_source_hashes":current.source_hashes,"requires_contract_review":requires_review,"needs_context_update":needs_context_update,"materialization_required":materialization_required,"scoped_publication_pending":interrupted,"changed_fields":super::dispatch::changed_fields(&previous,&current),"changed_task_fields":changed_fields(&previous.mandatory_task,&current.mandatory_task),
         "published_contract":published_task.as_ref().map(|published| json!({"worker_assigned":false,"differs_from_worker_prd":published["tasks"][0]!=current.mandatory_task["tasks"][0],"changed_task_fields":changed_fields(&current.mandatory_task,published),"notice":"The task has no worker assignment, so the worker's worktree.prd.json was compared; it is not updated from the published contract"}))});
-    if expected.is_none() {
+    if expected.is_none() && !development {
         drop(guard);
         return Ok(
             json!({"previous":previous,"current":current,"current_sha256":sha,"applied":false,"validation_state":validation_state,"diagnostic":diagnostic}),
         );
     }
-    if expected != Some(sha.as_str()) {
+    if !development && expected != Some(sha.as_str()) {
         return Err(error("Reconciliation source changed; preview again"));
     }
     let limits = policy::load(root)?.checkpoints;

@@ -73,11 +73,18 @@ fn status_label(work: &SupervisorLive) -> &str {
     match work.resume_impact {
         Some(ResumeImpact::Coordinator) => "start_blocked",
         Some(ResumeImpact::Worker) => "worker_blocked",
+        None if work.status == "resume_ready" => "checks_passed",
         None => &work.status,
     }
 }
 
 fn work_status(health: &str, work: &SupervisorLive) -> String {
+    if work.status == "resume_ready" && work.resume_impact.is_none() {
+        return format!(
+            "Supervisor: {health} | response checks passed · worker start unconfirmed · {}",
+            work.subject()
+        );
+    }
     let label = if work.active {
         "active"
     } else if work.kind == SupervisorWorkKind::Repair {
@@ -393,6 +400,16 @@ mod tests {
             .iter()
             .any(|(_, text, _)| text.contains("not proof of progress")));
         assert!(!lines.iter().any(|(label, _, _)| *label == "Repairing:  "));
+    }
+
+    #[test]
+    fn resume_ready_only_confirms_response_checks() {
+        let mut work = sample(false);
+        work.kind = SupervisorWorkKind::Response;
+        work.status = "resume_ready".into();
+        assert_eq!(row_cells(&work, now())[3], "checks_passed");
+        let text = work_status("blocked", &work);
+        assert!(text.contains("blocked") && text.contains("worker start unconfirmed"));
     }
 
     #[test]

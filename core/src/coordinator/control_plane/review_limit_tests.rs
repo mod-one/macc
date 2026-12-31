@@ -137,11 +137,15 @@ esac
         let job = state.phase_job.as_mut().expect("expected phase");
         assert_eq!(job.mode, mode);
         assert!(try_phase_driver(root).unwrap().is_none());
+        assert!(super::phase_owner::busy(root, &job.task).unwrap());
+        assert!(super::phase_owner::acquire(root, "B").unwrap().is_some());
         job.wait().await;
+        assert!(super::phase_owner::busy(root, &job.task).unwrap());
         advance_tasks_native(root, &env, None, None, 4, &mut state, None)
             .await
             .unwrap();
         assert!(state.phase_job.is_none());
+        assert!(super::phase_owner::acquire(root, "A").unwrap().is_some());
     }
     let mut registry = coordinator_state_registry_load(root, &args).unwrap();
     let task = &mut registry["tasks"][0];

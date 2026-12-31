@@ -15,6 +15,8 @@ pub struct ReviewExecution {
 #[serde(rename_all = "snake_case")]
 enum ReviewState {
     AwaitingVerdict,
+    Interrupted,
+    MissingVerdict,
     Approved,
     ChangesRequested,
     Corrected,
@@ -66,6 +68,8 @@ impl ReviewUsage {
         }
         let used = self.started.saturating_add(self.reserved);
         message.push_str(match self.state {
+            ReviewState::Interrupted => " · review interrupted before verdict",
+            ReviewState::MissingVerdict => " · reviewer finished without a valid verdict",
             ReviewState::AwaitingVerdict => " · no verdict recorded for this attempt",
             ReviewState::Approved => " · review approved",
             ReviewState::ChangesRequested if !correction_allowed(used, self.limit) => {
@@ -116,6 +120,16 @@ impl TaskRuntime {
         }
     }
 
+    pub(crate) fn mark_incomplete_review(&mut self, interrupted: bool) {
+        if let Some(usage) = self.review_usage.as_mut() {
+            usage.state = if interrupted {
+                ReviewState::Interrupted
+            } else {
+                ReviewState::MissingVerdict
+            };
+        }
+    }
+
     pub(crate) fn correction_pending(&self) -> bool {
         self.review_usage
             .as_ref()
@@ -123,9 +137,14 @@ impl TaskRuntime {
     }
 
     pub(crate) fn review_needs_verdict(&self) -> bool {
-        self.review_usage
-            .as_ref()
-            .is_some_and(|u| u.state == ReviewState::AwaitingVerdict)
+        self.review_usage.as_ref().is_some_and(|u| {
+            matches!(
+                u.state,
+                ReviewState::AwaitingVerdict
+                    | ReviewState::Interrupted
+                    | ReviewState::MissingVerdict
+            )
+        })
     }
 
     pub(crate) fn record_review_verdict(&mut self, approved: bool) {
@@ -244,6 +263,14 @@ fn exhausted_reason(task: &Task, limit: usize) -> String {
         let minimum = used.max(1);
         return format!("{prefix}: {cause}. The requested correction is blocked. Work retained. Set max_review_cycles to {minimum} to resume the pending fix on the next advance.");
     }
+    if task.task_runtime.review_needs_verdict() {
+        let detail = match task.task_runtime.review_usage.as_ref().map(|u| u.state) {
+            Some(ReviewState::Interrupted) => "review interrupted before verdict",
+            Some(ReviewState::MissingVerdict) => "reviewer finished without a valid verdict",
+            _ => "no verified review verdict for the reserved attempt",
+        };
+        return format!("{prefix}: {detail}. Work retained. No merge or new review under this limit. Inspect the retained review receipt and candidate.");
+    }
     let reason = if task
         .task_runtime
         .review_usage
@@ -330,6 +357,12 @@ pub(super) fn reconsider(task: &mut Task, limit: Option<usize>, now: &str) -> bo
             }
             WorkflowState::ChangesRequested
         }
+        Some("review") if task.task_runtime.review_needs_verdict() => {
+            if limit.is_some_and(|max| used >= max) {
+                return false;
+            }
+            WorkflowState::Testing
+        }
         // Older versions stopped merge-ready tasks when no review slot remained.
         Some("review") if limit.is_some_and(|max| used >= max) => WorkflowState::Queued,
         _ => return false,
@@ -385,7 +418,7 @@ mod tests {
             assert!(reserve(&mut restored, Some(2), 1).is_err());
             assert!(matches!(
                 plan(&restored, 2).as_slice(),
-                [AdvanceTaskAction::QueueMerge { .. }]
+                [AdvanceTaskAction::BlockReviewBudget { .. }]
             ));
             let msg = restored.task_runtime.review_usage.unwrap().summary();
             assert!(

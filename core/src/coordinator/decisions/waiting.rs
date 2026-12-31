@@ -190,6 +190,9 @@ pub(crate) fn record_refresh_failure(
     runtime.result_explanation = None;
     runtime.last_error = Some(reason.clone());
     runtime.unmet_preconditions = vec![reason.clone()];
+    if runtime.current_phase.as_deref() == Some("review") {
+        runtime.extra.insert("review_refresh_cause".into(),serde_json::json!({"cause":reason,"attempt":runtime.extra.get("decision_context").map(|v|&v["attempt_id"])}));
+    }
     runtime.set_last_error_details("E903", "decision_context_refresh", reason);
 }
 
@@ -410,6 +413,16 @@ pub fn human_wait_count(registry: &crate::coordinator::model::TaskRegistry) -> u
         let runtime = &task.task_runtime;
         if runtime.last_error_code.as_deref() == Some("E905") {
             return false;
+        }
+        if task.state == "blocked" && runtime.last_error_origin.as_deref() == Some("phase_recovery")
+        {
+            return runtime
+                .extra
+                .get("phase_recovery_wait")
+                .and_then(|v| v["since"].as_i64())
+                .is_some_and(|at| {
+                    (0..=1800).contains(&chrono::Utc::now().timestamp().saturating_sub(at))
+                });
         }
         let human = runtime
             .extra

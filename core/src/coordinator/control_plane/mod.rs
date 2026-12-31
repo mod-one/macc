@@ -8,6 +8,8 @@ mod merge_gate;
 mod phase_handoff;
 pub(crate) mod phase_job;
 mod phase_output;
+pub(crate) mod phase_owner;
+pub(crate) mod phase_recovery;
 mod phase_runner;
 #[cfg(test)]
 mod quota_tests;

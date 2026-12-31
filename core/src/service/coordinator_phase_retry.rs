@@ -222,6 +222,8 @@ pub fn coordinator_retry_phase<E: crate::engine::Engine + ?Sized>(
     assignment
         .task_runtime
         .start_phase(&phase, &crate::coordinator::helpers::now_iso_coordinator());
+    let _phase_owner =
+        crate::coordinator::control_plane::phase_owner::reserve(&paths.root, &task_id)?;
     assignment.set_workflow_state(retry_state);
     crate::coordinator::state::replace_phase_task(paths, &state_args, &before_retry, &assignment)?;
     let tool = env_cfg
@@ -303,6 +305,9 @@ pub fn coordinator_retry_phase<E: crate::engine::Engine + ?Sized>(
             &now,
         ),
         Err(reason) => {
+            if review_attempts.is_some_and(|count| count > 0) {
+                task.task_runtime.mark_incomplete_review(false);
+            }
             coordinator_engine::apply_phase_failure_typed(
                 task,
                 if phase == "review" { "review" } else { "fix" },
