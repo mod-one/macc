@@ -4,10 +4,7 @@ fn coordinator_events_export_matches_v1() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let db = fixture::setup(root);
-    let output = command(root, MACC)
-        .args(["coordinator", "run", "--no-client", "--no-supervisor"])
-        .output()
-        .unwrap();
+    let output = run_headless(command(root, MACC));
     fs::write(root.join(".macc/finish"), "").unwrap();
     assert!(output.status.success(), "{output:?}");
     acknowledged(root, &db);

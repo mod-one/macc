@@ -79,10 +79,7 @@ exec git "$@"
     if supervised {
         retry_with(root, &db, cmd);
     } else {
-        let output = cmd
-            .args(["coordinator", "run", "--no-client", "--no-supervisor"])
-            .output()
-            .unwrap();
+        let output = run_headless(cmd);
         fs::write(root.join(".macc/finish"), "").unwrap();
         if freeze {
             let message = String::from_utf8_lossy(&output.stderr);

@@ -287,10 +287,7 @@ fn salvaged_worker_survives_sync_advance_and_restart_until_reviewed_release() {
     }
     // The local provider exits immediately if a regression dispatches A.
     fs::write(root.join(".macc/finish"), "").unwrap();
-    let out = command(root, MACC)
-        .args(["coordinator", "run", "--no-client", "--no-supervisor"])
-        .output()
-        .unwrap();
+    let out = super::run_headless(command(root, MACC));
     assert!(out.status.success(), "{out:?}");
     super::wait(root, "restart to record the manual stop", || {
         db.get_latest_coordinator_run()

@@ -40,6 +40,14 @@ fn command(root: &Path, program: &str) -> Command {
     cmd
 }
 
+// The launcher returns once the daemon is ready. Never inherit the test
+// terminal or wait for a client selection before the worker can start.
+fn run_headless(mut cmd: Command) -> std::process::Output {
+    cmd.args(["coordinator", "run", "--no-client", "--no-supervisor"])
+        .output()
+        .expect("launch headless coordinator")
+}
+
 fn interrupt(root: &Path, boundary: &str) {
     let bin = root.join(".macc/bin");
     fs::create_dir_all(&bin).unwrap();
@@ -184,17 +192,14 @@ fn cold_start_after_registry_publication() {
     for _ in 0..2 {
         dm::check_applied_response_launch(root).unwrap();
     }
-    let mut coordinator = command(root, MACC)
-        .args(["coordinator", "run", "--no-supervisor"])
-        .spawn()
-        .unwrap();
+    let output = run_headless(command(root, MACC));
+    assert!(output.status.success(), "{output:?}");
     wait(root, "managed performer", || {
         root.join(".macc/launches").exists()
     });
     #[cfg(target_os = "linux")]
     let live = execution::observe_managed_worker(root, &db);
     fs::write(root.join(".macc/finish"), "").unwrap();
-    assert!(coordinator.wait().unwrap().success());
     #[cfg(target_os = "linux")]
     live();
     acknowledged(root, &db);
@@ -204,22 +209,36 @@ fn wait(root: &Path, why: &str, mut ready: impl FnMut() -> bool) {
     let end = std::time::Instant::now() + std::time::Duration::from_secs(90);
     while !ready() {
         if std::time::Instant::now() >= end {
-            let log = root.join(".macc/log");
-            for dir in ["coordinator", "supervisor"] {
-                for f in fs::read_dir(log.join(dir)).unwrap().flatten() {
-                    let p = f.path();
-                    if p.ends_with("latest.json") || p.extension().is_some_and(|x| x == "md") {
-                        let s = fs::read_to_string(p).unwrap();
-                        eprintln!(
-                            "{}",
-                            s.lines().rev().take(18).collect::<Vec<_>>().join("\n")
-                        );
-                    }
-                }
-            }
+            report_logs(root);
             panic!("timeout waiting for {why}");
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn report_logs(root: &Path) {
+    for component in ["coordinator", "supervisor"] {
+        let dir = root.join(".macc/log").join(component);
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                eprintln!("{}: {error}", dir.display());
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.ends_with("latest.json") || path.extension().is_some_and(|ext| ext == "md") {
+                match fs::read_to_string(&path) {
+                    Ok(text) => {
+                        let mut tail = text.lines().rev().take(18).collect::<Vec<_>>();
+                        tail.reverse();
+                        eprintln!("{}\n{}", path.display(), tail.join("\n"));
+                    }
+                    Err(error) => eprintln!("{}: {error}", path.display()),
+                }
+            }
+        }
     }
 }
 

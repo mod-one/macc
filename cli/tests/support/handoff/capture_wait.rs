@@ -94,10 +94,7 @@ fn idle_coordinator_retries_capture_without_an_operator_signal() {
     dm::check_applied_response_launch(root).unwrap();
     let capture = reserve_task(root);
     fs::write(root.join(".macc/finish"), "").unwrap();
-    let output = command(root, MACC)
-        .args(["coordinator", "run", "--no-supervisor"])
-        .output()
-        .unwrap();
+    let output = run_headless(command(root, MACC));
     assert!(output.status.success(), "{output:?}");
     wait(
         root,
