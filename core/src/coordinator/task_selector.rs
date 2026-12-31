@@ -169,11 +169,7 @@ fn next_dispatch(registry: &TaskRegistry, config: &TaskSelectorConfig) -> NextDi
         if task.id.is_empty() {
             continue;
         }
-        if !task
-            .dependencies
-            .iter()
-            .all(|id| satisfied_ids.contains(id))
-        {
+        if unmet_dependency(task, &satisfied_ids).is_some() {
             continue;
         }
         if registry.conflicting_locks(task).next().is_some() {
@@ -648,6 +644,13 @@ pub fn diagnose_unschedulable_tasks(
     out
 }
 
+pub(crate) fn unmet_dependency<'a>(task: &'a Task, satisfied: &HashSet<String>) -> Option<&'a str> {
+    task.dependencies
+        .iter()
+        .find(|id| !satisfied.contains(*id))
+        .map(String::as_str)
+}
+
 /// External delivery evidence only applies to IDs outside this PRD.
 pub(crate) fn effective_dependency_ids<'a>(
     registry: &TaskRegistry,
@@ -661,7 +664,19 @@ pub(crate) fn effective_dependency_ids<'a>(
             .filter(|id| !local.contains(id) && !waiting.contains(id.as_str()))
             .cloned(),
     );
-    satisfied
+    // A downstream gate may still have a cached approval when an upstream
+    // approval was withdrawn later in the same pass, in any PRD order.
+    loop {
+        let before = satisfied.len();
+        for gate in registry.tasks.iter().filter(|t| t.is_human_approval_gate()) {
+            if unmet_dependency(gate, &satisfied).is_some() {
+                satisfied.remove(&gate.id);
+            }
+        }
+        if satisfied.len() == before {
+            return satisfied;
+        }
+    }
 }
 
 pub(crate) fn satisfied_dependency_ids(registry: &TaskRegistry) -> HashSet<String> {

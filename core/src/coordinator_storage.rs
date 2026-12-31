@@ -1145,6 +1145,15 @@ impl SqliteStorage {
         }
     }
 
+    /// Serialize changes to the local approval ledger with the final Git publication.
+    pub(crate) fn gate_decision_lock(&self) -> Result<crate::fs_lock::AdvisoryLock> {
+        crate::fs_lock::AdvisoryLock::acquire(
+            &self.paths.sqlite_path.with_file_name("gate-decisions.lock"),
+            std::time::Duration::from_secs(5),
+            "approval decision/publication",
+        )
+    }
+
     /// Append one human approval decision to the gate ledger.
     ///
     /// The ledger is append-only by construction: there is no update or delete
@@ -1155,6 +1164,7 @@ impl SqliteStorage {
         task_id: &str,
         record: &crate::coordinator::model::ApprovalRecord,
     ) -> Result<()> {
+        let _guard = self.gate_decision_lock()?;
         let conn = self.open()?;
         self.init_schema(&conn)?;
         conn.execute(

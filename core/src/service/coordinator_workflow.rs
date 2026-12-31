@@ -1981,7 +1981,7 @@ pub fn coordinator_sync_prd(
     };
 
     // Reconcile
-    let report = commit_reconciler::reconcile(&snapshot.registry, &commits);
+    let report = commit_reconciler::reconcile_reference(&paths.root, &snapshot.registry, &commits)?;
 
     if let Some(log) = logger {
         if !report.external_committed_ids.is_empty() {
@@ -2138,10 +2138,15 @@ pub fn coordinator_sync_unmerged_branches(
 
         if let Some(log) = logger {
             let _ = log.note(format!(
-                "- Sync Branches: {} status={} merged_tasks={}",
+                "- Sync Branches: {} status={} merged_tasks={}{}",
                 result.branch,
                 result.status.as_str(),
-                result.merged_task_ids.len()
+                result.merged_task_ids.len(),
+                result
+                    .detail
+                    .as_deref()
+                    .map(|detail| format!(" reason={detail}"))
+                    .unwrap_or_default()
             ));
         }
 

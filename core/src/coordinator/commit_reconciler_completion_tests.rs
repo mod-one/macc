@@ -158,3 +158,202 @@ fn an_integrated_dev_commit_cannot_complete_a_released_task_under_review() {
     };
     assert!(reconcile(&tasks, &[commit]).reconciled.is_empty());
 }
+
+fn gated_registry() -> TaskRegistry {
+    TaskRegistry::from_value(&json!({"tasks":[
+        {"id":"TASK-001","state":"merged"},
+        {"id":"APPROVAL","state":"approved","dependencies":["TASK-001"],
+         "gate":{"kind":"human_approval","subject_task":"TASK-001",
+            "required_approvers":[{"role":"OWNER"}],"quorum":"all","expires_after_days":1}},
+        {"id":"TASK-002","state":"todo","dependencies":["APPROVAL"]}
+    ]}))
+    .unwrap()
+}
+
+fn branch_with_dependent(root: &Path) -> String {
+    commit(
+        root,
+        "subject",
+        "v1",
+        "feat: TASK-001 - subject\n\n[macc:task TASK-001]",
+    );
+    let revision = git(root, &["rev-parse", "HEAD"]);
+    git(root, &["switch", "-qc", "release"]);
+    commit(
+        root,
+        "dependent",
+        "changes",
+        "feat: TASK-002 - dependent\n\n[macc:task TASK-002]",
+    );
+    git(root, &["switch", "-q", "main"]);
+    revision
+}
+
+#[test]
+fn sync_requires_live_approval_for_the_revision_on_the_reference() {
+    use crate::coordinator::model::{ApprovalDecision, ApprovalRecord};
+    use crate::coordinator_storage::{CoordinatorStoragePaths, SqliteStorage};
+    for (state, vote, changed) in [
+        ("waiting_approval", None, false),
+        ("rejected", Some(ApprovalDecision::Rejected), false),
+        ("expired", Some(ApprovalDecision::Approved), false),
+        ("waiting_approval", Some(ApprovalDecision::Approved), true),
+        ("approved", Some(ApprovalDecision::Approved), false),
+    ] {
+        let temp = repo();
+        let root = temp.path();
+        let revision = branch_with_dependent(root);
+        let mut tasks = gated_registry();
+        if let Some(decision) = vote {
+            let storage = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(
+                &crate::ProjectPaths::from_root(root),
+            ));
+            storage
+                .append_gate_decision(
+                    "APPROVAL",
+                    &ApprovalRecord {
+                        decision,
+                        role: "OWNER".into(),
+                        actor: "owner".into(),
+                        revision: Some(revision),
+                        evidence: None,
+                        reason: None,
+                        recorded_at: if state == "expired" {
+                            "2000-01-01T00:00:00Z".into()
+                        } else {
+                            chrono::Utc::now().to_rfc3339()
+                        },
+                    },
+                )
+                .unwrap();
+        }
+        if changed {
+            commit(
+                root,
+                "subject",
+                "v2",
+                "fix: TASK-001 - revised\n\n[macc:task TASK-001]",
+            );
+        }
+        let base = git(root, &["rev-parse", "main"]);
+        // Simulate an obsolete approval cached by a previous coordinator cycle.
+        let results = sync_unmerged_branches(&mut tasks, root, "main").unwrap();
+        let result = &results[0];
+        let delivered = state == "approved";
+        assert_eq!(
+            result.status == SyncBranchStatus::Merged,
+            delivered,
+            "{state}: {result:?}"
+        );
+        assert_eq!(tasks.find_task("TASK-002").unwrap().is_merged(), delivered);
+        assert_eq!(git(root, &["rev-parse", "main"]) != base, delivered);
+        assert_eq!(root.join("dependent").exists(), delivered);
+        if !delivered {
+            let reason = result.detail.as_deref().unwrap();
+            assert!(
+                reason.contains("APPROVAL") && reason.contains(state),
+                "{reason}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sync_checks_every_task_against_prior_deliveries_including_agent_verdicts() {
+    let temp = repo();
+    let root = temp.path();
+    branch_with_dependent(root);
+    git(root, &["switch", "-q", "release"]);
+    commit(root, "other", "ready", "feat: TASK-003 - ready");
+    git(root, &["switch", "-q", "main"]);
+    let mut tasks = TaskRegistry::from_value(&json!({"tasks":[
+        {"id":"TASK-001","state":"todo"},
+        {"id":"TASK-002","state":"todo","dependencies":["TASK-001"]},
+        {"id":"TASK-003","state":"todo"}
+    ]}))
+    .unwrap();
+    tasks
+        .external_merged_task_ids
+        .insert("TASK-001".to_string());
+    let base = git(root, &["rev-parse", "main"]);
+    for verdict in [
+        None,
+        Some(GateVerdict::Rejected),
+        Some(GateVerdict::Accepted),
+    ] {
+        if let Some(verdict) = verdict {
+            let subject = &mut tasks.tasks[0];
+            subject.state = "merged".into();
+            subject.gate =
+                Some(serde_json::from_value(json!({"required_verdict":"accepted"})).unwrap());
+            subject.task_runtime.gate_verdict = Some(verdict);
+        }
+        let results = sync_unmerged_branches(&mut tasks, root, "main").unwrap();
+        let delivered = verdict == Some(GateVerdict::Accepted);
+        assert_eq!(
+            results[0].status == SyncBranchStatus::Merged,
+            delivered,
+            "{results:?}"
+        );
+        assert_eq!(git(root, &["rev-parse", "main"]) != base, delivered);
+        assert_eq!(tasks.tasks[1].is_merged(), delivered);
+        assert_eq!(tasks.tasks[2].is_merged(), delivered);
+    }
+}
+
+#[test]
+fn sync_cannot_substitute_a_trailer_for_a_decision_receipt() {
+    let temp = repo();
+    let root = temp.path();
+    let base = branch_with_dependent(root);
+    std::fs::create_dir_all(root.join(".macc")).unwrap();
+    std::fs::write(
+        root.join(".macc/macc.yaml"),
+        "tools:\n  enabled: [test-tool]\nautomation:\n  coordinator:\n    decisions:\n      enabled: true\n",
+    )
+    .unwrap();
+    assert!(crate::coordinator::decisions::policy(root).unwrap().enabled);
+    let mut tasks = registry();
+    let results = sync_unmerged_branches(&mut tasks, root, "main").unwrap();
+    assert_eq!(results[0].status, SyncBranchStatus::SkippedTaskState);
+    assert_eq!(git(root, &["rev-parse", "main"]), base);
+    assert!(!tasks.tasks[1].is_merged());
+}
+
+#[test]
+fn historical_commits_do_not_bypass_the_ledger_or_unmet_dependencies() {
+    let temp = repo();
+    let root = temp.path();
+    branch_with_dependent(root);
+    git(root, &["merge", "--ff-only", "release"]);
+    let commits = read_commit_range(root, None, "main").unwrap();
+    let tasks = gated_registry();
+    assert!(reconcile_reference(root, &tasks, &commits)
+        .unwrap()
+        .reconciled
+        .is_empty());
+
+    let mut tasks = registry();
+    tasks.tasks[1].state = "todo".into();
+    tasks.tasks[1].dependencies = vec!["TASK-001".into()];
+    assert!(reconcile(&tasks, &commits[..1]).reconciled.is_empty());
+    assert_eq!(reconcile(&tasks, &commits).reconciled.len(), 2);
+}
+
+#[test]
+fn an_upstream_veto_invalidates_cached_approvals_in_reverse_prd_order() {
+    let registry = TaskRegistry::from_value(&json!({"tasks":[
+        {"id":"TASK-002","state":"todo","dependencies":["FINAL"]},
+        {"id":"FINAL","state":"approved","dependencies":["SECOND"],
+         "gate":{"kind":"human_approval","subject_task":"TASK-001"}},
+        {"id":"SECOND","state":"approved","dependencies":["FIRST"],
+         "gate":{"kind":"human_approval","subject_task":"TASK-001"}},
+        {"id":"FIRST","state":"rejected","dependencies":["TASK-001"],
+         "gate":{"kind":"human_approval","subject_task":"TASK-001"}},
+        {"id":"TASK-001","state":"merged"}
+    ]}))
+    .unwrap();
+    let satisfied =
+        crate::coordinator::task_selector::effective_dependency_ids(&registry, std::iter::empty());
+    assert_eq!(satisfied, HashSet::from(["TASK-001".to_owned()]));
+}

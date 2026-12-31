@@ -1786,12 +1786,21 @@ fn finish_integration(
     suggestion: &str,
     review_skipped_at_limit: bool,
 ) -> Result<std::result::Result<(), String>> {
-    let _decision_fence = crate::coordinator::decisions::publication_lock(repo_root)?;
-    if let Err(error) = crate::coordinator::decisions::check_merge_receipt(
-        repo_root,
-        task_id,
-        review_skipped_at_limit,
-    ) {
+    let _decision_fence = super::delivery_evidence::publication_lock(repo_root)?;
+    let registry = super::decisions::registry(repo_root)?;
+    let check = if !registry.tasks.is_empty() {
+        super::delivery_evidence::check_publication(
+            repo_root,
+            &registry,
+            integration.base_sha(),
+            [task_id],
+            review_skipped_at_limit,
+        )
+    } else {
+        // Standalone integrations can run without a coordinator registry.
+        super::decisions::check_merge_receipt(repo_root, task_id, review_skipped_at_limit)
+    };
+    if let Err(error) = check {
         return Ok(Err(error.to_string()));
     }
     match integration.publish(branch) {

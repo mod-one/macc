@@ -169,15 +169,6 @@ fn is_terminal_state(state: &str) -> bool {
     matches!(state, "merged" | "abandoned")
 }
 
-/// Build a map of task_id -> current state from the registry.
-fn build_task_state_map(registry: &TaskRegistry) -> BTreeMap<String, String> {
-    registry
-        .tasks
-        .iter()
-        .map(|t| (t.id.clone(), t.state.clone()))
-        .collect()
-}
-
 /// Discover every MACC task ID that appears in the commit history of `head_ref`.
 ///
 /// Scans `git log <head_ref>` for commits whose message carries either the
@@ -213,8 +204,6 @@ fn extract_task_ids_from_commits(commits: &[GitCommitInfo]) -> BTreeMap<String, 
     found
 }
 
-/// Run the reconciliation logic (pure, no side effects).
-///
 // Releasing a worker does not release its outstanding review or decision obligations.
 fn requires_phase_validation(task: &crate::coordinator::model::Task) -> bool {
     task.task_runtime.extra.contains_key("decision_context")
@@ -225,7 +214,7 @@ fn requires_phase_validation(task: &crate::coordinator::model::Task) -> bool {
 /// Compares task IDs found in commits against the registry and produces
 /// a report of tasks to transition.
 pub fn reconcile(registry: &TaskRegistry, commits: &[GitCommitInfo]) -> ReconcileReport {
-    let task_states = build_task_state_map(registry);
+    let tasks: BTreeMap<_, _> = registry.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
     let commit_tasks = extract_task_ids_from_commits(commits);
     let mut report = ReconcileReport {
         commits_scanned: commits.len(),
@@ -245,15 +234,7 @@ pub fn reconcile(registry: &TaskRegistry, commits: &[GitCommitInfo]) -> Reconcil
     }
 
     for (task_id, (sha, subject)) in &commit_tasks {
-        if registry
-            .find_task(task_id)
-            .is_some_and(|task| task.is_human_approval_gate() || requires_phase_validation(task))
-        {
-            // A commit in Git cannot certify a task's decision or review receipt.
-            continue;
-        }
-
-        let Some(current_state) = task_states.get(task_id) else {
+        let Some(task) = tasks.get(task_id.as_str()) else {
             // Task ID is in commit history but not in the current registry.
             // This is the cross-lot case: a prior PRD lot delivered the task
             // and merged it onto the reference branch. Record it so the
@@ -262,6 +243,14 @@ pub fn reconcile(registry: &TaskRegistry, commits: &[GitCommitInfo]) -> Reconcil
             report.external_committed_ids.push(task_id.clone());
             continue;
         };
+        if task.is_human_approval_gate()
+            || requires_phase_validation(task)
+            || task.manual_review_held()
+            || !task.external_block_is_cleared()
+        {
+            continue;
+        }
+        let current_state = &task.state;
         if is_terminal_state(current_state) {
             report.already_done.push(task_id.clone());
             continue;
@@ -277,7 +266,51 @@ pub fn reconcile(registry: &TaskRegistry, commits: &[GitCommitInfo]) -> Reconcil
         }
     }
 
+    // Already published history may contain a complete dependency chain in
+    // any order. Only admitted deliveries can unlock another task.
+    let mut satisfied = super::task_selector::effective_dependency_ids(
+        registry,
+        registry
+            .external_merged_task_ids
+            .iter()
+            .chain(&report.external_committed_ids),
+    );
+    let mut pending = std::mem::take(&mut report.reconciled);
+    while !pending.is_empty() {
+        let before = satisfied.len();
+        let (ready, deferred): (Vec<_>, Vec<_>) = pending.into_iter().partition(|entry| {
+            super::task_selector::unmet_dependency(tasks[entry.task_id.as_str()], &satisfied)
+                .is_none()
+        });
+        for entry in ready {
+            let task = tasks[entry.task_id.as_str()];
+            if task.gate.as_ref().is_none_or(|gate| {
+                report.completion_verdicts.get(&task.id) == Some(&gate.required_verdict)
+            }) {
+                satisfied.insert(task.id.clone());
+            }
+            report.reconciled.push(entry);
+        }
+        if before == satisfied.len() {
+            break;
+        }
+        pending = deferred;
+    }
     report
+}
+
+/// History and startup recovery must not reuse approvals cached before a
+/// subject revision changed.
+pub(crate) fn reconcile_reference(
+    root: &Path,
+    registry: &TaskRegistry,
+    commits: &[GitCommitInfo],
+) -> Result<ReconcileReport> {
+    let Some(tip) = commits.first() else {
+        return Ok(ReconcileReport::default());
+    };
+    let current = super::approval::delivery_view(root, registry, &tip.sha)?;
+    Ok(reconcile(&current, commits))
 }
 
 /// Apply the reconciliation report to a mutable task registry.
@@ -335,7 +368,7 @@ pub fn apply_reconcile_report(registry: &mut TaskRegistry, report: &ReconcileRep
 fn list_local_branches(repo_root: &Path) -> Result<Vec<String>> {
     let output = git::run_git_output_mapped(
         repo_root,
-        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"],
         "list local git branches",
     )?;
     if !output.status.success() {
@@ -385,10 +418,10 @@ fn is_unmerged_branch_sync_state(state: &str) -> bool {
         || normalized.contains("error")
 }
 
-fn merge_branch_into_base(merge_dir: &Path, branch: &str) -> Result<std::process::Output> {
+fn merge_branch_into_base(merge_dir: &Path, candidate: &str) -> Result<std::process::Output> {
     git::run_git_output_mapped(
         merge_dir,
-        &["merge", "--no-ff", "--no-edit", branch],
+        &["merge", "--no-ff", "--no-edit", candidate],
         "merge branch during sync reconciliation",
     )
 }
@@ -422,7 +455,11 @@ pub fn sync_unmerged_branches(
 
     let mut out = Vec::new();
     for branch in &branches {
-        let commits = read_commit_range(repo_root, Some(base_branch), branch)?;
+        let candidate =
+            git::resolve_ref(repo_root, &format!("refs/heads/{branch}")).ok_or_else(|| {
+                MaccError::Validation(format!("Branch {branch} disappeared during sync"))
+            })?;
+        let commits = read_commit_range(repo_root, Some(integration.base_sha()), &candidate)?;
         let task_commits = extract_task_ids_from_commits(&commits);
         let discovered_task_ids: Vec<String> = task_commits.keys().cloned().collect();
         let unfinished = crate::commit_completion::unfinished_task_ids(
@@ -484,27 +521,50 @@ pub fn sync_unmerged_branches(
             continue;
         }
 
-        let mut eligible_task_ids = Vec::new();
-        for task_id in &discovered_task_ids {
-            if let Some(task) = registry.tasks.iter().find(|task| task.id == *task_id) {
-                if !task.is_human_approval_gate() && is_unmerged_branch_sync_state(&task.state) {
-                    eligible_task_ids.push(task_id.clone());
+        // A merge publishes every task in the branch. Never authorize a
+        // subset and then publish its blocked siblings along with it.
+        let check = || -> Result<()> {
+            for id in &discovered_task_ids {
+                let Some(task) = registry.find_task(id) else {
+                    return Err(MaccError::Validation(format!("Unknown delivery task {id}")));
+                };
+                if !is_unmerged_branch_sync_state(&task.state)
+                    || task.task_runtime.reviews_used() > 0
+                {
+                    return Err(MaccError::Validation(format!(
+                        "Task {id} requires phase validation or is not eligible (state={})",
+                        task.state
+                    )));
                 }
             }
-        }
-        if eligible_task_ids.is_empty() {
-            out.push(SyncBranchResult {
-                branch: branch.clone(),
-                discovered_task_ids,
-                merged_task_ids: Vec::new(),
-                status: SyncBranchStatus::SkippedTaskState,
-                detail: Some("matching tasks are not in todo/error states".to_string()),
-            });
+            super::delivery_evidence::check_publication(
+                repo_root,
+                registry,
+                integration.base_sha(),
+                discovered_task_ids.iter().map(String::as_str),
+                false,
+            )
+        };
+        let skipped = |error: MaccError| SyncBranchResult {
+            branch: branch.clone(),
+            discovered_task_ids: discovered_task_ids.clone(),
+            merged_task_ids: Vec::new(),
+            status: SyncBranchStatus::SkippedTaskState,
+            detail: Some(error.to_string()),
+        };
+        if let Err(error) = check() {
+            out.push(skipped(error));
             continue;
         }
 
-        let merge_output = merge_branch_into_base(&merge_dir, branch)?;
+        let merge_output = merge_branch_into_base(&merge_dir, &candidate)?;
         let failure = if merge_output.status.success() {
+            let _decision_fence = super::delivery_evidence::publication_lock(repo_root)?;
+            if let Err(error) = check() {
+                out.push(skipped(error));
+                integration.reset()?;
+                continue;
+            }
             match integration.publish(branch) {
                 Ok(outcome) => outcome.failure_detail(),
                 Err(error) => Some(error.to_string()),
@@ -526,7 +586,7 @@ pub fn sync_unmerged_branches(
             });
         } else {
             let report = ReconcileReport {
-                reconciled: eligible_task_ids
+                reconciled: discovered_task_ids
                     .iter()
                     .filter_map(|task_id| {
                         let (sha, subject) = task_commits.get(task_id)?;
@@ -554,8 +614,8 @@ pub fn sync_unmerged_branches(
             apply_reconcile_report(registry, &report, &now);
             out.push(SyncBranchResult {
                 branch: branch.clone(),
+                merged_task_ids: discovered_task_ids.clone(),
                 discovered_task_ids,
-                merged_task_ids: eligible_task_ids,
                 status: SyncBranchStatus::Merged,
                 detail: None,
             });

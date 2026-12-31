@@ -1,7 +1,7 @@
 //! Reconcile the active PRD's durable deliveries before any performer is dispatched.
 use crate::config::CoordinatorConfig;
 use crate::coordinator::control_plane::CoordinatorLog;
-use crate::coordinator::model::Task;
+use crate::coordinator::model::{Task, TaskRegistry};
 use crate::coordinator::types::CoordinatorEnvConfig;
 use crate::{ProjectPaths, Result};
 use std::path::Path;
@@ -21,6 +21,56 @@ pub fn reconcile_before_dispatch(
         logger,
     )?;
     crate::coordinator::resume_check::replay_at_startup(root, prd, config, env)
+}
+
+/// Hold the same fence as the authoritative approval writer through publication.
+pub(super) fn publication_lock(root: &Path) -> Result<crate::fs_lock::AdvisoryLock> {
+    use crate::coordinator_storage::{CoordinatorStoragePaths, SqliteStorage};
+
+    if let Some(lock) = super::decisions::publication_lock(root)? {
+        return Ok(lock);
+    }
+    let paths = CoordinatorStoragePaths::from_project_paths(&ProjectPaths::from_root(root));
+    SqliteStorage::new(paths).gate_decision_lock()
+}
+
+/// Check the whole publication against one view of the current approvals.
+/// A sibling in the same candidate cannot satisfy a prerequisite.
+pub(super) fn check_publication<'a>(
+    root: &Path,
+    registry: &TaskRegistry,
+    base_sha: &str,
+    ids: impl IntoIterator<Item = &'a str>,
+    review_skipped_at_limit: bool,
+) -> Result<()> {
+    let current = super::approval::delivery_view(root, registry, base_sha)?;
+    let satisfied = super::task_selector::effective_dependency_ids(
+        &current,
+        current.external_merged_task_ids.iter(),
+    );
+    for id in ids {
+        let task = current
+            .find_task(id)
+            .ok_or_else(|| crate::MaccError::Validation(format!("Unknown delivery task {id}")))?;
+        if task.is_human_approval_gate()
+            || task.manual_review_held()
+            || !task.external_block_is_cleared()
+        {
+            return Err(crate::MaccError::Validation(format!(
+                "Task {id} requires operator clearance"
+            )));
+        }
+        if let Some(dep) = super::task_selector::unmet_dependency(task, &satisfied) {
+            let state = current
+                .find_task(dep)
+                .map_or("undelivered", |t| t.state.as_str());
+            return Err(crate::MaccError::Validation(format!(
+                "Task {id} cannot be published until dependency {dep} is satisfied (state={state})"
+            )));
+        }
+        super::decisions::check_merge_receipt(root, id, review_skipped_at_limit)?;
+    }
+    Ok(())
 }
 
 /// Link a verified no-change completion to the commit already published on its base.

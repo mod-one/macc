@@ -586,8 +586,11 @@ pub fn execute_startup_recovery_sweep(
     let commits =
         crate::coordinator::commit_reconciler::read_commit_range(repo_root, None, reference_branch)
             .unwrap_or_default();
-    let reconcile_report =
-        crate::coordinator::commit_reconciler::reconcile(&snapshot.registry, &commits);
+    let reconcile_report = crate::coordinator::commit_reconciler::reconcile_reference(
+        repo_root,
+        &snapshot.registry,
+        &commits,
+    )?;
 
     let mut entries = Vec::new();
     let mut changed = false;

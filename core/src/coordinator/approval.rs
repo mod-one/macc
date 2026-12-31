@@ -207,7 +207,14 @@ pub fn reconcile_human_gates(
     subject_digest: &dyn Fn(&str) -> Option<String>,
     ledger: &dyn Fn(&str) -> Vec<ApprovalRecord>,
 ) -> Vec<HumanGateTransition> {
-    reconcile_gates(registry, now, subject_digest, ledger, &Default::default())
+    reconcile_gates(
+        registry,
+        now,
+        subject_digest,
+        ledger,
+        &Default::default(),
+        false,
+    )
 }
 
 fn reconcile_gates(
@@ -216,6 +223,7 @@ fn reconcile_gates(
     subject_digest: &dyn Fn(&str) -> Option<String>,
     ledger: &dyn Fn(&str) -> Vec<ApprovalRecord>,
     delegated: &std::collections::BTreeSet<String>,
+    require_revision: bool,
 ) -> Vec<HumanGateTransition> {
     // Tasks delivered by earlier PRD lots satisfy dependencies too, exactly as
     // they do for the dispatcher.
@@ -232,19 +240,26 @@ fn reconcile_gates(
         if matches!(previous, Some(WorkflowState::Abandoned)) {
             continue;
         }
-        let deps_ok = task
-            .dependency_ids()
-            .iter()
-            .all(|dep| satisfied.contains(dep));
         let subject = gate.subject_task.clone().unwrap_or_default();
         let digest = subject_digest(&subject);
+        // Publication needs evidence on the actual base, not just an old ledger entry.
+        let deps_ok = (!require_revision || digest.is_some())
+            && super::task_selector::unmet_dependency(task, &satisfied).is_none();
         let decisions = ledger(&task.id);
         let human_veto = evaluate_gate(&gate, deps_ok, digest.as_deref(), &decisions, now)
             .is_some_and(|eval| {
                 eval.state == WorkflowState::Rejected
                     || eval.status == ApprovalStatus::ChangesRequested
             });
-        if deps_ok && delegated.contains(&task.id) && !human_veto {
+        let delegation_matches = delegated.contains(&task.id)
+            && (!require_revision
+                || task
+                    .task_runtime
+                    .extra
+                    .get("delegated_gate_resolution")
+                    .and_then(|proof| proof["subject_revision"].as_str())
+                    == digest.as_deref());
+        if deps_ok && delegation_matches && !human_veto {
             task.set_workflow_state(WorkflowState::Approved);
             task.task_runtime.approval = None;
             if task.task_runtime.last_error_code.as_deref() == Some("E909") {
@@ -260,6 +275,7 @@ fn reconcile_gates(
         }
         task.task_runtime.extra.remove("delegated_gate_resolution");
         let Some(eval) = evaluate_gate(&gate, deps_ok, digest.as_deref(), &decisions, now) else {
+            satisfied.remove(&task.id);
             // Dependencies regressed or never met: an open gate must not stay
             // approved on a subject that is no longer delivered.
             if matches!(
@@ -427,7 +443,7 @@ pub fn reconcile_human_gates_for_project(
     registry: &mut TaskRegistry,
     now: &str,
 ) -> Result<Vec<HumanGateTransition>> {
-    let transitions = evaluate_human_gates_for_project(repo_root, registry, now, false)?;
+    let transitions = evaluate_human_gates_for_project(repo_root, registry, now, false, None)?;
     for t in &transitions {
         let _ = crate::coordinator::helpers::append_coordinator_event_with_severity(
             repo_root,
@@ -449,6 +465,7 @@ fn evaluate_human_gates_for_project(
     registry: &mut TaskRegistry,
     now: &str,
     read_only: bool,
+    delivery_base: Option<&str>,
 ) -> Result<Vec<HumanGateTransition>> {
     if !registry.tasks.iter().any(|t| t.is_human_approval_gate()) {
         return Ok(Vec::new());
@@ -478,14 +495,38 @@ fn evaluate_human_gates_for_project(
         };
         (ledger, Default::default())
     };
-    let branch = reference_branch(repo_root);
+    let branch = delivery_base
+        .map(str::to_owned)
+        .unwrap_or_else(|| reference_branch(repo_root));
     Ok(reconcile_gates(
         registry,
         now,
         &|subject| subject_revision(repo_root, &branch, subject),
         &|task_id| ledger.get(task_id).cloned().unwrap_or_default(),
         &delegated,
+        delivery_base.is_some(),
     ))
+}
+
+/// Refresh the ledger against the exact integration base without publishing
+/// transitions or changing the caller's registry.
+pub(super) fn delivery_view<'a>(
+    root: &std::path::Path,
+    registry: &'a TaskRegistry,
+    base: &str,
+) -> Result<std::borrow::Cow<'a, TaskRegistry>> {
+    if !registry.tasks.iter().any(|t| t.is_human_approval_gate()) {
+        return Ok(std::borrow::Cow::Borrowed(registry));
+    }
+    let mut current = registry.clone();
+    evaluate_human_gates_for_project(
+        root,
+        &mut current,
+        &super::helpers::now_iso_coordinator(),
+        true,
+        Some(base),
+    )?;
+    Ok(std::borrow::Cow::Owned(current))
 }
 
 /// Gates waiting for a decision as they stand right now: the ledger and the
@@ -501,7 +542,7 @@ pub fn current_pending_approvals(
     }
     let mut current = registry.clone();
     let now = crate::coordinator::helpers::now_iso_coordinator();
-    if evaluate_human_gates_for_project(repo_root, &mut current, &now, true).is_err() {
+    if evaluate_human_gates_for_project(repo_root, &mut current, &now, true, None).is_err() {
         return project_pending_approvals(repo_root, registry);
     }
     project_pending_approvals(repo_root, &current)
