@@ -37,11 +37,11 @@ performer:
     args: ["--model", "{model}", "--conversation", "{session_id}", "--dangerously-skip-permissions"]
 model_tiers:
   mini:
-    model: &agy_mini "Gemini Neon (Medium)"
+    model: &agy_mini "Gemini Helium (Medium)"
   standard:
-    model: &agy_standard "Gemini Neon (Low)"
+    model: &agy_standard "Gemini Helium (High)"
   heavy:
-    model: &agy_heavy "Gemini Hydrogen (Low)"
+    model: &agy_heavy "Gemini Neon (High)"
 defaults:
   sandbox: true
 install:
