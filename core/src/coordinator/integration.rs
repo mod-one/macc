@@ -91,13 +91,8 @@ pub struct IntegrationWorktree {
 }
 
 impl IntegrationWorktree {
-    /// Take the integration lock and prepare a worktree detached at the current
-    /// tip of `base`.
-    ///
-    /// Any state left by a previous merge (conflicts, stray files, an
-    /// in-progress merge) is discarded — the worktree is scratch space owned
-    /// entirely by the coordinator.
-    pub fn acquire(repo_root: &Path, base: &str) -> Result<Self> {
+    /// Serialize receipt recovery with publication without touching the scratch worktree.
+    pub(super) fn lock(repo_root: &Path) -> Result<AdvisoryLock> {
         let integration_dir = crate::persistent::prepare(repo_root)?;
         std::fs::create_dir_all(&integration_dir).map_err(|e| MaccError::Io {
             path: integration_dir.to_string_lossy().into(),
@@ -105,12 +100,22 @@ impl IntegrationWorktree {
             source: e,
         })?;
 
-        let lock = AdvisoryLock::acquire_with_retry(
+        AdvisoryLock::acquire_with_retry(
             &integration_dir.join(LOCK_NAME),
             LOCK_TIMEOUT,
             LOCK_RETRY_DELAY,
             "integration worktree",
-        )?;
+        )
+    }
+
+    /// Take the integration lock and prepare a worktree detached at the current
+    /// tip of `base`.
+    ///
+    /// Any state left by a previous merge (conflicts, stray files, an
+    /// in-progress merge) is discarded — the worktree is scratch space owned
+    /// entirely by the coordinator.
+    pub fn acquire(repo_root: &Path, base: &str) -> Result<Self> {
+        let lock = Self::lock(repo_root)?;
         let _role_lock = super::worktree_roles::lock(repo_root)?;
         let path = crate::persistent::integration_path(repo_root)?;
         std::fs::create_dir_all(path.parent().unwrap()).map_err(crate::persistent::error)?;

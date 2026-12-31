@@ -72,8 +72,17 @@ impl CoordinatorReader {
         json(&self.sqlite.paths)
     }
 
-    pub fn registry(&self) -> Result<TaskRegistry> {
-        let mut registry = self.read(
+    /// Edit existing tasks under the authoritative writer lock. The transaction
+    /// updates changed rows only, preserving concurrent inserts, events and cursors.
+    pub(crate) fn edit_tasks<T>(
+        &self,
+        edit: impl FnOnce(&mut TaskRegistry) -> Result<T>,
+    ) -> Result<T> {
+        edit_registry_at(self.sqlite.paths.clone(), self.mode, edit)
+    }
+
+    pub(crate) fn saved_registry(&self) -> Result<TaskRegistry> {
+        self.read(
             SqliteStorage::load_registry,
             |paths| {
                 read_registry_or_default(
@@ -82,7 +91,11 @@ impl CoordinatorReader {
                 )
             },
             default_registry,
-        )?;
+        )
+    }
+
+    pub fn registry(&self) -> Result<TaskRegistry> {
+        let mut registry = self.saved_registry()?;
         // A JSON registry can still serve its saved timestamps when its
         // optional SQLite telemetry is unavailable, including in fallback mode.
         if let Err(error) = self.sqlite.overlay_worker_heartbeats(&mut registry) {

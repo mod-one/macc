@@ -24,7 +24,7 @@ pub fn reconcile_before_dispatch(
 }
 
 /// Hold the same fence as the authoritative approval writer through publication.
-pub(super) fn publication_lock(root: &Path) -> Result<crate::fs_lock::AdvisoryLock> {
+pub(crate) fn publication_lock(root: &Path) -> Result<crate::fs_lock::AdvisoryLock> {
     use crate::coordinator_storage::{CoordinatorStoragePaths, SqliteStorage};
 
     if let Some(lock) = super::decisions::publication_lock(root)? {

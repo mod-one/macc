@@ -504,3 +504,7 @@ fn each_authorized_branch_uses_the_previous_published_tree_as_its_base() {
     );
     assert_eq!(std::fs::read(root.join("dependent")).unwrap(), b"changes");
 }
+
+#[cfg(unix)]
+#[path = "commit_reconciler_concurrent_tests.rs"]
+mod concurrent;

@@ -1880,6 +1880,16 @@ pub fn coordinator_cleanup(
     Ok(())
 }
 
+fn sync_reference<'a>(
+    cfg: Option<&'a CoordinatorConfig>,
+    env: &'a CoordinatorEnvConfig,
+) -> &'a str {
+    env.reference_branch
+        .as_deref()
+        .or_else(|| cfg.and_then(|c| c.reference_branch.as_deref()))
+        .unwrap_or("main")
+}
+
 pub fn coordinator_sync<E: crate::engine::Engine + ?Sized>(
     engine: &E,
     paths: &ProjectPaths,
@@ -1904,6 +1914,15 @@ pub fn coordinator_sync<E: crate::engine::Engine + ?Sized>(
         }
         CoordinatorStorageMode::Json => {}
     }
+    // Finalize a published range before importing PRD changes or inferring
+    // deliveries from history, both of which may change the expected revisions.
+    let reader =
+        crate::coordinator_storage::CoordinatorReader::configured(paths, coordinator_cfg, env_cfg)?;
+    crate::coordinator::commit_reconciler::recover_pending(
+        &paths.root,
+        sync_reference(coordinator_cfg, env_cfg),
+        &reader,
+    )?;
     engine.coordinator_sync_registry_from_prd_with_logger(&paths.root, &prd_file, logger)?;
     // Reconcile task states from commit history on the reference branch.
     coordinator_sync_prd(paths, coordinator_cfg, env_cfg, logger)?;
@@ -1946,18 +1965,15 @@ pub fn coordinator_sync_prd(
 ) -> Result<crate::coordinator::commit_reconciler::ReconcileReport> {
     use crate::coordinator::commit_reconciler;
     use crate::coordinator::helpers::now_iso_coordinator;
-    use crate::coordinator_storage::CoordinatorStoragePaths;
 
     if let Some(log) = logger {
         let _ = log.note("- Sync PRD: reconciling tasks from commit history".to_string());
     }
 
-    let reference_branch = env_cfg
-        .reference_branch
-        .as_deref()
-        .or_else(|| coordinator_cfg.and_then(|c| c.reference_branch.as_deref()))
-        .unwrap_or("main");
-
+    let reference_branch = sync_reference(coordinator_cfg, env_cfg);
+    let reader =
+        crate::coordinator_storage::CoordinatorReader::configured(paths, coordinator_cfg, env_cfg)?;
+    commit_reconciler::recover_pending(&paths.root, reference_branch, &reader)?;
     // Read commits on the reference branch
     let commits = commit_reconciler::read_commit_range(&paths.root, None, reference_branch)?;
     if commits.is_empty() {
@@ -1970,18 +1986,10 @@ pub fn coordinator_sync_prd(
         return Ok(commit_reconciler::ReconcileReport::default());
     }
 
-    // Load the task registry
-    let storage_mode = coordinator_engine::resolve_storage_mode(env_cfg, coordinator_cfg)?;
-    let store_paths = CoordinatorStoragePaths::from_project_paths(paths);
-    let mut snapshot = match storage_mode {
-        CoordinatorStorageMode::Json => {
-            crate::coordinator_storage::JsonStorage::new(store_paths.clone()).load_snapshot()?
-        }
-        _ => crate::coordinator_storage::SqliteStorage::new(store_paths.clone()).load_snapshot()?,
-    };
-
+    let before = reader.saved_registry()?;
+    let mut registry = before.clone();
     // Reconcile
-    let report = commit_reconciler::reconcile_reference(&paths.root, &snapshot.registry, &commits)?;
+    let report = commit_reconciler::reconcile_reference(&paths.root, &registry, &commits)?;
 
     if let Some(log) = logger {
         if !report.external_committed_ids.is_empty() {
@@ -2009,14 +2017,12 @@ pub fn coordinator_sync_prd(
             ));
         }
     }
-    commit_reconciler::apply_reconcile_report(&mut snapshot.registry, &report, &now);
-    let waiting: std::collections::BTreeSet<_> = snapshot
-        .registry
+    commit_reconciler::apply_reconcile_report(&mut registry, &report, &now);
+    let waiting: std::collections::BTreeSet<_> = registry
         .queue_blocked_dependencies()
         .map(str::to_owned)
         .collect();
-    snapshot
-        .registry
+    registry
         .external_merged_task_ids
         .retain(|id| !waiting.contains(id));
 
@@ -2025,11 +2031,11 @@ pub fn coordinator_sync_prd(
     // invalidate a prior approval before anything is dispatched on it.
     let gate_transitions = crate::coordinator::approval::reconcile_human_gates_for_project(
         &paths.root,
-        &mut snapshot.registry,
+        &mut registry,
         &now,
     )?;
     if !gate_transitions.is_empty() {
-        crate::coordinator::task_selector::reconcile_task_blocks(&mut snapshot.registry, &now);
+        crate::coordinator::task_selector::reconcile_task_blocks(&mut registry, &now);
     }
     if let Some(log) = logger {
         for t in &gate_transitions {
@@ -2040,15 +2046,17 @@ pub fn coordinator_sync_prd(
         }
     }
 
-    // Save back
-    match storage_mode {
-        CoordinatorStorageMode::Json => {
-            crate::coordinator_storage::JsonStorage::new(store_paths).save_snapshot(&snapshot)?;
+    // History and gate checks read Git outside the SQLite writer lock.
+    // Refuse stale inputs instead of replacing tasks, events and cursors.
+    reader.edit_tasks(|live| {
+        if *live != before {
+            return Err(MaccError::Validation(
+                "Registry changed while reconciling history. Retry macc coordinator sync.".into(),
+            ));
         }
-        _ => {
-            crate::coordinator_storage::SqliteStorage::new(store_paths).save_snapshot(&snapshot)?;
-        }
-    }
+        *live = registry;
+        Ok(())
+    })?;
 
     if let Some(log) = logger {
         if report.reconciled.is_empty() {
@@ -2075,46 +2083,19 @@ pub fn coordinator_sync_unmerged_branches(
 ) -> Result<Vec<crate::coordinator::commit_reconciler::SyncBranchResult>> {
     use crate::coordinator::commit_reconciler;
     use crate::coordinator::helpers::append_coordinator_event_with_severity;
-    use crate::coordinator_storage::CoordinatorStoragePaths;
 
     if let Some(log) = logger {
         let _ = log.note("- Sync Branches: reconciling unmerged task branches".to_string());
     }
 
-    let base_branch = env_cfg
-        .reference_branch
-        .as_deref()
-        .or_else(|| coordinator_cfg.and_then(|c| c.reference_branch.as_deref()))
-        .unwrap_or("main");
-
-    let storage_mode = coordinator_engine::resolve_storage_mode(env_cfg, coordinator_cfg)?;
-    let store_paths = CoordinatorStoragePaths::from_project_paths(paths);
-    let mut snapshot = match storage_mode {
-        CoordinatorStorageMode::Json => JsonStorage::new(store_paths.clone()).load_snapshot()?,
-        _ => SqliteStorage::new(store_paths.clone()).load_snapshot()?,
-    };
-
+    let base_branch = sync_reference(coordinator_cfg, env_cfg);
     let reader =
         crate::coordinator_storage::CoordinatorReader::configured(paths, coordinator_cfg, env_cfg)?;
-    let results = commit_reconciler::sync_with_reader(
-        &mut snapshot.registry,
-        &paths.root,
-        base_branch,
-        Some(&reader),
-    )?;
+    let results = commit_reconciler::sync_with_reader(&paths.root, base_branch, &reader)?;
     let merged_tasks: usize = results
         .iter()
         .map(|result| result.merged_task_ids.len())
         .sum();
-    if merged_tasks > 0 {
-        match storage_mode {
-            CoordinatorStorageMode::Json => {
-                JsonStorage::new(store_paths).save_snapshot(&snapshot)?
-            }
-            _ => SqliteStorage::new(store_paths).save_snapshot(&snapshot)?,
-        }
-    }
-
     for result in &results {
         if matches!(
             result.status,
@@ -2270,36 +2251,43 @@ pub fn coordinator_block_task(
     clears_when: &str,
     tracking_id: Option<&str>,
 ) -> Result<()> {
-    let mut state_args = BTreeMap::new();
-    apply_storage_mode_args(&mut state_args, env_cfg, coordinator_cfg);
-    let value =
-        crate::coordinator::state::coordinator_state_registry_load(&paths.root, &state_args)?;
-    let mut registry = crate::coordinator::model::TaskRegistry::from_value(&value)?;
-    let task = registry
-        .find_task_mut(task_id)
-        .ok_or_else(|| MaccError::Validation(format!("Cannot block unknown task '{task_id}'.")))?;
-    if task.is_active() {
-        return Err(MaccError::Validation(format!(
-            "Cannot block active task '{task_id}'. Stop it first."
-        )));
+    let reader =
+        crate::coordinator_storage::CoordinatorReader::configured(paths, coordinator_cfg, env_cfg)?;
+    // A block committed during private integration must be visible to the
+    // final authorization check. Serialize only with the ref update.
+    let fence = crate::coordinator::delivery_evidence::publication_lock(&paths.root)?;
+    reader.edit_tasks(|registry| {
+        let task = registry.find_task_mut(task_id).ok_or_else(|| {
+            MaccError::Validation(format!("Cannot block unknown task '{task_id}'."))
+        })?;
+        if task.is_active() {
+            return Err(MaccError::Validation(format!(
+                "Cannot block active task '{task_id}'. Stop it first."
+            )));
+        }
+        task.blocked_on_external = Some(crate::coordinator::model::ExternalTaskBlock {
+            reason: reason.to_string(),
+            clears_when: clears_when.to_string(),
+            tracking_id: tracking_id.map(ToString::to_string),
+            source: crate::coordinator::model::ExternalBlockSource::Operator,
+        });
+        task.task_runtime.external_block_resolution = None;
+        task.set_workflow_state(WorkflowState::Todo);
+        crate::coordinator_storage::operator::reconcile(
+            registry,
+            task_id,
+            &crate::coordinator::helpers::now_iso_coordinator(),
+        )
+    })?;
+    drop(fence);
+    if reader.mode != CoordinatorStorageMode::Json
+        && env_cfg
+            .json_compat
+            .or_else(|| coordinator_cfg.and_then(|c| c.json_compat))
+            .unwrap_or(false)
+    {
+        crate::coordinator_storage::coordinator_storage_export_sqlite_to_json(paths)?;
     }
-    task.blocked_on_external = Some(crate::coordinator::model::ExternalTaskBlock {
-        reason: reason.to_string(),
-        clears_when: clears_when.to_string(),
-        tracking_id: tracking_id.map(ToString::to_string),
-        source: crate::coordinator::model::ExternalBlockSource::Operator,
-    });
-    task.task_runtime.external_block_resolution = None;
-    task.set_workflow_state(WorkflowState::Todo);
-    crate::coordinator::task_selector::reconcile_task_blocks(
-        &mut registry,
-        &crate::coordinator::helpers::now_iso_coordinator(),
-    );
-    crate::coordinator::state::coordinator_state_registry_save(
-        &paths.root,
-        &state_args,
-        &registry.to_value()?,
-    )?;
     let _ = crate::coordinator::helpers::append_coordinator_event_with_severity(
         &paths.root,
         EventKind::TaskBlockedExternal,

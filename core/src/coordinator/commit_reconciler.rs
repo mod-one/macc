@@ -327,6 +327,11 @@ pub(crate) fn reconcile_reference(
 /// `registry.external_merged_task_ids` so the dispatcher can satisfy
 /// cross-PRD dependency edges on later cycles without re-scanning git.
 pub fn apply_reconcile_report(registry: &mut TaskRegistry, report: &ReconcileReport, now: &str) {
+    apply_deliveries(registry, report, now);
+    registry.recompute_resource_locks(now);
+}
+
+fn apply_deliveries(registry: &mut TaskRegistry, report: &ReconcileReport, now: &str) {
     // Merge (do not replace) the persisted external set. Multiple sync runs
     // across the lifetime of a project accumulate prior-lot deliveries.
     registry
@@ -368,13 +373,12 @@ pub fn apply_reconcile_report(registry: &mut TaskRegistry, report: &ReconcileRep
             task.task_runtime.merge_result_pending = Some(false);
         }
     }
-    registry.recompute_resource_locks(now);
     registry.updated_at = Some(now.to_string());
 }
 
 mod branch_sync;
 pub use branch_sync::sync_unmerged_branches;
-pub(crate) use branch_sync::sync_with_reader;
+pub(crate) use branch_sync::{recover_pending, sync_with_reader};
 
 /// True when a branch follows one of the naming conventions MACC itself
 /// creates.

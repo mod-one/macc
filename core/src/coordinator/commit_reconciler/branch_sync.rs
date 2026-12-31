@@ -5,6 +5,9 @@ use crate::coordinator::{
 };
 use crate::coordinator_storage::CoordinatorReader;
 
+mod receipt;
+pub(crate) use receipt::recover_pending;
+
 struct Candidate {
     branch: String,
     base: String,
@@ -194,8 +197,8 @@ impl Candidate {
         )
     }
 
-    fn record(&self, registry: &mut TaskRegistry) {
-        let report = ReconcileReport {
+    fn report(&self, registry: &TaskRegistry) -> ReconcileReport {
+        ReconcileReport {
             reconciled: self
                 .deliveries
                 .iter()
@@ -214,8 +217,7 @@ impl Candidate {
             commits_scanned: self.commits.len(),
             completion_verdicts: reconcile(registry, &self.commits).completion_verdicts,
             ..Default::default()
-        };
-        apply_reconcile_report(registry, &report, &now_iso_coordinator());
+        }
     }
 }
 
@@ -253,9 +255,10 @@ impl<'a> ApprovedMerge<'a> {
         &self,
         root: &Path,
         integration: &IntegrationWorktree,
+        reference: &str,
         registry: &TaskRegistry,
         reader: Option<&CoordinatorReader>,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<receipt::Receipt>)> {
         let candidate = self.candidate;
         if integration.base_sha() != candidate.base {
             return Err(MaccError::Validation(
@@ -276,16 +279,17 @@ impl<'a> ApprovedMerge<'a> {
             )));
         }
         let _fence = delivery_evidence::publication_lock(root)?;
-        let fresh = reader.map(CoordinatorReader::registry).transpose()?;
+        let fresh = reader.map(CoordinatorReader::saved_registry).transpose()?;
         let current = fresh.as_ref().unwrap_or(registry);
         candidate.authorize(root, current)?;
         for id in &candidate.ids {
-            if current.find_task(id) != registry.find_task(id) {
+            if receipt::revision(current, id)? != receipt::revision(registry, id)? {
                 return Err(MaccError::Validation(format!(
                     "Task {id} changed during sync"
                 )));
             }
         }
+        let mut staged = None;
         let outcome = integration.publish_checked(&candidate.branch, |sha| {
             let actual = git::run_git_output_mapped(
                 root,
@@ -299,15 +303,26 @@ impl<'a> ApprovedMerge<'a> {
                     self.tree
                 )));
             }
-            candidate.verify_source(root)
+            candidate.verify_source(root)?;
+            if reader.is_some() {
+                staged = Some(receipt::Receipt::prepare(root, reference, candidate, sha, current)?);
+            }
+            Ok(())
         })?;
         match outcome {
-            crate::coordinator::integration::PublishOutcome::Published { new_sha } => Ok(new_sha),
-            other => Err(MaccError::Validation(
-                other
-                    .failure_detail()
-                    .unwrap_or_else(|| "No new merge published".into()),
-            )),
+            crate::coordinator::integration::PublishOutcome::Published { new_sha } => {
+                Ok((new_sha, staged))
+            }
+            other => {
+                if staged.is_some() {
+                    receipt::clear(root)?;
+                }
+                Err(MaccError::Validation(
+                    other
+                        .failure_detail()
+                        .unwrap_or_else(|| "No new merge published".into()),
+                ))
+            }
         }
     }
 }
@@ -317,10 +332,24 @@ pub fn sync_unmerged_branches(
     root: &Path,
     base_branch: &str,
 ) -> Result<Vec<SyncBranchResult>> {
-    sync_with_reader(registry, root, base_branch, None)
+    sync(registry, root, base_branch, None)
 }
 
 pub(crate) fn sync_with_reader(
+    root: &Path,
+    base_branch: &str,
+    reader: &CoordinatorReader,
+) -> Result<Vec<SyncBranchResult>> {
+    recover_pending(root, base_branch, reader)?;
+    sync(
+        &mut reader.saved_registry()?,
+        root,
+        base_branch,
+        Some(reader),
+    )
+}
+
+fn sync(
     registry: &mut TaskRegistry,
     root: &Path,
     base_branch: &str,
@@ -380,15 +409,29 @@ pub(crate) fn sync_with_reader(
             }
         };
         let integration = IntegrationWorktree::acquire(root, base_branch)?;
-        let published = approved.publish(root, &integration, registry, reader);
+        let published = approved.publish(root, &integration, base_branch, registry, reader);
         integration.reset()?;
         match published {
-            Ok(sha) => {
+            Ok((sha, staged)) => {
                 base = sha;
-                candidate.record(registry);
+                if let Some(receipt) = staged {
+                    *registry = receipt.finish(
+                        root,
+                        reader.expect("persistent publication"),
+                        &candidate,
+                    )?;
+                } else {
+                    let report = candidate.report(registry);
+                    apply_reconcile_report(registry, &report, &now_iso_coordinator());
+                }
                 results.push(candidate.result(SyncBranchStatus::Merged, None));
             }
             Err(error) => {
+                // A failed Git invocation may have moved the ref before it
+                // failed. Do not mask an ambiguous outcome as a skipped branch.
+                if reader.is_some() && receipt::pending(root)? {
+                    return Err(error);
+                }
                 results.push(candidate.refusal(root, SyncBranchStatus::MergeFailed, error))
             }
         }

@@ -411,9 +411,11 @@ pub fn cleanup_dead_runtime_tasks(
 }
 
 pub fn reconcile_registry_native(repo_root: &Path, heartbeat_grace_seconds: i64) -> Result<()> {
-    let registry_value =
-        crate::coordinator::state::coordinator_state_registry_load(repo_root, &BTreeMap::new())?;
-    let mut registry = TaskRegistry::from_value(&registry_value)?;
+    let reader = crate::coordinator_storage::CoordinatorReader::for_project(
+        &crate::ProjectPaths::from_root(repo_root),
+    )?;
+    let before = reader.saved_registry()?;
+    let mut registry = before.clone();
     let _ = cleanup_dead_runtime_tasks_in_typed_registry(
         &mut registry,
         "reconcile",
@@ -421,13 +423,23 @@ pub fn reconcile_registry_native(repo_root: &Path, heartbeat_grace_seconds: i64)
         None,
         Some(repo_root),
     )?;
-    registry.recompute_resource_locks(&now_iso_coordinator());
-    registry.set_updated_at(now_iso_coordinator());
-    crate::coordinator::state::coordinator_state_registry_save(
-        repo_root,
-        &BTreeMap::new(),
-        &registry.to_value()?,
-    )
+    // Event and process probes run outside the write transaction. Never
+    // reclaim an assignment that changed while those probes were running.
+    let now = now_iso_coordinator();
+    reader.edit_tasks(|live| {
+        for (old, next) in before.tasks.iter().zip(registry.tasks) {
+            if old != &next {
+                if let Some(task) = live.find_task_mut(&old.id) {
+                    if task == old {
+                        *task = next;
+                    }
+                }
+            }
+        }
+        live.recompute_resource_locks(&now);
+        live.set_updated_at(now);
+        Ok(())
+    })
 }
 
 /// One entry produced by the startup recovery sweep for a single task.
