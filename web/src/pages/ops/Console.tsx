@@ -536,7 +536,7 @@ const Console: React.FC = () => {
 
   const [tasks, setTasks] = useState<ApiRegistryTask[]>([]);
   const [worktrees, setWorktrees] = useState<ApiWorktree[]>([]);
-  const [resumeMessage, setResumeMessage] = useState<string | null>(null);
+  const [actionMessage, setActionMessage] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [stopConfirm, setStopConfirm] = useState(false);
   const [workerFilter, setWorkerFilter] = useState<'active' | 'errors' | 'all'>('active');
@@ -576,9 +576,9 @@ const Console: React.FC = () => {
     if (isBusy || actionHint(action)) return;
     setActionError(null);
     try {
-      setResumeMessage(null);
+      setActionMessage(null);
       const result = await runAction(action);
-      setResumeMessage(result.resume_message ?? null);
+      setActionMessage(result.sync_message ?? result.resume_message ?? null);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       setActionError(err instanceof ApiClientError && err.status === 403
@@ -730,12 +730,24 @@ const Console: React.FC = () => {
 
         {/* Right: header actions (compact) */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          {(actionError || loadError) && (
-            <span style={{ fontSize: '11px', color: 'var(--warning)', marginRight: 8 }} role="alert">{actionError ?? loadError}</span>
-          )}
+          {loadError && <span style={{ color: 'var(--warning)' }} role="alert">{loadError}</span>}
           {isBusy && <RefreshIcon className="h-4 w-4 animate-spin" style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
         </div>
       </div>
+
+      {(actionError || actionMessage) && (
+        <div
+          role={actionError ? 'alert' : 'status'}
+          style={{
+            whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: '35vh', overflowY: 'auto',
+            padding: '10px 14px', marginBottom: 16, borderRadius: 'var(--radius-md)',
+            background: 'var(--bg-card)', border: '1px solid var(--border)',
+            color: actionError ? 'var(--warning)' : 'var(--text-primary)',
+          }}
+        >
+          {actionError ?? actionMessage}
+        </div>
+      )}
 
       {/* Failure notice */}
       {resume ? <ResumeNotices rows={resume.rows} /> : <PreviousSupervisorDiagnosis summary={status?.last_run_summary} />}
@@ -960,7 +972,6 @@ const Console: React.FC = () => {
           {/* Primary actions */}
           <SectionLabel>Actions</SectionLabel>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-            {resumeMessage && <p role="status" style={{ whiteSpace: 'pre-line' }}>{resumeMessage}</p>}
             <ActionBtn label="Run coordinator" variant="primary" onClick={() => handleAction('run')} disabled={isBusy || !!actionHint('run')} title={actionHint('run')} loading={pendingAction === 'run'} />
             <ActionBtn label="Stop" variant="danger" onClick={() => setStopConfirm(true)} disabled={isBusy || !!actionHint('stop')} title={actionHint('stop')} />
             <ActionBtn label={coordRunning ? 'Signal resume' : 'Resume'} onClick={() => handleAction('resume')} disabled={isBusy || !!actionHint('resume')} title={actionHint('resume') ?? (coordRunning ? 'Send a resume signal to the existing coordinator.' : undefined)} loading={pendingAction === 'resume'} />

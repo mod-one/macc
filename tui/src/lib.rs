@@ -738,6 +738,27 @@ fn draw_client(f: &mut Frame, state: &AppState, full_clear: bool) {
     draw_overlays(f, state);
 }
 fn draw_overlays(f: &mut Frame, state: &AppState) {
+    if let Some(dialog) = &state.sync_dialog {
+        let area = ui::centered_rect(82, 72, ui::content_area(f.size()));
+        f.render_widget(Clear, area);
+        let color = if dialog.failed {
+            ui::theme().warn
+        } else {
+            ui::theme().good
+        };
+        let block = Block::default()
+            .title("Coordinator sync · ↑/↓ scroll · Esc close")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(color));
+        let inner = block.inner(area);
+        let text = Paragraph::new(dialog.message.as_str()).wrap(Wrap { trim: false });
+        let max = text
+            .line_count(inner.width)
+            .saturating_sub(inner.height as usize)
+            .min(u16::MAX as usize) as u16;
+        dialog.limit.set(max);
+        f.render_widget(text.block(block).scroll((dialog.scroll.min(max), 0)), area);
+    }
     if state.has_coordinator_pause_prompt() {
         render_coordinator_pause_overlay(f, state);
     }

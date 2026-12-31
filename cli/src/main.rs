@@ -1140,7 +1140,9 @@ fn main() {
         &cli.command,
         Some(Commands::Apply { .. } | Commands::Decisions { .. } | Commands::SessionStore { .. })
     );
-    init_tracing(cli.verbose, protocol_stdio);
+    let sync_json = matches!(&cli.command, Some(Commands::Coordinator(args))
+        if coordinator::command::sync_json(&args.command_name, &args.extra_args));
+    init_tracing(cli.verbose, protocol_stdio || sync_json);
 
     // Propagate debug mode to child processes (coordinator, performers, workers).
     // MACC_DEBUG=1 is read by performer_lib.sh and performer.sh to control
@@ -1157,6 +1159,10 @@ fn main() {
     let provider = services::engine_provider::EngineProvider::new(engine);
 
     if let Err(e) = run_with_engine_provider(cli, provider) {
+        if let MaccError::SyncPublication(report) = &e {
+            coordinator::command::print_sync_report(report, sync_json);
+            exit(get_exit_code(&e));
+        }
         // Queue transitions already carry an actionable, multiline diagnostic.
         // Avoid printing that entire diagnostic again through the stderr logger.
         if !matches!(
@@ -1219,7 +1225,9 @@ fn get_exit_code(err: &MaccError) -> i32 {
         MaccError::SecretDetected { .. } => 6,
         MaccError::HomeDirNotFound => 7,
         MaccError::ToolSpec { .. } => 8,
-        MaccError::Coordinator { .. } | MaccError::ScopedPrd(_) => 9,
+        MaccError::Coordinator { .. } | MaccError::ScopedPrd(_) | MaccError::SyncPublication(_) => {
+            9
+        }
         MaccError::Storage { .. } => 10,
         MaccError::Git { .. } => 11,
         MaccError::Fetch { .. } => 12,

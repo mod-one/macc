@@ -138,6 +138,21 @@ pub fn handle(
     )
 }
 
+pub fn sync_json(command: &str, args: &[String]) -> bool {
+    command == "sync" && args.iter().any(|arg| arg == "--json")
+}
+
+pub fn print_sync_report(
+    report: &macc_core::coordinator::commit_reconciler::SyncReport,
+    json: bool,
+) {
+    if json {
+        println!("{}", serde_json::json!(report));
+    } else {
+        println!("{report}");
+    }
+}
+
 fn handle_resolved(
     context: &ProjectContext,
     engine: &crate::services::engine_provider::SharedEngine,
@@ -198,7 +213,9 @@ fn handle_resolved(
             return handle_interactive_approval(engine, paths, canonical, coordinator_cfg, &input);
         }
     }
-    let interactive_recovery = if matches!(input.command_name.as_str(), "sync" | "resume") {
+    let json = sync_json(&input.command_name, &input.extra_args);
+    let interactive_recovery = if !json && matches!(input.command_name.as_str(), "sync" | "resume")
+    {
         let (interactive, rest) = approval_prompt::split_interactive_flags(
             &input.extra_args,
             approval_prompt::stdio_is_terminal(),
@@ -425,7 +442,9 @@ Performers cannot commit without it. Fix this first:\n\
     let native_logger = if let Some(action_name) = logger_action {
         let logger =
             build_native_logger(&paths.root, action_name, &input.env_cfg, coordinator_cfg)?;
-        println!("Coordinator log file: {}", logger.file.display());
+        if !json {
+            println!("Coordinator log file: {}", logger.file.display());
+        }
         Some(logger)
     } else {
         None
@@ -488,6 +507,9 @@ Performers cannot commit without it. Fix this first:\n\
                 let resume = crate::commands::decisions::confirm_sync_edits(&paths.root, &plan_id)?;
                 let synced = execute(CoordinatorCommand::SyncRegistry)?;
                 if resume || recovery_action == CoordinatorCommand::ResumePausedRun {
+                    if let Some(report) = &synced.sync_report {
+                        print_sync_report(report, json);
+                    }
                     recovery_action = CoordinatorCommand::ResumePausedRun;
                     attempt = execute(recovery_action.clone());
                 } else {
@@ -500,6 +522,10 @@ Performers cannot commit without it. Fix this first:\n\
 
     if let CoordinatorCommand::BlockTask { task_id, .. } = &command {
         println!("Task {task_id} is blocked. Dependants were reconciled.");
+    }
+
+    if let Some(report) = &response.sync_report {
+        print_sync_report(report, json);
     }
 
     if let Some(outcome) = response.unblock.as_ref() {

@@ -78,6 +78,7 @@ impl Candidate {
                 Vec::new()
             },
             status,
+            paths: Vec::new(),
             detail,
         }
     }
@@ -108,10 +109,12 @@ impl Candidate {
         .filter(|out| out.status.success())
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
         .unwrap_or_default();
-        self.result(
+        let mut result = self.result(
             status,
             Some(format!("{reason}\n{summary}\nReview: git diff {range} --")),
-        )
+        );
+        result.paths = changed_paths(root, &range);
+        result
     }
 
     fn verify_source(&self, root: &Path) -> Result<()> {
@@ -234,6 +237,37 @@ impl Candidate {
     }
 }
 
+fn changed_paths(root: &Path, range: &str) -> Vec<String> {
+    git::run_git_output_mapped(
+        root,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "-z",
+            range,
+            "--",
+        ],
+        "list sync paths",
+    )
+    .ok()
+    .filter(|out| out.status.success())
+    .map(|out| {
+        out.stdout
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+enum MergePreview<'a> {
+    Clean(ApprovedMerge<'a>),
+    Conflict(Vec<String>),
+}
+
 /// The base and the predicted result tree identify the entire diff, including
 /// file modes, deletions, binary blobs and changes outside the working copy.
 struct ApprovedMerge<'a> {
@@ -242,26 +276,40 @@ struct ApprovedMerge<'a> {
 }
 
 impl<'a> ApprovedMerge<'a> {
-    fn preview(root: &Path, candidate: &'a Candidate) -> Result<Self> {
+    fn preview(root: &Path, candidate: &'a Candidate) -> Result<MergePreview<'a>> {
         let out = git::run_git_output_mapped(
             root,
             &[
                 "merge-tree",
                 "--write-tree",
+                "--name-only",
+                "-z",
                 &candidate.base,
                 &candidate.head,
             ],
             "preview sync integration tree",
         )?;
-        if !out.status.success() {
+        // With -z Git emits the tree, conflicted paths, then an empty
+        // field before any human-readable (possibly localized) messages.
+        let mut fields = out.stdout.split(|b| *b == 0);
+        let tree = fields.next().unwrap_or_default();
+        if out.status.code() == Some(1) {
+            let paths = fields
+                .take_while(|p| !p.is_empty())
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .collect();
+            return Ok(MergePreview::Conflict(paths));
+        }
+        if !out.status.success() || tree.is_empty() || !tree.iter().all(u8::is_ascii_hexdigit) {
             return Err(MaccError::Validation(format!(
-                "Cannot prepare merge: {}{}",
-                String::from_utf8_lossy(&out.stderr),
-                String::from_utf8_lossy(&out.stdout)
+                "Cannot prepare merge: {}",
+                String::from_utf8_lossy(&out.stderr)
             )));
         }
-        let tree = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        Ok(Self { candidate, tree })
+        Ok(MergePreview::Clean(Self {
+            candidate,
+            tree: String::from_utf8_lossy(tree).into_owned(),
+        }))
     }
 
     fn publish(
@@ -414,43 +462,81 @@ fn sync(
             continue;
         }
         let approved = match ApprovedMerge::preview(root, &candidate) {
-            Ok(plan) => plan,
+            Ok(MergePreview::Clean(plan)) => plan,
+            Ok(MergePreview::Conflict(paths)) => {
+                let mut conflict = candidate.result(
+                    SyncBranchStatus::Conflict,
+                    Some(format!(
+                        "Merge conflict. Inspect git diff {}...{} --",
+                        candidate.base, candidate.head
+                    )),
+                );
+                conflict.paths = paths;
+                results.push(conflict);
+                continue;
+            }
             Err(error) => {
                 results.push(candidate.refusal(root, SyncBranchStatus::MergeFailed, error));
                 continue;
             }
         };
-        let integration = IntegrationWorktree::acquire(root, base_branch)?;
+        let integration = match IntegrationWorktree::acquire(root, base_branch) {
+            Ok(integration) => integration,
+            Err(error) => {
+                let reason = if base.verify(root).is_err() {
+                    SyncBranchStatus::BaseMoved
+                } else {
+                    SyncBranchStatus::MergeFailed
+                };
+                results.push(candidate.refusal(root, reason, error));
+                break;
+            }
+        };
         let published = approved.publish(root, &integration, base_branch, registry, reader);
-        integration.reset()?;
+        if let Err(error) = integration.reset() {
+            results.push(candidate.refusal(root, SyncBranchStatus::MergeFailed, error));
+            break;
+        }
         // Only our exact publication advances the expected base. A checkout
         // hook or another writer can move the ref even when Git exits zero.
         // Leave the receipt for recovery if we cannot confirm the new tip.
         if let Ok((sha, _)) = &published {
             base.sha.clone_from(sha);
         }
-        base.verify(root)?;
+        if let Err(error) = base.verify(root) {
+            results.push(candidate.refusal(root, SyncBranchStatus::BaseMoved, error));
+            break;
+        }
         match published {
             Ok((_, staged)) => {
                 if let Some(receipt) = staged {
-                    *registry = receipt.finish(
-                        root,
-                        reader.expect("persistent publication"),
-                        &candidate,
-                    )?;
+                    match receipt.finish(root, reader.expect("persistent publication"), &candidate)
+                    {
+                        Ok(updated) => *registry = updated,
+                        Err(error) => {
+                            results.push(candidate.refusal(
+                                root,
+                                SyncBranchStatus::MergeFailed,
+                                error,
+                            ));
+                            break;
+                        }
+                    }
                 } else {
                     let report = candidate.report(registry);
                     apply_reconcile_report(registry, &report, &now_iso_coordinator());
                 }
-                results.push(candidate.result(SyncBranchStatus::Merged, None));
+                let mut result = candidate.result(SyncBranchStatus::Merged, None);
+                result.paths = changed_paths(root, &format!("{}..{}", candidate.base, base.sha));
+                results.push(result);
             }
             Err(error) => {
                 // A failed Git invocation may have moved the ref before it
                 // failed. Do not mask an ambiguous outcome as a skipped branch.
+                results.push(candidate.refusal(root, SyncBranchStatus::MergeFailed, error));
                 if reader.is_some() && receipt::pending(root)? {
-                    return Err(error);
+                    break;
                 }
-                results.push(candidate.refusal(root, SyncBranchStatus::MergeFailed, error))
             }
         }
     }

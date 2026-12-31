@@ -8,6 +8,7 @@ pub(super) enum Layer {
     Decision,
     TaskInstruction,
     Approval,
+    SyncResult,
     Finished,
     Paused,
     Queue,
@@ -71,6 +72,8 @@ impl Layer {
             Takeover
         } else if s.has_coordinator_finished_prompt() {
             Finished
+        } else if s.sync_dialog.is_some() {
+            SyncResult
         } else if s.has_coordinator_pause_prompt() {
             Paused
         } else if s.prd_queue_editor.is_some() {
@@ -151,6 +154,20 @@ pub(super) fn widget_input(state: &mut AppState, key: KeyCode) {
             }
         }
         Layer::CheckpointReview => crate::checkpoint_review::key(state, key),
+        Layer::SyncResult => {
+            if let Some(dialog) = state.sync_dialog.as_mut() {
+                match key {
+                    KeyCode::Enter | KeyCode::Esc => state.sync_dialog = None,
+                    KeyCode::Down => {
+                        dialog.scroll = dialog.scroll.saturating_add(1).min(dialog.limit.get())
+                    }
+                    KeyCode::Up => {
+                        dialog.scroll = dialog.scroll.min(dialog.limit.get()).saturating_sub(1)
+                    }
+                    _ => {}
+                }
+            }
+        }
         Layer::Finished => match key {
             KeyCode::Enter | KeyCode::Esc => state.dismiss_coordinator_finished(),
             _ => {}

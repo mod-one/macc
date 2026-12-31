@@ -145,7 +145,7 @@ fn contextual(state: &AppState) -> Vec<Command> {
             rows(keys)
         }
         Layer::Approval => rows(state.approval_window.as_ref().unwrap().command_bindings()),
-        Layer::Finished => rows(vec![(k::ENTER, "Dismiss"), (k::ESC, "Close")]),
+        Layer::SyncResult | Layer::Finished => rows(vec![(k::ENTER, "Dismiss"), (k::ESC, "Close")]),
         Layer::CheckpointReview => rows(state.checkpoint_review.as_ref().unwrap().bindings()),
         Layer::Paused => pause_commands(state),
         Layer::Queue => rows(state.prd_queue_editor.as_ref().unwrap().command_bindings()),

@@ -698,3 +698,101 @@ fn sync_withdraws_and_restores_cross_prd_evidence_across_restarts() {
     assert!(!recorded());
     assert!(!ready());
 }
+
+#[test]
+fn sync_reports_conflicts_partial_publication_and_skips_to_automation() {
+    for case in ["conflict", "partial", "skipped", "success"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join(".macc")).unwrap();
+        std::fs::write(root.join(".gitignore"), ".macc/\n").unwrap();
+        std::fs::write(root.join(".macc/macc.yaml"), "tools:\n  enabled: []\nautomation:\n  coordinator:\n    reference_branch: main\n    prd_files: [prd.json]\n").unwrap();
+        std::fs::write(
+            root.join("prd.json"),
+            r#"{"tasks":[
+            {"id":"FIX-001","title":"First","priority":"1"},
+            {"id":"FIX-002","title":"Second","priority":"1"}
+        ]}"#,
+        )
+        .unwrap();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "user.name", "Test"]);
+        git(root, &["config", "user.email", "test@example.invalid"]);
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "Initialize repository"]);
+        let file = "review  final.txt";
+        let commit = |path: &str, text: &str, subject: &str| {
+            std::fs::write(root.join(path), text).unwrap();
+            git(root, &["add", path]);
+            git(root, &["commit", "-qm", subject]);
+        };
+        if case == "partial" {
+            git(root, &["switch", "-qc", "a"]);
+            commit("independent", "a", "feat: FIX-001 - ready");
+            git(root, &["switch", "-q", "main"]);
+        }
+        git(root, &["switch", "-qc", "b"]);
+        let id = if case == "skipped" {
+            "UNKNOWN-012"
+        } else {
+            "FIX-002"
+        };
+        commit(file, "worker", &format!("feat: {id} - ready"));
+        git(root, &["switch", "-q", "main"]);
+        let failed = matches!(case, "partial" | "conflict");
+        if failed {
+            commit(file, "local", "Local change");
+        }
+        let sync = |json: bool| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_macc"));
+            cmd.current_dir(root)
+                .env("MACC_INTERNAL_INVOCATION", "1")
+                .args(["coordinator", "sync"]);
+            if json {
+                cmd.arg("--json");
+            }
+            let out = cmd.output().unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(if failed { 9 } else { 0 }),
+                "{case}: {out:?}"
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let output = sync(true);
+        let report: serde_json::Value =
+            serde_json::from_str(&output).unwrap_or_else(|_| panic!("{output}"));
+        let branches = report["branches"].as_array().unwrap();
+        assert_eq!(
+            report["outcome"],
+            match case {
+                "partial" => "partial",
+                "conflict" => "failed",
+                _ => "success",
+            }
+        );
+        if case == "partial" {
+            assert_eq!(branches[0]["status"], "merged");
+            assert!(root.join("independent").is_file());
+        }
+        let branch = branches.last().unwrap();
+        assert_eq!(branch["branch"], "b");
+        assert_eq!(
+            branch["status"],
+            match case {
+                "skipped" => "skipped_task_state",
+                "success" => "merged",
+                _ => "conflict",
+            }
+        );
+        assert_eq!(branch["paths"], serde_json::json!([file]));
+        if failed {
+            assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), "local");
+            let message = sync(false);
+            assert!(
+                message.contains("conflict  b") && message.contains(file),
+                "{message}"
+            );
+        }
+    }
+}

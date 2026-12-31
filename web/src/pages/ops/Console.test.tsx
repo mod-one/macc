@@ -11,6 +11,7 @@ import Console from './Console';
 import { getSnapshot } from '../../api/client';
 
 vi.mock('../../api/client', () => ({
+  ApiClientError: class extends Error {},
   getSnapshot: vi.fn().mockResolvedValue({ supervisor: null }),
   getRegistryTasks: vi.fn().mockResolvedValue([]),
   getWorktrees: vi.fn().mockResolvedValue([]),
@@ -149,5 +150,24 @@ it('ignores a foreign plan, stale incident, missing epoch and a different task',
     act(() => useCoordinatorStore.setState({ status: stopped(summary) }));
     expect(screen.queryByText(/foreign|Current resume refusal|Unlinked response/)).toBeNull();
     expect(screen.getByText(/Next: Retry original task/)).toBeVisible();
+  }
+});
+
+it('displays the sync report and replaces it on a successful retry', async () => {
+  const previous = useCoordinatorStore.getState().runAction;
+  const runAction = vi.fn()
+    .mockRejectedValueOnce(new Error('Sync partially completed on main\n  merged  a\n  conflict  b\n    review  final.txt'))
+    .mockResolvedValueOnce({ sync_message: 'Sync completed on main\n  merged  b' });
+  useCoordinatorStore.setState({ runAction });
+  try {
+    await renderStop(cases.legacy);
+    const sync = screen.getByRole('button', { name: 'Sync' });
+    fireEvent.click(sync);
+    expect(await screen.findByText(/Sync partially completed/)).toHaveTextContent('merged a conflict b review final.txt');
+    fireEvent.click(sync);
+    expect(await screen.findByText(/Sync completed on main/)).toHaveTextContent('merged b');
+    expect(screen.queryByText(/Sync partially completed/)).not.toBeInTheDocument();
+  } finally {
+    useCoordinatorStore.setState({ runAction: previous });
   }
 });

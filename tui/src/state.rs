@@ -54,6 +54,13 @@ pub enum UiStatusLevel {
     Error,
 }
 
+pub(crate) struct SyncDialog {
+    pub message: String,
+    pub failed: bool,
+    pub scroll: u16,
+    pub limit: std::cell::Cell<u16>,
+}
+
 pub struct UiStatus {
     pub level: UiStatusLevel,
     pub message: String,
@@ -255,6 +262,7 @@ pub struct AppState {
     /// auto-quit. Holds the completion message so a dismissible overlay can show
     /// the reason for stopping instead of the TUI exiting immediately.
     pub coordinator_finished_message: Option<String>,
+    pub(crate) sync_dialog: Option<SyncDialog>,
     pub coordinator_spinner_tick: u64,
     pub coordinator_events: Vec<String>,
     pub coordinator_events_last_refresh: Option<Instant>,
@@ -442,6 +450,7 @@ impl AppState {
             coordinator_pause_error: None,
             coordinator_pause_summary: None,
             coordinator_finished_message: None,
+            sync_dialog: None,
             coordinator_pause_command: None,
             coordinator_pause_task_id: None,
             coordinator_pause_phase: None,
@@ -3079,7 +3088,33 @@ impl AppState {
             .as_ref()
             .filter(|_| self.launch_start_rx.is_none())
         {
-            match self.engine.coordinator_managed_command_state(paths) {
+            let managed = self.engine.coordinator_managed_command_state(paths);
+            let failed = matches!(managed, Ok(CoordinatorManagedCommandState::Failed { .. }));
+            match managed {
+                Ok(CoordinatorManagedCommandState::Succeeded {
+                    ref command,
+                    finish_reason: Some(ref message),
+                    ..
+                })
+                | Ok(CoordinatorManagedCommandState::Failed {
+                    ref command,
+                    reason: ref message,
+                    ..
+                }) if command == "sync" => {
+                    self.sync_dialog = Some(SyncDialog {
+                        message: message.clone(),
+                        failed,
+                        scroll: 0,
+                        limit: Default::default(),
+                    });
+                    self.coordinator_last_result = Some(message.clone());
+                    self.coordinator_running_command = None;
+                    self.coordinator_running_elapsed_secs = None;
+                    self.coordinator_pause_next_action = None;
+                    release_coordinator_ownership = true;
+                    self.refresh_coordinator_snapshot();
+                    self.refresh_coordinator_events();
+                }
                 Ok(CoordinatorManagedCommandState::Succeeded {
                     command,
                     elapsed_secs: elapsed,

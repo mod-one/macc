@@ -93,14 +93,13 @@ fn conflicting_second_delivery_preserves_the_first_and_the_source() {
     let root = temp.path();
     second_branch(root, "delivery");
     let second = git(root, &["rev-parse", "second"]);
-    let results = sync(root).unwrap();
-    assert_eq!(results[0].status, SyncBranchStatus::Merged);
-    assert_eq!(results[1].status, SyncBranchStatus::MergeFailed);
-    let reason = results[1].detail.as_deref().unwrap();
-    assert!(
-        reason.contains("CONFLICT") && reason.contains("delivery"),
-        "{reason}"
-    );
+    let MaccError::SyncPublication(report) = sync(root).unwrap_err() else {
+        panic!("expected structured publication failure")
+    };
+    assert_eq!(report.outcome, SyncOutcome::Partial);
+    assert_eq!(report.branches[0].status, SyncBranchStatus::Merged);
+    assert_eq!(report.branches[1].status, SyncBranchStatus::Conflict);
+    assert_eq!(report.branches[1].paths, ["delivery"]);
     let registry = store.load_registry().unwrap();
     assert!(registry.find_task("TASK-001").unwrap().is_merged());
     assert_eq!(registry.find_task("TASK-002").unwrap().state, "todo");
@@ -175,7 +174,7 @@ fn block(root: &Path, id: &str) {
 
 // Only the private worktree is detached. Git waits while a second
 // connection commits the operator edit, without modifying MACC itself.
-fn during_merge(root: &Path, edit: impl FnOnce()) -> Vec<SyncBranchResult> {
+fn during_merge(root: &Path, edit: impl FnOnce()) -> Result<Vec<SyncBranchResult>> {
     install_hook(
         root,
         "post-merge",
@@ -201,7 +200,7 @@ fn during_merge(root: &Path, edit: impl FnOnce()) -> Vec<SyncBranchResult> {
         }
         edit();
         fs::write(root.join(".git/continue"), "").unwrap();
-        worker.join().unwrap().unwrap()
+        worker.join().unwrap()
     })
 }
 
@@ -230,7 +229,8 @@ fn concurrent_block_insert_and_reassignment_survive_publication() {
                 }
             }
             observed = Some(store.load_registry().unwrap());
-        });
+        })
+        .unwrap();
         assert_eq!(results[0].status, SyncBranchStatus::Merged, "{results:?}");
         let after = store.load_registry().unwrap();
         assert_eq!(after.find_task("TASK-001").unwrap().state, "merged");
@@ -250,8 +250,10 @@ fn blocking_delivery_during_private_merge_prevents_publication() {
     let (temp, store) = fixture();
     let root = temp.path();
     let base = git(root, &["rev-parse", "main"]);
-    let results = during_merge(root, || block(root, "TASK-001"));
-    assert_ne!(results[0].status, SyncBranchStatus::Merged);
+    let error = during_merge(root, || block(root, "TASK-001")).unwrap_err();
+    assert!(
+        matches!(error, MaccError::SyncPublication(report) if report.branches[0].status == SyncBranchStatus::MergeFailed)
+    );
     assert_eq!(git(root, &["rev-parse", "main"]), base);
     assert_eq!(
         store

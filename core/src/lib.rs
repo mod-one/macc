@@ -140,6 +140,9 @@ pub enum MaccError {
     #[error("Worker reuse blocked: {0}")]
     ScopedPrd(Box<crate::coordinator::scoped_prd::Incident>),
 
+    #[error("{0}")]
+    SyncPublication(Box<crate::coordinator::commit_reconciler::SyncReport>),
+
     #[error("Coordinator error [{code}]: {message}")]
     Coordinator { code: &'static str, message: String },
 

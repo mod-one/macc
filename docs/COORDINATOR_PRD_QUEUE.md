@@ -15,6 +15,20 @@ Automatic replacement requires `completed` progress, a cursor at the end, all pe
 
 Read-only launch/Doctor previews select the proposed task source without accepting or changing queue progress. The native command rechecks under `.macc/state/prd-queue.lock` before importing tasks. An explicit `--prd` selection retains its existing separate behavior.
 
+## Branch publication results
+
+`macc coordinator sync` reports each candidate branch, its tasks and the affected paths. Use `macc coordinator sync --json` to read `reference_branch`, `outcome` and `branches` from standard output. Check the exit code even when some branches were merged.
+
+| Outcome | CLI exit | Meaning |
+| --- | --- | --- |
+| `success` | 0 | All attempted publications succeeded. This includes a sync with only skipped branches or no candidates. |
+| `partial` | 9 | At least one publication succeeded and another failed. Successful merges remain on the reference branch. |
+| `failed` | 9 | A publication failed and no branch was confirmed merged in this pass. |
+
+Each branch reports `merged`, `skipped_no_task_tags`, `skipped_task_state`, `conflict`, `base_moved` or `merge_failed`. A conflict lists the paths Git could not merge. Resolve them on the source branch and run sync again. If the reference moved, inspect its new tip before retrying. MACC verifies pending publication receipts before continuing.
+
+The Web API returns the report in `sync_report` on success and in `error.context.sync_report` with HTTP 409 on publication failure. Errors before branch analysis keep their usual diagnostics and exit codes.
+
 ## Reverted deliveries
 
 When `git revert` cancels a delivery on the reference branch, `macc coordinator sync` reopens the merged task and removes its delivery credit from cross-PRD dependencies. An earlier commit for the same task cannot satisfy the dependency. Reverting the revert restores the original evidence. A new qualifying delivery uses its own revision and must satisfy the applicable gates.

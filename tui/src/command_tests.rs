@@ -634,3 +634,26 @@ fn manual_approval_inbox_shows_count_and_review_requirements_without_a_popup() {
     assert_eq!(state.inspector_index, 0);
     assert!(text(&render(&state, 140, 36)).contains("Approvals (1)"));
 }
+
+#[test]
+fn sync_conflict_shows_paths_without_performer_retry_and_dismisses_in_place() {
+    let (_dir, mut state) = fixture();
+    state.goto_screen(Screen::CoordinatorLive);
+    state.sync_dialog = Some(crate::state::SyncDialog {
+        message:
+            "Sync partially completed on main\n  merged  a\n  conflict  b\n    review  final.txt"
+                .into(),
+        failed: true,
+        scroll: 0,
+        limit: Default::default(),
+    });
+    let screen = text(&render(&state, 140, 38));
+    assert!(
+        screen.contains("conflict  b") && screen.contains("review  final.txt"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Retry failed phase"));
+    handle_key(&mut state, KeyCode::Enter);
+    assert!(state.sync_dialog.is_none());
+    assert!(!state.should_quit && !state.is_coordinator_running());
+}

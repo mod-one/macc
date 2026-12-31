@@ -3,6 +3,7 @@ use crate::coordinator::args::{
     parse_coordinator_extra_kv_args, RuntimeStatusFromEventArgs, RuntimeTransitionArgs,
     WorkflowTransitionArgs,
 };
+use crate::coordinator::commit_reconciler::{SyncBranchStatus, SyncReport};
 use crate::coordinator::control_plane::CoordinatorLog;
 use crate::coordinator::engine as coordinator_engine;
 use crate::coordinator::runtime as coordinator_runtime;
@@ -227,6 +228,7 @@ pub struct RecoveryReportEntry {
 
 #[derive(Debug, Clone, Default)]
 pub struct CoordinatorCommandResult {
+    pub sync_report: Option<SyncReport>,
     pub unblock: Option<UnblockOutcome>,
     pub status: Option<CoordinatorStatus>,
     pub resumed: Option<bool>,
@@ -841,13 +843,13 @@ fn execute_resolved<E: crate::engine::Engine + ?Sized>(
             )?;
         }
         CoordinatorCommand::SyncRegistry => {
-            coordinator_sync(
+            result.sync_report = Some(sync_resolved(
                 engine,
                 paths,
                 request.coordinator_cfg,
                 request.env_cfg,
                 request.logger,
-            )?;
+            )?);
         }
         CoordinatorCommand::SyncPrd => {
             coordinator_sync_prd(
@@ -1887,7 +1889,7 @@ pub fn coordinator_sync<E: crate::engine::Engine + ?Sized>(
     logger: Option<&dyn CoordinatorLog>,
 ) -> Result<()> {
     CoordinatorReader::with_command(paths, coordinator_cfg, env_cfg, || {
-        sync_resolved(engine, paths, coordinator_cfg, env_cfg, logger)
+        sync_resolved(engine, paths, coordinator_cfg, env_cfg, logger).map(|_| ())
     })
 }
 
@@ -1897,7 +1899,7 @@ fn sync_resolved<E: crate::engine::Engine + ?Sized>(
     coordinator_cfg: Option<&CoordinatorConfig>,
     env_cfg: &CoordinatorEnvConfig,
     logger: Option<&dyn CoordinatorLog>,
-) -> Result<()> {
+) -> Result<SyncReport> {
     let _queue_transition_lock = crate::prd_queue::transition::begin_sync(
         &paths.root,
         coordinator_cfg,
@@ -1917,8 +1919,19 @@ fn sync_resolved<E: crate::engine::Engine + ?Sized>(
     let sync_unmerged_branches = coordinator_cfg
         .map(|cfg| cfg.sync_unmerged_branches)
         .unwrap_or(true);
-    if sync_unmerged_branches {
-        sync_unmerged_at(paths, &reader, &tip, logger)?;
+    let report = if sync_unmerged_branches {
+        sync_unmerged_at(paths, &reader, &tip, logger)?
+    } else {
+        SyncReport::new(&tip.name, Vec::new())
+    };
+    if report.branches.iter().any(|b| {
+        matches!(
+            b.status,
+            SyncBranchStatus::BaseMoved | SyncBranchStatus::MergeFailed
+        )
+    }) {
+        // A pending publication receipt must see the original task revisions on retry.
+        return report.into_result();
     }
     for diagnostic in crate::session_store::checkpoints::recovery::diagnostics(&paths.root)? {
         tracing::warn!(diagnostic=%diagnostic,"Checkpoint recovery is pending");
@@ -1935,7 +1948,7 @@ fn sync_resolved<E: crate::engine::Engine + ?Sized>(
     if storage_mode != CoordinatorStorageMode::Json && json_compat {
         engine.coordinator_storage_export_sqlite_to_json(paths)?;
     }
-    Ok(())
+    report.into_result()
 }
 
 /// Reconcile task registry from commit history on the reference branch.
@@ -2075,7 +2088,9 @@ pub fn coordinator_sync_unmerged_branches(
 ) -> Result<Vec<crate::coordinator::commit_reconciler::SyncBranchResult>> {
     let reader = CoordinatorReader::configured(paths, coordinator_cfg, env_cfg)?;
     let tip = prepare_history(paths, coordinator_cfg, env_cfg, &reader)?;
-    sync_unmerged_at(paths, &reader, &tip, logger)
+    Ok(sync_unmerged_at(paths, &reader, &tip, logger)?
+        .into_result()?
+        .branches)
 }
 
 fn sync_unmerged_at(
@@ -2083,7 +2098,7 @@ fn sync_unmerged_at(
     reader: &CoordinatorReader,
     tip: &crate::git::LocalBranchTip,
     logger: Option<&dyn CoordinatorLog>,
-) -> Result<Vec<crate::coordinator::commit_reconciler::SyncBranchResult>> {
+) -> Result<SyncReport> {
     use crate::coordinator::commit_reconciler;
     use crate::coordinator::helpers::append_coordinator_event_with_severity;
 
@@ -2098,15 +2113,6 @@ fn sync_unmerged_at(
         .map(|result| result.merged_task_ids.len())
         .sum();
     for result in &results {
-        if matches!(
-            result.status,
-            commit_reconciler::SyncBranchStatus::SkippedTaskState
-                | commit_reconciler::SyncBranchStatus::MergeFailed
-        ) {
-            if let Some(detail) = &result.detail {
-                tracing::warn!("Sync skipped branch {}. {}", result.branch, detail);
-            }
-        }
         let branch_detail = format!(
             "branch={} tasks={}",
             result.branch,
@@ -2132,10 +2138,11 @@ fn sync_unmerged_at(
 
         if let Some(log) = logger {
             let _ = log.note(format!(
-                "- Sync Branches: {} status={} merged_tasks={}{}",
+                "- Sync Branches: {} status={} merged_tasks={} paths={:?}{}",
                 result.branch,
                 result.status.as_str(),
                 result.merged_task_ids.len(),
+                result.paths,
                 result
                     .detail
                     .as_deref()
@@ -2145,7 +2152,7 @@ fn sync_unmerged_at(
         }
 
         match result.status {
-            commit_reconciler::SyncBranchStatus::Merged => {
+            SyncBranchStatus::Merged => {
                 for task_id in &result.merged_task_ids {
                     let _ = append_coordinator_event_with_severity(
                         &paths.root,
@@ -2158,39 +2165,24 @@ fn sync_unmerged_at(
                     );
                 }
             }
-            commit_reconciler::SyncBranchStatus::MergeFailed => {
-                let detail = result
-                    .detail
-                    .as_deref()
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or("merge failed");
-                let task_ids: Vec<&str> = result
-                    .discovered_task_ids
-                    .iter()
-                    .map(String::as_str)
-                    .collect();
-                if task_ids.is_empty() {
+            status if status.failed() => {
+                let detail = format!(
+                    "branch={} status={} paths={:?} {}",
+                    result.branch,
+                    status.as_str(),
+                    result.paths,
+                    result.detail.as_deref().unwrap_or_default()
+                );
+                for task in &result.discovered_task_ids {
                     let _ = append_coordinator_event_with_severity(
                         &paths.root,
                         EventKind::SyncUnmergedBranchMergeFailed,
-                        "",
+                        task,
                         "merge",
                         "failed",
-                        detail,
-                        "warn",
+                        &detail,
+                        "error",
                     );
-                } else {
-                    for task_id in task_ids {
-                        let _ = append_coordinator_event_with_severity(
-                            &paths.root,
-                            EventKind::SyncUnmergedBranchMergeFailed,
-                            task_id,
-                            "merge",
-                            "failed",
-                            detail,
-                            "warn",
-                        );
-                    }
                 }
             }
             _ => {}
@@ -2204,7 +2196,7 @@ fn sync_unmerged_at(
             merged_tasks
         ));
     }
-    Ok(results)
+    Ok(SyncReport::new(base_branch, results))
 }
 
 pub fn coordinator_unlock<E: crate::engine::Engine + ?Sized>(

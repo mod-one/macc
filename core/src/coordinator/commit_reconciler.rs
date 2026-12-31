@@ -60,34 +60,8 @@ pub struct ReconcileReport {
     pub completion_verdicts: BTreeMap<String, GateVerdict>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SyncBranchStatus {
-    Merged,
-    MergeFailed,
-    SkippedNoTaskTags,
-    SkippedTaskState,
-}
-
-impl SyncBranchStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SyncBranchStatus::Merged => "merged",
-            SyncBranchStatus::MergeFailed => "merge_failed",
-            SyncBranchStatus::SkippedNoTaskTags => "skipped_no_task_tags",
-            SyncBranchStatus::SkippedTaskState => "skipped_task_state",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncBranchResult {
-    pub branch: String,
-    pub discovered_task_ids: Vec<String>,
-    pub merged_task_ids: Vec<String>,
-    pub status: SyncBranchStatus,
-    pub detail: Option<String>,
-}
+mod report;
+pub use report::{SyncBranchResult, SyncBranchStatus, SyncOutcome, SyncReport};
 
 // ---------------------------------------------------------------------------
 // Git log reader
@@ -944,7 +918,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_unmerged_branches_conflict_is_skipped() {
+    fn sync_unmerged_branches_conflict_reports_the_path() {
         let repo = make_test_repo();
         run_git(&repo, &["checkout", "-b", "macc/worker-02"]);
         create_commit(
@@ -964,7 +938,8 @@ mod tests {
         let mut registry = make_registry(vec![make_task("L4-SYNC-002", "todo")]);
         let results = sync_unmerged_branches(&mut registry, &repo, "main").expect("sync branches");
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].status, SyncBranchStatus::MergeFailed);
+        assert_eq!(results[0].status, SyncBranchStatus::Conflict);
+        assert_eq!(results[0].paths, ["conflict.txt"]);
         assert_eq!(registry.tasks[0].state, "todo");
     }
 

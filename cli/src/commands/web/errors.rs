@@ -441,6 +441,16 @@ impl From<MaccError> for ApiError {
                 Some(serde_json::json!({ "path": path, "action": action })),
                 Some(source.to_string()),
             ),
+            MaccError::SyncPublication(report) => ApiError::new(
+                StatusCode::CONFLICT,
+                "sync_publication_failed",
+                "Conflict",
+                report.to_string(),
+                false,
+                None,
+                Some(serde_json::json!({"sync_report":report})),
+                None,
+            ),
             MaccError::ScopedPrd(incident) => ApiError::new(
                 StatusCode::CONFLICT,
                 WEB_ERR_COORDINATOR,
@@ -535,6 +545,27 @@ mod tests {
         .into();
         assert_eq!(wait.status, StatusCode::CONFLICT);
         assert!(wait.body.error.retryable);
+    }
+
+    #[test]
+    fn sync_conflict_preserves_the_partial_report_and_cli_message() {
+        let report = serde_json::from_value::<macc_core::coordinator::commit_reconciler::SyncReport>(serde_json::json!({
+            "reference_branch":"main", "outcome":"partial",
+            "branches":[
+                {"branch":"a","status":"merged","paths":["a"],"discovered_task_ids":["A"],"merged_task_ids":["A"]},
+                {"branch":"b","status":"conflict","paths":["review  final.txt"],"discovered_task_ids":["B"],"merged_task_ids":[]}
+            ]
+        })).unwrap();
+        let message = report.to_string();
+        let error = ApiError::from(MaccError::SyncPublication(Box::new(report)));
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(error.body.error.message, message);
+        let context = error.body.error.context.unwrap();
+        assert_eq!(context["sync_report"]["outcome"], "partial");
+        assert_eq!(
+            context["sync_report"]["branches"][1]["paths"][0],
+            "review  final.txt"
+        );
     }
 
     #[test]

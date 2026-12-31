@@ -92,6 +92,10 @@ impl From<CoordinatorStatus> for ApiCoordinatorStatus {
 
 #[derive(Debug, Serialize)]
 pub(super) struct ApiCoordinatorCommandResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_report: Option<macc_core::coordinator::commit_reconciler::SyncReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_message: Option<String>,
     pub status: Option<ApiCoordinatorStatus>,
     pub resumed: Option<bool>,
     pub resume_message: Option<String>,
@@ -111,6 +115,8 @@ pub(super) struct ApiCoordinatorCommandResult {
 impl From<CoordinatorCommandResult> for ApiCoordinatorCommandResult {
     fn from(result: CoordinatorCommandResult) -> Self {
         Self {
+            sync_message: result.sync_report.as_ref().map(ToString::to_string),
+            sync_report: result.sync_report,
             status: result.status.map(ApiCoordinatorStatus::from),
             resumed: result.resumed,
             resume_message: result.resume_message,
@@ -441,13 +447,14 @@ pub(super) async fn coordinator_sync_handler(
     let paths = state.paths.clone();
     let engine = state.engine.clone();
     let result = tokio::task::spawn_blocking(move || {
+        let canonical = engine.load_canonical_config(&paths)?;
         let env_cfg = CoordinatorEnvConfig::default();
         engine.coordinator_execute_command(
             &paths,
             CoordinatorCommand::SyncRegistry,
             CoordinatorCommandRequest {
-                canonical: None,
-                coordinator_cfg: None,
+                canonical: Some(&canonical),
+                coordinator_cfg: canonical.automation.coordinator.as_ref(),
                 env_cfg: &env_cfg,
                 logger: None,
             },

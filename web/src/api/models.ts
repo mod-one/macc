@@ -289,7 +289,22 @@ export interface ApiToolCooldownEntry {
   backoff_seconds: number;
 }
 
+export interface ApiSyncReport {
+  reference_branch: string;
+  outcome: 'success' | 'partial' | 'failed';
+  branches: {
+    branch: string;
+    status: 'merged' | 'conflict' | 'base_moved' | 'merge_failed' | 'skipped_task_state' | 'skipped_no_task_tags';
+    paths: string[];
+    discovered_task_ids: string[];
+    merged_task_ids: string[];
+    detail: string | null;
+  }[];
+}
+
 export interface ApiCoordinatorCommandResult {
+  sync_report?: ApiSyncReport;
+  sync_message?: string;
   status?: ApiCoordinatorStatus;
   resumed?: boolean;
   resume_message?: string;

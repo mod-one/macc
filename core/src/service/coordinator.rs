@@ -362,6 +362,36 @@ pub fn coordinator_poll_managed_command_state(
             elapsed_secs,
             started_at,
         } => {
+            if command == "sync" {
+                // The managed CLI writes its structured result before the exit record.
+                // Never infer a sync failure from an unrelated performer event.
+                let path =
+                    managed_command_result_path(&paths.root, "sync", pid).with_extension("json");
+                let report = std::fs::read(&path).ok().and_then(|bytes| {
+                    serde_json::from_slice::<crate::coordinator::commit_reconciler::SyncReport>(
+                        &bytes,
+                    )
+                    .ok()
+                });
+                let _ = std::fs::remove_file(path);
+                let message = report.map(|report| report.to_string());
+                if success {
+                    return Ok(CoordinatorManagedCommandState::Succeeded {
+                        command,
+                        elapsed_secs,
+                        finish_reason: message,
+                    });
+                }
+                return Ok(CoordinatorManagedCommandState::Failed {
+                    command,
+                    elapsed_secs,
+                    reason: message
+                        .or_else(|| super::coordinator_readiness::startup_diagnostic(paths, pid))
+                        .unwrap_or_else(|| format!("Sync failed (exit code {code:?})")),
+                    task_id: None,
+                    phase: None,
+                });
+            }
             if success {
                 let finish_reason = if command == "run" {
                     read_run_finish_reason(paths, &started_at)
@@ -691,7 +721,13 @@ if [ "$MACC_MANAGED_COMMAND_KIND" = run ]; then
 fi
 diagnostic_path="$MACC_COORDINATOR_LOG_DIR/run-$$.stderr.log"
 (umask 077; : > "$diagnostic_path") || exit 1
-"$@" 2>"$diagnostic_path"
+if [ "$MACC_MANAGED_COMMAND_KIND" = sync ]; then
+    report="$MACC_MANAGED_RESULT_DIR/sync-$$.json"
+    (umask 077; : > "$report") || exit 1
+    "$@" --json > "$report" 2>"$diagnostic_path"
+else
+    "$@" 2>"$diagnostic_path"
+fi
 status=$?
 cat "$diagnostic_path" >&2
 tmp_path="$result_path.tmp"
@@ -991,6 +1027,57 @@ mod managed_command_result_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn managed_sync_preserves_the_branch_report_on_success_and_failure() {
+        use super::{coordinator_poll_managed_command_state, CoordinatorManagedCommandState};
+        for (code, outcome, status) in [(0, "success", "merged"), (9, "failed", "conflict")] {
+            let root = tempfile::tempdir().unwrap();
+            let paths = ProjectPaths::from_root(root.path());
+            let json = serde_json::json!({
+                "reference_branch":"main", "outcome":outcome,
+                "branches":[{"branch":"topic","status":status,"paths":["a b.txt"],
+                  "discovered_task_ids":["A"],"merged_task_ids":[]}]
+            });
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .arg("-c")
+                .arg(format!(
+                    r#"test "$1" = --json || exit 2
+echo '{json}'
+exit {code}"#
+                ))
+                .arg("sync");
+            let mut child = wrap_command_with_exit_record(command, root.path(), "sync")
+                .unwrap()
+                .spawn()
+                .unwrap();
+            let pid = child.id() as i32;
+            assert_eq!(child.wait().unwrap().code(), Some(code));
+            upsert_managed_command_with_result(&paths, "sync", pid).unwrap();
+            let message = match coordinator_poll_managed_command_state(&paths).unwrap() {
+                CoordinatorManagedCommandState::Failed {
+                    reason,
+                    task_id: None,
+                    ..
+                } if code != 0 => reason,
+                CoordinatorManagedCommandState::Succeeded {
+                    finish_reason: Some(text),
+                    ..
+                } if code == 0 => text,
+                other => panic!("{other:?}"),
+            };
+            assert!(
+                message.contains("topic")
+                    && message.contains("a b.txt")
+                    && message.contains(status),
+                "{message}"
+            );
+            assert!(!managed_command_result_path(root.path(), "sync", pid)
+                .with_extension("json")
+                .exists());
+        }
     }
 
     #[test]

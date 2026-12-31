@@ -5,6 +5,7 @@ use crate::SaveSubcommands;
 #[derive(clap::Args)]
 pub(crate) struct CoordinatorArgs {
     /// Coordinator command (run, control-plane-run, dispatch, advance, resume, sync, sync-prd, status, reconcile, block-task, unblock-task, approvals, approve, reject, request-changes, unlock, cleanup, retry-phase, cutover-gate, stop, sessions, validate-transition, validate-runtime-transition, runtime-status-from-event, storage-import, storage-export, events-export, storage-verify, storage-sync, select-ready-task, state-apply-transition, state-set-runtime, state-task-field, state-task-exists, state-counts, state-locks, state-set-merge-pending, state-set-merge-processed, state-increment-retries, state-upsert-slo-warning, state-slo-metric, recovery-refs)
+    /// Use `sync --json` for the publication result, including partial failures.
     /// Use `prds help` to manage the ordered PRD file queue and visual editor.
     /// For unblock-task use --task ID with --evidence PROOF, or --instruction TEXT
     /// to request supervised plan changes without directly unblocking the task.
