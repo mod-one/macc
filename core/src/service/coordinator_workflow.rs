@@ -2094,10 +2094,13 @@ pub fn coordinator_sync_unmerged_branches(
         _ => SqliteStorage::new(store_paths.clone()).load_snapshot()?,
     };
 
-    let results = commit_reconciler::sync_unmerged_branches(
+    let reader =
+        crate::coordinator_storage::CoordinatorReader::configured(paths, coordinator_cfg, env_cfg)?;
+    let results = commit_reconciler::sync_with_reader(
         &mut snapshot.registry,
         &paths.root,
         base_branch,
+        Some(&reader),
     )?;
     let merged_tasks: usize = results
         .iter()
@@ -2113,6 +2116,15 @@ pub fn coordinator_sync_unmerged_branches(
     }
 
     for result in &results {
+        if matches!(
+            result.status,
+            commit_reconciler::SyncBranchStatus::SkippedTaskState
+                | commit_reconciler::SyncBranchStatus::MergeFailed
+        ) {
+            if let Some(detail) = &result.detail {
+                tracing::warn!("Sync skipped branch {}. {}", result.branch, detail);
+            }
+        }
         let branch_detail = format!(
             "branch={} tasks={}",
             result.branch,

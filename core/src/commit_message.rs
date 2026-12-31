@@ -316,6 +316,16 @@ fn tag_regex() -> &'static Regex {
     })
 }
 
+/// Inspect every task trailer before the tolerant parser collapses duplicate keys.
+pub(crate) fn task_trailers(raw: &str) -> impl Iterator<Item = &str> {
+    tag_regex().captures_iter(raw).filter_map(|capture| {
+        if &capture["key"] != TAG_TASK {
+            return None;
+        }
+        Some(capture.name("value")?.as_str())
+    })
+}
+
 /// Result of parsing a commit message.
 #[derive(Debug, Clone)]
 pub struct ParsedCommit {

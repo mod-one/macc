@@ -357,3 +357,150 @@ fn an_upstream_veto_invalidates_cached_approvals_in_reverse_prd_order() {
         crate::coordinator::task_selector::effective_dependency_ids(&registry, std::iter::empty());
     assert_eq!(satisfied, HashSet::from(["TASK-001".to_owned()]));
 }
+
+#[test]
+fn sync_refuses_the_whole_diff_when_any_commit_lacks_authorization() {
+    for (message, blocked, first) in [
+        ("unrelated experiment", false, false),
+        ("unrelated experiment", false, true),
+        ("feat: TASK-001 - blocked", true, true),
+        ("feat: UNKNOWN-999 - outside this PRD", false, false),
+        (
+            "feat: TASK-001 - conflicting subject\n\n[macc:task TASK-002]",
+            true,
+            false,
+        ),
+        (
+            "fix: changes\n\n[macc:task TASK-001]\n[macc:task TASK-002]",
+            true,
+            false,
+        ),
+    ] {
+        let temp = repo();
+        let root = temp.path();
+        let base = git(root, &["rev-parse", "HEAD"]);
+        git(root, &["switch", "-qc", "release"]);
+        let delivery = ("delivery.txt", "feat: TASK-002 - complete");
+        let other = ("extra.txt", message);
+        for (path, subject) in if first {
+            [other, delivery]
+        } else {
+            [delivery, other]
+        } {
+            commit(root, path, "data", subject);
+        }
+        let head = git(root, &["rev-parse", "HEAD"]);
+        git(root, &["switch", "-q", "main"]);
+        let mut tasks = registry();
+        if blocked {
+            tasks.tasks[0].state = "blocked".into();
+        }
+        let before = tasks.clone();
+        let results = sync_unmerged_branches(&mut tasks, root, "main").unwrap();
+        assert_eq!(
+            results[0].status,
+            SyncBranchStatus::SkippedTaskState,
+            "{message}"
+        );
+        let detail = results[0].detail.as_deref().unwrap();
+        assert!(
+            detail.contains("delivery.txt")
+                && detail.contains("extra.txt")
+                && detail.contains(&format!("git diff {base}...{head} --")),
+            "{detail}"
+        );
+        assert_eq!(tasks, before);
+        assert_eq!(git(root, &["rev-parse", "main"]), base);
+        assert_eq!(git(root, &["rev-parse", "release"]), head);
+        assert!(!root.join("delivery.txt").exists());
+    }
+}
+
+#[cfg(unix)]
+fn install_hook(root: &Path, event: &str, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let hook = root.join(".git/hooks").join(event);
+    std::fs::write(&hook, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+    std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_the_source_before_or_during_private_merge_cancels_publication() {
+    for event in ["post-checkout", "post-merge"] {
+        let temp = repo();
+        let root = temp.path();
+        let base = branch_with_dependent(root);
+        git(root, &["switch", "-q", "release"]);
+        commit(root, "added-late", "unapproved", "experiment");
+        let moved = git(root, &["rev-parse", "HEAD"]);
+        git(root, &["switch", "-q", "main"]);
+        git(root, &["branch", "-f", "release", "release~"]);
+        install_hook(
+            root,
+            event,
+            &format!("git update-ref refs/heads/release {moved}"),
+        );
+        let mut tasks = registry();
+        let results = sync_unmerged_branches(&mut tasks, root, "main").unwrap();
+        assert_eq!(git(root, &["rev-parse", "release"]), moved);
+        assert_eq!(git(root, &["rev-parse", "main"]), base);
+        assert!(!tasks.tasks[1].is_merged());
+        let reason = results[0].detail.as_deref().unwrap();
+        assert!(
+            reason.contains("moved") && reason.contains("added-late"),
+            "{event}: {reason}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn changing_the_private_merge_tree_with_identical_parents_cancels_publication() {
+    let temp = repo();
+    let root = temp.path();
+    let base = branch_with_dependent(root);
+    install_hook(
+        root,
+        "post-merge",
+        "echo unapproved > dependent\ngit add dependent\n\
+         git update-ref HEAD $(echo altered | git commit-tree $(git write-tree) -p HEAD^1 -p HEAD^2)",
+    );
+    let mut tasks = registry();
+    let results = sync_unmerged_branches(&mut tasks, root, "main").unwrap();
+    assert!(results[0]
+        .detail
+        .as_deref()
+        .unwrap()
+        .contains("authorized tree"));
+    assert_eq!(git(root, &["rev-parse", "main"]), base);
+    assert!(!tasks.tasks[1].is_merged());
+}
+
+#[test]
+fn each_authorized_branch_uses_the_previous_published_tree_as_its_base() {
+    let temp = repo();
+    let root = temp.path();
+    branch_with_dependent(root);
+    git(root, &["switch", "-qc", "second"]);
+    commit(
+        root,
+        "binary",
+        "data\0with\0nul",
+        "feat: TASK-001 - add binary",
+    );
+    git(root, &["switch", "-q", "main"]);
+    let mut tasks = registry();
+    let results = sync_unmerged_branches(&mut tasks, root, "main").unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(
+        results.iter().all(|r| r.status == SyncBranchStatus::Merged),
+        "{results:?}"
+    );
+    assert!(tasks.tasks.iter().all(|t| t.is_merged()));
+    assert_eq!(
+        std::fs::read(root.join("binary")).unwrap(),
+        b"data\0with\0nul"
+    );
+    assert_eq!(std::fs::read(root.join("dependent")).unwrap(), b"changes");
+}

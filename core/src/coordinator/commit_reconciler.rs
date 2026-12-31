@@ -8,7 +8,6 @@
 //! This module is pure business logic — no CLI, no UI.
 
 use crate::commit_message;
-use crate::coordinator::integration::IntegrationWorktree;
 use crate::coordinator::model::{GateVerdict, TaskRegistry};
 use crate::coordinator::WorkflowState;
 use crate::git;
@@ -109,7 +108,15 @@ pub fn read_commit_range(
     };
     let output = git::run_git_output_mapped(
         repo_root,
-        &["log", "--format=%H%x1f%s%x1f%b%x00", &range],
+        &[
+            "log",
+            "--no-show-signature",
+            "--no-notes",
+            "--topo-order",
+            "--format=%H%x1f%s%x1f%b%x00",
+            &range,
+            "--",
+        ],
         "read git log for commit reconciliation",
     )?;
     if !output.status.success() {
@@ -365,25 +372,9 @@ pub fn apply_reconcile_report(registry: &mut TaskRegistry, report: &ReconcileRep
     registry.updated_at = Some(now.to_string());
 }
 
-fn list_local_branches(repo_root: &Path) -> Result<Vec<String>> {
-    let output = git::run_git_output_mapped(
-        repo_root,
-        &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"],
-        "list local git branches",
-    )?;
-    if !output.status.success() {
-        return Err(MaccError::Validation(format!(
-            "failed to list branches: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-        .collect())
-}
+mod branch_sync;
+pub use branch_sync::sync_unmerged_branches;
+pub(crate) use branch_sync::sync_with_reader;
 
 /// True when a branch follows one of the naming conventions MACC itself
 /// creates.
@@ -412,219 +403,7 @@ fn branch_is_macc_managed(branch: &str) -> bool {
 
 fn is_unmerged_branch_sync_state(state: &str) -> bool {
     let normalized = state.trim().to_ascii_lowercase();
-    normalized == "todo"
-        || normalized == "error"
-        || normalized == "failed"
-        || normalized.contains("error")
-}
-
-fn merge_branch_into_base(merge_dir: &Path, candidate: &str) -> Result<std::process::Output> {
-    git::run_git_output_mapped(
-        merge_dir,
-        &["merge", "--no-ff", "--no-edit", candidate],
-        "merge branch during sync reconciliation",
-    )
-}
-
-pub fn sync_unmerged_branches(
-    registry: &mut TaskRegistry,
-    repo_root: &Path,
-    base_branch: &str,
-) -> Result<Vec<SyncBranchResult>> {
-    // Every local branch is a candidate. The `[macc:task <ID>]` trailers on its
-    // commits decide whether it carries task work -- a branch-name filter here
-    // would (and did) hide branches MACC itself created, because the pattern
-    // list never matched the `ai/<tool>/<slot>` names `create_worktrees`
-    // produces. Names are used further down only to decide whether a
-    // trailer-less branch is worth reporting.
-    //
-    // Cost is one `git log <base>..<branch>` per local branch, which is fine
-    // for an explicit `macc coordinator sync`.
-    let mut branches: Vec<String> = list_local_branches(repo_root)?
-        .into_iter()
-        .filter(|branch| branch != base_branch)
-        .collect();
-    branches.sort();
-    branches.dedup();
-
-    // Integrate in the coordinator's private worktree rather than checking the
-    // base branch out here: `macc coordinator sync` must not move the
-    // operator's HEAD or merge into their working tree.
-    let integration = IntegrationWorktree::acquire(repo_root, base_branch)?;
-    let merge_dir = integration.path().to_path_buf();
-
-    let mut out = Vec::new();
-    for branch in &branches {
-        let candidate =
-            git::resolve_ref(repo_root, &format!("refs/heads/{branch}")).ok_or_else(|| {
-                MaccError::Validation(format!("Branch {branch} disappeared during sync"))
-            })?;
-        let commits = read_commit_range(repo_root, Some(integration.base_sha()), &candidate)?;
-        let task_commits = extract_task_ids_from_commits(&commits);
-        let discovered_task_ids: Vec<String> = task_commits.keys().cloned().collect();
-        let unfinished = crate::commit_completion::unfinished_task_ids(
-            commits.iter().map(|commit| commit.full_message.as_str()),
-        );
-        if !unfinished.is_empty() {
-            out.push(SyncBranchResult {
-                branch: branch.clone(),
-                discovered_task_ids,
-                merged_task_ids: Vec::new(),
-                status: SyncBranchStatus::SkippedTaskState,
-                detail: Some(format!(
-                    "unfinished task commits without a later delivery: {}",
-                    unfinished.join(", ")
-                )),
-            });
-            continue;
-        }
-
-        if discovered_task_ids.is_empty() {
-            // Report only branches MACC created: a MACC-managed branch with no
-            // trailers is a real signal (something committed without tagging).
-            // An unrelated branch is simply not ours, and reporting every one
-            // would bury the useful rows in noise.
-            if branch_is_macc_managed(branch) {
-                out.push(SyncBranchResult {
-                    branch: branch.clone(),
-                    discovered_task_ids,
-                    merged_task_ids: Vec::new(),
-                    status: SyncBranchStatus::SkippedNoTaskTags,
-                    detail: Some("no [macc:task TASK-ID] tags found in branch commits".to_string()),
-                });
-            }
-            continue;
-        }
-
-        // A retained checkout belongs to the phase pipeline. Even an unrelated
-        // eligible trailer in its history must not publish its unreviewed tip.
-        let retained = registry.tasks.iter().find(|task| {
-            !is_terminal_state(&task.state)
-                && (task.branch() == Some(branch.as_str())
-                    || task.task_runtime.last_branch.as_deref() == Some(branch.as_str())
-                    || (discovered_task_ids.contains(&task.id)
-                        && (requires_phase_validation(task)
-                            || task.task_runtime.retries_count() > 0
-                            || task.task_runtime.attempt.unwrap_or_default() > 0)))
-        });
-        if let Some(task) = retained {
-            out.push(SyncBranchResult {
-                branch: branch.clone(),
-                discovered_task_ids,
-                merged_task_ids: Vec::new(),
-                status: SyncBranchStatus::SkippedTaskState,
-                detail: Some(format!(
-                    "Task {} requires retained phase validation",
-                    task.id
-                )),
-            });
-            continue;
-        }
-
-        // A merge publishes every task in the branch. Never authorize a
-        // subset and then publish its blocked siblings along with it.
-        let check = || -> Result<()> {
-            for id in &discovered_task_ids {
-                let Some(task) = registry.find_task(id) else {
-                    return Err(MaccError::Validation(format!("Unknown delivery task {id}")));
-                };
-                if !is_unmerged_branch_sync_state(&task.state)
-                    || task.task_runtime.reviews_used() > 0
-                {
-                    return Err(MaccError::Validation(format!(
-                        "Task {id} requires phase validation or is not eligible (state={})",
-                        task.state
-                    )));
-                }
-            }
-            super::delivery_evidence::check_publication(
-                repo_root,
-                registry,
-                integration.base_sha(),
-                discovered_task_ids.iter().map(String::as_str),
-                false,
-            )
-        };
-        let skipped = |error: MaccError| SyncBranchResult {
-            branch: branch.clone(),
-            discovered_task_ids: discovered_task_ids.clone(),
-            merged_task_ids: Vec::new(),
-            status: SyncBranchStatus::SkippedTaskState,
-            detail: Some(error.to_string()),
-        };
-        if let Err(error) = check() {
-            out.push(skipped(error));
-            continue;
-        }
-
-        let merge_output = merge_branch_into_base(&merge_dir, &candidate)?;
-        let failure = if merge_output.status.success() {
-            let _decision_fence = super::delivery_evidence::publication_lock(repo_root)?;
-            if let Err(error) = check() {
-                out.push(skipped(error));
-                integration.reset()?;
-                continue;
-            }
-            match integration.publish(branch) {
-                Ok(outcome) => outcome.failure_detail(),
-                Err(error) => Some(error.to_string()),
-            }
-        } else {
-            Some(
-                String::from_utf8_lossy(&merge_output.stderr)
-                    .trim()
-                    .to_owned(),
-            )
-        };
-        if let Some(detail) = failure {
-            out.push(SyncBranchResult {
-                branch: branch.clone(),
-                discovered_task_ids,
-                merged_task_ids: Vec::new(),
-                status: SyncBranchStatus::MergeFailed,
-                detail: Some(detail),
-            });
-        } else {
-            let report = ReconcileReport {
-                reconciled: discovered_task_ids
-                    .iter()
-                    .filter_map(|task_id| {
-                        let (sha, subject) = task_commits.get(task_id)?;
-                        let previous_state = registry
-                            .tasks
-                            .iter()
-                            .find(|task| task.id == *task_id)?
-                            .state
-                            .clone();
-                        Some(ReconciledTask {
-                            task_id: task_id.clone(),
-                            previous_state,
-                            new_state: WorkflowState::Merged.as_str().to_string(),
-                            matched_commit_sha: sha.clone(),
-                            matched_commit_subject: subject.clone(),
-                        })
-                    })
-                    .collect(),
-                already_done: Vec::new(),
-                external_committed_ids: Vec::new(),
-                commits_scanned: commits.len(),
-                completion_verdicts: reconcile(registry, &commits).completion_verdicts,
-            };
-            let now = crate::coordinator::helpers::now_iso_coordinator();
-            apply_reconcile_report(registry, &report, &now);
-            out.push(SyncBranchResult {
-                branch: branch.clone(),
-                merged_task_ids: discovered_task_ids.clone(),
-                discovered_task_ids,
-                status: SyncBranchStatus::Merged,
-                detail: None,
-            });
-        }
-        // Reset between candidates so a failed merge cannot leak into the next.
-        integration.reset()?;
-    }
-
-    Ok(out)
+    matches!(normalized.as_str(), "todo" | "error" | "failed")
 }
 
 // ---------------------------------------------------------------------------

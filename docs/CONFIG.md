@@ -177,7 +177,7 @@ Controls coordinator runtime defaults for `.macc/automation/coordinator.sh`.
 - `retry_on_same_worktree` (bool, default `true`): retry a failed task on the same worktree slot when possible.
 - `merge_gate_on_dispatch` (bool, default `true`): on retry, check whether the assigned branch tip already has recorded delivery evidence for this task on the reference branch. Retained commits awaiting delivery go through validation and review.
 - `tag_abandoned_branches` (bool, default `true`): tag branches for abandoned tasks so they are discoverable after cleanup.
-- `sync_unmerged_branches` (bool, default `true`): scan unmerged branches during sync to recover partially-complete work.
+- `sync_unmerged_branches` defaults to `true`. During `macc coordinator sync`, MACC checks every commit unique to a local branch. Each must belong to an eligible task. A tagged checkpoint requires a later delivery of the same task on its line of history. MACC verifies the source revision, both merge parents and the complete Git tree before publication. If the branch moves, contains unrelated work or fails a delivery check, inspect the file summary and run the printed `git diff` command. Separate unrelated commits or resolve the task's blocker before retrying. Set this option to `false` to reconcile reference history without publishing local branches.
 - `remove_worktree_on_sanitize_failure` (bool, default `true`): when sanitize fails on a newly created worktree, remove that orphan worktree automatically.
 - `salvage_merge_timeout_seconds` (u64, default `120`): timeout in seconds for the salvage-merge operation.
 - `max_salvage_attempts_per_task` (u32, default `1`): maximum number of salvage attempts allowed per task before giving up.

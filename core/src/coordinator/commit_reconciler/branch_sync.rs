@@ -1,0 +1,397 @@
+//! Discovery is read-only. Publication requires an attributed range and a verified merge tree.
+use super::*;
+use crate::coordinator::{
+    delivery_evidence, helpers::now_iso_coordinator, integration::IntegrationWorktree,
+};
+use crate::coordinator_storage::CoordinatorReader;
+
+struct Candidate {
+    branch: String,
+    base: String,
+    head: String,
+    commits: Vec<GitCommitInfo>,
+    deliveries: BTreeMap<String, (String, String)>,
+    ids: Vec<String>,
+}
+
+fn local_heads(root: &Path) -> Result<BTreeMap<String, String>> {
+    let output = git::run_git_output_mapped(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname:lstrip=2) %(objectname)",
+            "refs/heads",
+        ],
+        "list local branches and revisions",
+    )?;
+    if !output.status.success() {
+        return Err(MaccError::Validation(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ));
+    }
+    let refs = std::str::from_utf8(&output.stdout)
+        .map_err(|_| MaccError::Validation("Cannot identify a non-UTF-8 branch".into()))?;
+    refs.lines()
+        .map(|line| {
+            line.split_once(' ')
+                .map(|(name, oid)| (name.to_owned(), oid.to_owned()))
+                .ok_or_else(|| MaccError::Validation("Invalid branch listing".into()))
+        })
+        .collect()
+}
+
+impl Candidate {
+    fn discover(root: &Path, branch: String, base: &str, head: String) -> Result<Option<Self>> {
+        let commits = read_commit_range(root, Some(base), &head)?;
+        let deliveries = extract_task_ids_from_commits(&commits);
+        if deliveries.is_empty() && !branch_is_macc_managed(&branch) {
+            return Ok(None);
+        }
+        let ids = deliveries.keys().cloned().collect();
+        Ok(Some(Self {
+            branch,
+            base: base.into(),
+            head,
+            commits,
+            deliveries,
+            ids,
+        }))
+    }
+
+    fn result(&self, status: SyncBranchStatus, detail: Option<String>) -> SyncBranchResult {
+        SyncBranchResult {
+            branch: self.branch.clone(),
+            discovered_task_ids: self.ids.clone(),
+            merged_task_ids: if status == SyncBranchStatus::Merged {
+                self.ids.clone()
+            } else {
+                Vec::new()
+            },
+            status,
+            detail,
+        }
+    }
+
+    fn refusal(
+        &self,
+        root: &Path,
+        status: SyncBranchStatus,
+        reason: impl std::fmt::Display,
+    ) -> SyncBranchResult {
+        // Use object IDs only, including for a branch moved since discovery.
+        let current = git::resolve_ref(root, &format!("refs/heads/{}", self.branch));
+        let head = current.as_deref().unwrap_or(&self.head);
+        let range = format!("{}...{head}", self.base);
+        let summary = git::run_git_output_mapped(
+            root,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--stat=100,70,12",
+                &range,
+                "--",
+            ],
+            "preview skipped sync changes",
+        )
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .unwrap_or_default();
+        self.result(
+            status,
+            Some(format!("{reason}\n{summary}\nReview: git diff {range} --")),
+        )
+    }
+
+    fn verify_source(&self, root: &Path) -> Result<()> {
+        let current = git::resolve_ref(root, &format!("refs/heads/{}", self.branch));
+        if current.as_deref() != Some(&self.head) {
+            return Err(MaccError::Validation(format!(
+                "Branch {} moved since discovery (expected {}, found {})",
+                self.branch,
+                self.head,
+                current.as_deref().unwrap_or("deleted")
+            )));
+        }
+        Ok(())
+    }
+
+    fn verify_commits(&self, root: &Path, registry: &TaskRegistry) -> Result<()> {
+        for commit in &self.commits {
+            let raw = &commit.full_message;
+            let completion = crate::commit_completion::task_id(raw);
+            let mut tags = commit_message::task_trailers(raw);
+            let Some(owner) = completion.as_deref().or_else(|| tags.next()) else {
+                return Err(MaccError::Validation(format!(
+                    "Commit {} has no delivery task",
+                    commit.sha
+                )));
+            };
+            let parsed = commit_message::parse(&commit.subject);
+            if tags.any(|other| other != owner)
+                || parsed.message.is_some_and(|msg| {
+                    // Legacy "feat: work" subjects can accompany a real trailer.
+                    // A structured delivery or a local task cannot be reassigned.
+                    msg.task_id != owner
+                        && (msg.title.is_some() || registry.find_task(&msg.task_id).is_some())
+                })
+            {
+                return Err(MaccError::Validation(format!(
+                    "Commit {} has conflicting task IDs",
+                    commit.sha
+                )));
+            }
+            // A tagged checkpoint must be an ancestor of its task's delivery.
+            // A delivery on a sibling branch cannot cover it.
+            if completion.is_none() {
+                if let Some((delivery, _)) = self.deliveries.get(owner) {
+                    if git::merge_base_is_ancestor(root, &commit.sha, delivery)? {
+                        continue;
+                    }
+                }
+                return Err(MaccError::Validation(format!(
+                    "Unfinished commit {} for task {owner}",
+                    commit.sha
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn authorize(&self, root: &Path, registry: &TaskRegistry) -> Result<()> {
+        if let Some(task) = registry.tasks.iter().find(|task| {
+            !is_terminal_state(&task.state)
+                && (task.branch() == Some(&self.branch)
+                    || task.task_runtime.last_branch.as_deref() == Some(&self.branch)
+                    || (self.deliveries.contains_key(&task.id)
+                        && (requires_phase_validation(task)
+                            || task.task_runtime.retries_count() > 0
+                            || task.task_runtime.attempt.unwrap_or_default() > 0)))
+        }) {
+            return Err(MaccError::Validation(format!(
+                "Task {} requires retained phase validation",
+                task.id
+            )));
+        }
+        for id in &self.ids {
+            let task = registry
+                .find_task(id)
+                .ok_or_else(|| MaccError::Validation(format!("Unknown delivery task {id}")))?;
+            if !is_unmerged_branch_sync_state(&task.state) || task.task_runtime.reviews_used() > 0 {
+                return Err(MaccError::Validation(format!(
+                    "Task {id} requires phase validation or is not eligible (state={})",
+                    task.state
+                )));
+            }
+        }
+        delivery_evidence::check_publication(
+            root,
+            registry,
+            &self.base,
+            self.ids.iter().map(String::as_str),
+            false,
+        )
+    }
+
+    fn record(&self, registry: &mut TaskRegistry) {
+        let report = ReconcileReport {
+            reconciled: self
+                .deliveries
+                .iter()
+                .map(|(id, (sha, subject))| ReconciledTask {
+                    task_id: id.clone(),
+                    previous_state: registry
+                        .find_task(id)
+                        .expect("authorized task")
+                        .state
+                        .clone(),
+                    new_state: WorkflowState::Merged.as_str().into(),
+                    matched_commit_sha: sha.clone(),
+                    matched_commit_subject: subject.clone(),
+                })
+                .collect(),
+            commits_scanned: self.commits.len(),
+            completion_verdicts: reconcile(registry, &self.commits).completion_verdicts,
+            ..Default::default()
+        };
+        apply_reconcile_report(registry, &report, &now_iso_coordinator());
+    }
+}
+
+/// The base and the predicted result tree identify the entire diff, including
+/// file modes, deletions, binary blobs and changes outside the working copy.
+struct ApprovedMerge<'a> {
+    candidate: &'a Candidate,
+    tree: String,
+}
+
+impl<'a> ApprovedMerge<'a> {
+    fn preview(root: &Path, candidate: &'a Candidate) -> Result<Self> {
+        let out = git::run_git_output_mapped(
+            root,
+            &[
+                "merge-tree",
+                "--write-tree",
+                &candidate.base,
+                &candidate.head,
+            ],
+            "preview sync integration tree",
+        )?;
+        if !out.status.success() {
+            return Err(MaccError::Validation(format!(
+                "Cannot prepare merge: {}{}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout)
+            )));
+        }
+        let tree = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        Ok(Self { candidate, tree })
+    }
+
+    fn publish(
+        &self,
+        root: &Path,
+        integration: &IntegrationWorktree,
+        registry: &TaskRegistry,
+        reader: Option<&CoordinatorReader>,
+    ) -> Result<String> {
+        let candidate = self.candidate;
+        if integration.base_sha() != candidate.base {
+            return Err(MaccError::Validation(
+                "Reference branch changed during sync".into(),
+            ));
+        }
+        candidate.verify_source(root)?;
+        let merge = git::run_git_output_mapped(
+            integration.path(),
+            &["merge", "--no-ff", "--no-edit", &candidate.head],
+            "merge approved sync revision",
+        )?;
+        if !merge.status.success() {
+            return Err(MaccError::Validation(format!(
+                "Private merge failed: {}{}",
+                String::from_utf8_lossy(&merge.stderr),
+                String::from_utf8_lossy(&merge.stdout)
+            )));
+        }
+        let _fence = delivery_evidence::publication_lock(root)?;
+        let fresh = reader.map(CoordinatorReader::registry).transpose()?;
+        let current = fresh.as_ref().unwrap_or(registry);
+        candidate.authorize(root, current)?;
+        for id in &candidate.ids {
+            if current.find_task(id) != registry.find_task(id) {
+                return Err(MaccError::Validation(format!(
+                    "Task {id} changed during sync"
+                )));
+            }
+        }
+        let outcome = integration.publish_checked(&candidate.branch, |sha| {
+            let actual = git::run_git_output_mapped(
+                root,
+                &["show", "--no-patch", "--no-show-signature", "--format=%T %P", sha, "--"],
+                "verify sync tree and parents",
+            )?;
+            let expected = format!("{} {} {}", self.tree, candidate.base, candidate.head);
+            if !actual.status.success() || String::from_utf8_lossy(&actual.stdout).trim() != expected {
+                return Err(MaccError::Validation(format!(
+                    "Private merge differs from the authorized tree or parents. Inspect: git diff {} {sha} --",
+                    self.tree
+                )));
+            }
+            candidate.verify_source(root)
+        })?;
+        match outcome {
+            crate::coordinator::integration::PublishOutcome::Published { new_sha } => Ok(new_sha),
+            other => Err(MaccError::Validation(
+                other
+                    .failure_detail()
+                    .unwrap_or_else(|| "No new merge published".into()),
+            )),
+        }
+    }
+}
+
+pub fn sync_unmerged_branches(
+    registry: &mut TaskRegistry,
+    root: &Path,
+    base_branch: &str,
+) -> Result<Vec<SyncBranchResult>> {
+    sync_with_reader(registry, root, base_branch, None)
+}
+
+pub(crate) fn sync_with_reader(
+    registry: &mut TaskRegistry,
+    root: &Path,
+    base_branch: &str,
+    reader: Option<&CoordinatorReader>,
+) -> Result<Vec<SyncBranchResult>> {
+    let mut branches = local_heads(root)?;
+    let mut base = branches
+        .remove(base_branch)
+        .ok_or_else(|| MaccError::Validation(format!("Unknown local base branch {base_branch}")))?;
+    let mut results = Vec::new();
+    for (branch, head) in branches {
+        let Some(candidate) = Candidate::discover(root, branch, &base, head)? else {
+            continue;
+        };
+        if candidate.ids.is_empty() {
+            let unfinished = crate::commit_completion::unfinished_task_ids(
+                candidate
+                    .commits
+                    .iter()
+                    .map(|commit| commit.full_message.as_str()),
+            );
+            if unfinished.is_empty() {
+                results.push(candidate.result(
+                    SyncBranchStatus::SkippedNoTaskTags,
+                    Some("no delivery task in branch commits".into()),
+                ));
+            } else {
+                results.push(candidate.refusal(
+                    root,
+                    SyncBranchStatus::SkippedTaskState,
+                    format!("Unfinished work for {}", unfinished.join(", ")),
+                ));
+            }
+            continue;
+        }
+        let problems = [
+            candidate.verify_commits(root, registry),
+            candidate.authorize(root, registry),
+        ]
+        .into_iter()
+        .filter_map(Result::err)
+        .map(|err| err.to_string())
+        .collect::<Vec<_>>();
+        if !problems.is_empty() {
+            results.push(candidate.refusal(
+                root,
+                SyncBranchStatus::SkippedTaskState,
+                problems.join("\n"),
+            ));
+            continue;
+        }
+        let approved = match ApprovedMerge::preview(root, &candidate) {
+            Ok(plan) => plan,
+            Err(error) => {
+                results.push(candidate.refusal(root, SyncBranchStatus::MergeFailed, error));
+                continue;
+            }
+        };
+        let integration = IntegrationWorktree::acquire(root, base_branch)?;
+        let published = approved.publish(root, &integration, registry, reader);
+        integration.reset()?;
+        match published {
+            Ok(sha) => {
+                base = sha;
+                candidate.record(registry);
+                results.push(candidate.result(SyncBranchStatus::Merged, None));
+            }
+            Err(error) => {
+                results.push(candidate.refusal(root, SyncBranchStatus::MergeFailed, error))
+            }
+        }
+    }
+    Ok(results)
+}

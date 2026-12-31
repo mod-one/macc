@@ -182,10 +182,21 @@ impl IntegrationWorktree {
     /// See the module docs for why the mechanism depends on whether a working
     /// tree holds the base branch.
     pub fn publish(&self, source_branch: &str) -> Result<PublishOutcome> {
+        self.publish_checked(source_branch, |_| Ok(()))
+    }
+
+    /// Check the exact commit that will be passed to Git, without resolving
+    /// the scratch HEAD a second time after validation.
+    pub(super) fn publish_checked(
+        &self,
+        source_branch: &str,
+        verify: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<PublishOutcome> {
         let _roles = super::worktree_roles::lock(&self.repo_root)?;
         super::worktree_roles::validate_scratch(&self.repo_root, &self.path, &self.base_sha)?;
         let new_sha = git::head_commit(&self.path)?;
         let sources = git::worktrees_for_branch(&self.repo_root, source_branch)?;
+        verify(&new_sha)?;
         publish_commit(
             &self.repo_root,
             &self.base,
