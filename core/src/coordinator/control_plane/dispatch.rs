@@ -92,20 +92,17 @@ pub(super) struct DispatchPipelineContext<'a> {
 
 /// A diagnostic can still explain local waits without Git. Dispatch must
 /// propagate the error rather than use an unavailable branch as evidence.
-fn load_external_deliveries(
+fn refresh_selection(
     root: &Path,
     selector: &mut crate::coordinator::task_selector::TaskSelectorConfig,
+    registry: &mut crate::coordinator::model::TaskRegistry,
 ) -> Result<()> {
-    if selector.external_merged_ids.is_empty() {
-        selector.external_merged_ids =
-            crate::coordinator::commit_reconciler::discover_committed_task_ids(
-                root,
-                &selector.default_base_branch,
-            )?;
-    } else {
-        // Cached cross-PRD IDs must not make a tag-only project dispatchable.
-        crate::git::LocalBranchTip::resolve(root, &selector.default_base_branch)?;
-    }
+    crate::coordinator::commit_reconciler::refresh_dependency_evidence(
+        root,
+        &selector.default_base_branch,
+        registry,
+    )?;
+    selector.external_merged_ids = registry.external_merged_task_ids.iter().cloned().collect();
     Ok(())
 }
 
@@ -195,15 +192,20 @@ pub fn waiting_for_tools_native(
         coordinator,
         state,
     );
-    let _ = load_external_deliveries(repo_root, &mut selector);
+    let Ok(mut registry) = crate::coordinator::model::TaskRegistry::from_value(&registry) else {
+        return false;
+    };
+    let _ = refresh_selection(repo_root, &mut selector, &mut registry);
     if selector.throttle_registry.is_empty() || !selector.rate_limit_fallback_enabled {
         return false;
     }
-    if crate::coordinator::task_selector::select_next_ready_task(&registry, &selector).is_some() {
+    if crate::coordinator::task_selector::select_next_ready_task_typed(&registry, &selector)
+        .is_some()
+    {
         return false;
     }
     selector.throttle_registry.clear();
-    crate::coordinator::task_selector::select_next_ready_task(&registry, &selector).is_some()
+    crate::coordinator::task_selector::select_next_ready_task_typed(&registry, &selector).is_some()
 }
 
 pub(super) fn select_dispatch_candidate(
@@ -629,9 +631,10 @@ pub(super) async fn run_dispatch_pipeline(
             coordinator,
             state,
         );
-        load_external_deliveries(repo_root, &mut config)?;
+        let mut selection = crate::coordinator::model::TaskRegistry::from_value(&registry)?;
+        refresh_selection(repo_root, &mut config, &mut selection)?;
         let mut selection_registry =
-            crate::coordinator::drain::selection_registry(repo_root, &registry)?;
+            crate::coordinator::drain::selection_registry(repo_root, &selection.to_value()?)?;
         if let Some(tasks) = selection_registry["tasks"].as_array_mut() {
             for t in tasks {
                 if t["id"].as_str().is_some_and(|id| deferred.contains_key(id)) {

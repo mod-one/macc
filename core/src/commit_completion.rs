@@ -1,4 +1,5 @@
 //! Completion evidence is stricter than merely mentioning a task in a commit.
+pub(crate) mod history;
 use crate::commit_message::{self, TAG_TASK};
 use regex::Regex;
 use std::sync::OnceLock;
@@ -6,6 +7,9 @@ use std::sync::OnceLock;
 /// Keep tolerant parsing for inspection, while excluding explicit unfinished work
 /// from reconciliation, branch sync and cross-lot dependency satisfaction.
 pub fn task_id(raw: &str) -> Option<String> {
+    if history::is_revert(raw) {
+        return None;
+    }
     let parsed = commit_message::parse(raw);
     if is_unfinished(&parsed) {
         return None;

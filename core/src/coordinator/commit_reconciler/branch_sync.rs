@@ -46,7 +46,14 @@ fn local_heads(root: &Path) -> Result<BTreeMap<String, String>> {
 impl Candidate {
     fn discover(root: &Path, branch: String, base: &str, head: String) -> Result<Option<Self>> {
         let commits = read_commit_range_at(root, Some(base), &head)?;
-        let deliveries = extract_task_ids_from_commits(&commits);
+        let mut deliveries = BTreeMap::new();
+        for commit in &commits {
+            if let Some(id) = crate::commit_completion::task_id(&commit.full_message) {
+                deliveries
+                    .entry(id)
+                    .or_insert_with(|| (commit.sha.clone(), commit.subject.clone()));
+            }
+        }
         if deliveries.is_empty() && !branch_is_macc_managed(&branch) {
             return Ok(None);
         }
@@ -123,6 +130,12 @@ impl Candidate {
     fn verify_commits(&self, root: &Path, registry: &TaskRegistry) -> Result<()> {
         for commit in &self.commits {
             let raw = &commit.full_message;
+            if crate::commit_completion::history::is_revert(raw) {
+                return Err(MaccError::Validation(format!(
+                    "Revert {} requires verification before automatic publication",
+                    commit.sha
+                )));
+            }
             let completion = crate::commit_completion::task_id(raw);
             let mut tags = commit_message::task_trailers(raw);
             let Some(owner) = completion.as_deref().or_else(|| tags.next()) else {

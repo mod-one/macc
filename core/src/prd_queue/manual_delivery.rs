@@ -131,7 +131,6 @@ fn integrated_commit(
     task: &Task,
     reference: &str,
 ) -> Result<Option<String>> {
-    let base = format!("refs/heads/{reference}");
     let candidate = if let Some(sha) = task
         .task_runtime
         .extra
@@ -167,5 +166,14 @@ fn integrated_commit(
     if !matches!(candidate.len(), 40 | 64) || !candidate.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Ok(None);
     }
-    Ok(git::merge_base_is_ancestor(root, &candidate, &base)?.then_some(candidate))
+    let tip = git::LocalBranchTip::resolve(root, reference)?;
+    if !git::merge_base_is_ancestor(root, &candidate, &tip.sha)? {
+        return Ok(None);
+    }
+    let history = crate::commit_completion::history::DeliveryIndex::at(root, &tip.sha)?;
+    Ok(
+        (!history.invalidated.contains_key(&task.id)
+            && !history.withdrawn.contains_key(&candidate))
+        .then_some(candidate),
+    )
 }

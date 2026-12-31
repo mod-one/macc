@@ -15,6 +15,12 @@ Automatic replacement requires `completed` progress, a cursor at the end, all pe
 
 Read-only launch/Doctor previews select the proposed task source without accepting or changing queue progress. The native command rechecks under `.macc/state/prd-queue.lock` before importing tasks. An explicit `--prd` selection retains its existing separate behavior.
 
+## Reverted deliveries
+
+When `git revert` cancels a delivery on the reference branch, `macc coordinator sync` reopens the merged task and removes its delivery credit from cross-PRD dependencies. An earlier commit for the same task cannot satisfy the dependency. Reverting the revert restores the original evidence. A new qualifying delivery uses its own revision and must satisfy the applicable gates.
+
+Keep Git's generated `This reverts commit …` line and the mainline parent for merge reverts. MACC cannot infer a revert from file edits alone. If MACC requests delivery verification, inspect the reported commit with `git show <sha>` and check that the full history and target are available before retrying.
+
 ## Continuing a stopped queue
 
 Run `macc coordinator resume` to continue the current series. A reset refuses while the registry contains unfinished tasks. For an older reset, resume compares the registry with archived queue fingerprints, earlier deliveries and the durable decision plan. If the evidence identifies several PRDs, select a listed candidate with `macc coordinator --prd PATH resume`.

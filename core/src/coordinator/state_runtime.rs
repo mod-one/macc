@@ -599,7 +599,12 @@ pub fn execute_startup_recovery_sweep(
         crate::coordinator::commit_reconciler::reconcile_reference(repo_root, &registry, &commits)?;
 
     let mut entries = Vec::new();
-    let mut changed = false;
+    let mut changed = !dry_run
+        && crate::coordinator::commit_reconciler::withdraw_deliveries(
+            &mut registry,
+            &reconcile_report.invalidated,
+            &now_iso_coordinator(),
+        );
 
     let mut proposed_mutations = Vec::new();
 

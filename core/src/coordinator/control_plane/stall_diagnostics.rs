@@ -16,7 +16,7 @@ pub fn diagnose_stall_native(
     state: &CoordinatorRunState,
 ) -> crate::coordinator::engine::StallDiagnosis {
     let cfg = CoordinatorConfigResolved::resolve(coordinator);
-    let Ok(registry) = crate::coordinator_storage::CoordinatorReader::configured(
+    let Ok(mut registry) = crate::coordinator_storage::CoordinatorReader::configured(
         &crate::ProjectPaths::from_root(repo_root),
         coordinator,
         env_cfg,
@@ -36,7 +36,7 @@ pub fn diagnose_stall_native(
         coordinator,
         state,
     );
-    let _ = load_external_deliveries(repo_root, &mut selector_cfg);
+    let _ = refresh_selection(repo_root, &mut selector_cfg, &mut registry);
     let base_branch = selector_cfg.default_base_branch.clone();
 
     let todo_count = registry

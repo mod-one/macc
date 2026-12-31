@@ -381,6 +381,7 @@ mod tests {
     fn make_commit(sha: &str, message: &str) -> GitCommitInfo {
         let subject = message.lines().next().unwrap_or("").to_string();
         GitCommitInfo {
+            parents: vec![],
             sha: sha.to_string(),
             subject,
             full_message: message.to_string(),

@@ -163,6 +163,18 @@ pub(crate) fn recover_pending(
         Candidate::discover(root, String::new(), &receipt.base, receipt.source.clone())?
             .filter(|c| c.deliveries.keys().eq(receipt.revisions.keys()))
             .ok_or_else(|| error("published deliveries differ from the recorded tasks"))?;
+    if tip != &receipt.merge {
+        let history = DeliveryIndex::at(root, tip)?;
+        if candidate
+            .deliveries
+            .values()
+            .any(|(sha, _)| history.withdrawn.contains_key(sha))
+        {
+            return Err(error(
+                "A pending delivery was reverted. Verify the publication before retrying sync",
+            ));
+        }
+    }
     receipt.finish(root, reader, &candidate)?;
     tracing::info!(merge=%receipt.merge, "Recovered sync publication");
     Ok(())

@@ -1044,7 +1044,7 @@ fn execute_resolved<E: crate::engine::Engine + ?Sized>(
         }
         CoordinatorCommand::SelectReadyTask {
             registry_path,
-            config,
+            mut config,
         } => {
             let registry = if let Some(path) = registry_path {
                 let absolute = if path.is_absolute() {
@@ -1067,7 +1067,17 @@ fn execute_resolved<E: crate::engine::Engine + ?Sized>(
                     })?,
                 )?
             } else {
-                reader.registry()?
+                let mut live = reader.registry()?;
+                if paths.root.join(".git").exists() {
+                    crate::coordinator::commit_reconciler::refresh_dependency_evidence(
+                        &paths.root,
+                        request.env_cfg.delivery_branch(request.coordinator_cfg),
+                        &mut live,
+                    )?;
+                }
+                config.external_merged_ids =
+                    live.external_merged_task_ids.iter().cloned().collect();
+                live
             };
             result.selected_task = select_next_ready_task_typed(&registry, &config);
         }
@@ -1964,6 +1974,12 @@ pub(crate) fn sync_history_at(
     let mut registry = before.clone();
     // Reconcile
     let report = commit_reconciler::reconcile_reference(&paths.root, &registry, &commits)?;
+
+    for (id, revert) in &report.invalidated {
+        if registry.find_task(id).is_some() || registry.external_merged_task_ids.contains(id) {
+            tracing::warn!(task = %id, %revert, "Git revert invalidated delivery evidence");
+        }
+    }
 
     if let Some(log) = logger {
         if !report.external_committed_ids.is_empty() {

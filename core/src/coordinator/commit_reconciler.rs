@@ -20,13 +20,9 @@ use std::path::Path;
 // Public types
 // ---------------------------------------------------------------------------
 
-/// A single commit parsed from `git log`.
-#[derive(Debug, Clone)]
-pub struct GitCommitInfo {
-    pub sha: String,
-    pub subject: String,
-    pub full_message: String,
-}
+use crate::commit_completion::history::{DeliveryHistory, DeliveryIndex};
+pub(crate) use crate::git::history::read_commit_range_at;
+pub use crate::git::history::GitCommitInfo;
 
 /// Describes one task whose state was (or would be) reconciled.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +47,12 @@ pub struct ReconcileReport {
     /// them here makes that recognition observable in sync output.
     #[serde(default)]
     pub external_committed_ids: Vec<String>,
+    /// Previously usable task evidence withdrawn by the specified Git revert.
+    #[serde(default)]
+    pub invalidated: BTreeMap<String, String>,
+    /// An ambiguous history must be reviewed before any task can be reconciled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_required: Option<String>,
     /// Number of commits scanned.
     pub commits_scanned: usize,
     /// Durable agent gate decisions; human approvals are never restored from tags.
@@ -111,67 +113,6 @@ pub fn read_commit_range(
     )
 }
 
-/// Only for object IDs obtained from verified local refs.
-pub(crate) fn read_commit_range_at(
-    repo_root: &Path,
-    base: Option<&str>,
-    head: &str,
-) -> Result<Vec<GitCommitInfo>> {
-    // Format: <sha>\x1f<subject>\x1f<body>\x00
-    // \x1f = unit separator, \x00 = record separator
-    let range = match base {
-        Some(b) => format!("{}..{}", b, head),
-        None => head.to_string(),
-    };
-    let output = git::run_git_output_mapped(
-        repo_root,
-        &[
-            "log",
-            "--no-show-signature",
-            "--no-notes",
-            "--topo-order",
-            "--format=%H%x1f%s%x1f%b%x00",
-            &range,
-            "--",
-        ],
-        "read git log for commit reconciliation",
-    )?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(MaccError::Validation(format!("git log failed: {}", stderr)));
-    }
-    let raw = String::from_utf8_lossy(&output.stdout);
-    let mut commits = Vec::new();
-    for record in raw.split('\0') {
-        let record = record.trim();
-        if record.is_empty() {
-            continue;
-        }
-        let parts: Vec<&str> = record.splitn(3, '\x1f').collect();
-        if parts.len() < 2 {
-            continue;
-        }
-        let sha = parts[0].trim().to_string();
-        let subject = parts[1].trim().to_string();
-        let body = if parts.len() == 3 {
-            parts[2].trim().to_string()
-        } else {
-            String::new()
-        };
-        let full_message = if body.is_empty() {
-            subject.clone()
-        } else {
-            format!("{}\n\n{}", subject, body)
-        };
-        commits.push(GitCommitInfo {
-            sha,
-            subject,
-            full_message,
-        });
-    }
-    Ok(commits)
-}
-
 // ---------------------------------------------------------------------------
 // Reconciliation engine
 // ---------------------------------------------------------------------------
@@ -199,29 +140,66 @@ fn is_terminal_state(state: &str) -> bool {
 /// such tasks are not in the current registry's `tasks` array, but their
 /// commits live on the reference branch and should satisfy dependency edges.
 pub fn discover_committed_task_ids(repo_root: &Path, head_ref: &str) -> Result<HashSet<String>> {
-    let commits = read_commit_range(repo_root, None, head_ref)?;
-    let mut ids = HashSet::new();
-    for commit in &commits {
-        if let Some(task_id) = crate::commit_completion::task_id(&commit.full_message) {
-            ids.insert(task_id);
-        }
-    }
-    Ok(ids)
+    let tip = git::LocalBranchTip::resolve(repo_root, head_ref)?;
+    Ok(DeliveryIndex::at(repo_root, &tip.sha)?
+        .ids
+        .iter()
+        .cloned()
+        .collect())
 }
 
-/// Extract all task IDs found in a list of commits.
-///
-/// Returns a map of task_id -> (first matching commit sha, subject).
-fn extract_task_ids_from_commits(commits: &[GitCommitInfo]) -> BTreeMap<String, (String, String)> {
-    let mut found: BTreeMap<String, (String, String)> = BTreeMap::new();
-    for commit in commits {
-        if let Some(task_id) = crate::commit_completion::task_id(&commit.full_message) {
-            found
-                .entry(task_id)
-                .or_insert_with(|| (commit.sha.clone(), commit.subject.clone()));
+fn revoked_proofs(
+    registry: &TaskRegistry,
+    mut revoked: BTreeMap<String, String>,
+    withdrawn: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    if withdrawn.is_empty() {
+        return revoked;
+    }
+    // A replacement may have landed between two syncs. Re-evaluate the
+    // old receipt and its verdict instead of treating it as already done.
+    for task in registry.tasks.iter().filter(|task| task.is_merged()) {
+        if let Some(undo) = task
+            .task_runtime
+            .extra
+            .get("completion_commit_sha")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|sha| withdrawn.get(sha))
+        {
+            revoked.insert(task.id.clone(), undo.clone());
         }
     }
-    found
+    revoked
+}
+
+pub(super) fn revoked_at(
+    registry: &TaskRegistry,
+    index: &DeliveryIndex,
+) -> BTreeMap<String, String> {
+    revoked_proofs(registry, index.invalidated.clone(), &index.withdrawn)
+}
+
+/// Only remove explicitly revoked IDs. External approvals may have no Git trailer.
+pub(crate) fn refresh_dependency_evidence(
+    root: &Path,
+    branch: &str,
+    registry: &mut TaskRegistry,
+) -> Result<()> {
+    let tip = git::LocalBranchTip::resolve(root, branch)?;
+    let index = DeliveryIndex::at(root, &tip.sha)?;
+    let revoked = revoked_at(registry, &index);
+    withdraw_deliveries(registry, &revoked, &super::helpers::now_iso_coordinator());
+    if registry.external_merged_task_ids.is_empty() {
+        let local: HashSet<_> = registry.tasks.iter().map(|task| task.id.as_str()).collect();
+        registry.external_merged_task_ids.extend(
+            index
+                .ids
+                .iter()
+                .filter(|id| !local.contains(id.as_str()))
+                .cloned(),
+        );
+    }
+    Ok(())
 }
 
 // Releasing a worker does not release its outstanding review or decision obligations.
@@ -234,26 +212,42 @@ fn requires_phase_validation(task: &crate::coordinator::model::Task) -> bool {
 /// Compares task IDs found in commits against the registry and produces
 /// a report of tasks to transition.
 pub fn reconcile(registry: &TaskRegistry, commits: &[GitCommitInfo]) -> ReconcileReport {
-    let tasks: BTreeMap<_, _> = registry.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
-    let commit_tasks = extract_task_ids_from_commits(commits);
+    let history = match DeliveryHistory::analyze(commits) {
+        Ok(history) => history,
+        Err(error) => {
+            return ReconcileReport {
+                commits_scanned: commits.len(),
+                verification_required: Some(error),
+                ..Default::default()
+            }
+        }
+    };
     let mut report = ReconcileReport {
         commits_scanned: commits.len(),
+        invalidated: revoked_proofs(registry, history.invalidated, &history.withdrawn),
         ..Default::default()
     };
-
-    for commit in commits {
+    let mut commit_tasks = BTreeMap::new();
+    for (id, commit) in history.deliveries {
+        commit_tasks.entry(id.clone()).or_insert(commit);
         let parsed = commit_message::parse(&commit.full_message);
-        if let (Some(id), Some(verdict)) = (
-            crate::commit_completion::task_id(&commit.full_message),
-            parsed.tags.get("gate_verdict"),
-        ) {
+        if let Some(verdict) = parsed.tags.get("gate_verdict") {
             if let Ok(verdict) = verdict.parse::<GateVerdict>() {
                 report.completion_verdicts.entry(id).or_insert(verdict);
             }
         }
     }
-
-    for (task_id, (sha, subject)) in &commit_tasks {
+    let mut registry = std::borrow::Cow::Borrowed(registry);
+    if !report.invalidated.is_empty() {
+        withdraw_deliveries(
+            registry.to_mut(),
+            &report.invalidated,
+            &super::helpers::now_iso_coordinator(),
+        );
+    }
+    let registry = registry.as_ref();
+    let tasks: BTreeMap<_, _> = registry.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+    for (task_id, commit) in &commit_tasks {
         let Some(task) = tasks.get(task_id.as_str()) else {
             // Task ID is in commit history but not in the current registry.
             // This is the cross-lot case: a prior PRD lot delivered the task
@@ -280,8 +274,8 @@ pub fn reconcile(registry: &TaskRegistry, commits: &[GitCommitInfo]) -> Reconcil
                 task_id: task_id.clone(),
                 previous_state: current_state.clone(),
                 new_state: WorkflowState::Merged.as_str().to_string(),
-                matched_commit_sha: sha.clone(),
-                matched_commit_subject: subject.clone(),
+                matched_commit_sha: commit.sha.clone(),
+                matched_commit_subject: commit.subject.clone(),
             });
         }
     }
@@ -330,7 +324,35 @@ pub(crate) fn reconcile_reference(
         return Ok(ReconcileReport::default());
     };
     let current = super::approval::delivery_view(root, registry, &tip.sha)?;
-    Ok(reconcile(&current, commits))
+    let report = reconcile(&current, commits);
+    if let Some(reason) = &report.verification_required {
+        return Err(MaccError::Validation(reason.clone()));
+    }
+    Ok(report)
+}
+
+/// A Git revert withdraws delivery credit, never an operator block or a live assignment.
+pub(crate) fn withdraw_deliveries(
+    registry: &mut TaskRegistry,
+    invalidated: &BTreeMap<String, String>,
+    now: &str,
+) -> bool {
+    let mut changed = false;
+    for id in invalidated.keys() {
+        changed |= registry.external_merged_task_ids.remove(id);
+        if let Some(task) = registry
+            .find_task_mut(id)
+            .filter(|task| task.is_merged() && !task.is_human_approval_gate())
+        {
+            task.set_workflow_state(WorkflowState::Todo);
+            task.touch_state_changed(now);
+            task.task_runtime.gate_verdict = None;
+            task.task_runtime.extra.remove("completion_commit_sha");
+            task.task_runtime.extra.remove("sync_publication_sha");
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Apply the reconciliation report to a mutable task registry.
@@ -340,6 +362,7 @@ pub(crate) fn reconcile_reference(
 /// `registry.external_merged_task_ids` so the dispatcher can satisfy
 /// cross-PRD dependency edges on later cycles without re-scanning git.
 pub fn apply_reconcile_report(registry: &mut TaskRegistry, report: &ReconcileReport, now: &str) {
+    withdraw_deliveries(registry, &report.invalidated, now);
     apply_deliveries(registry, report, now);
     registry.recompute_resource_locks(now);
 }
@@ -451,6 +474,7 @@ mod tests {
     fn make_commit(sha: &str, message: &str) -> GitCommitInfo {
         let subject = message.lines().next().unwrap_or("").to_string();
         GitCommitInfo {
+            parents: vec![],
             sha: sha.to_string(),
             subject,
             full_message: message.to_string(),

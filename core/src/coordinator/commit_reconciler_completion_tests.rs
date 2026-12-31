@@ -24,7 +24,7 @@ fn repo() -> tempfile::TempDir {
     git(root, &["init", "-q", "-b", "main"]);
     git(root, &["config", "user.name", "Test"]);
     git(root, &["config", "user.email", "test@example.invalid"]);
-    commit(root, "base.txt", "base", "chore: initial");
+    commit(root, "base.txt", "base", "Initialize repository");
     temp
 }
 fn commit(root: &Path, file: &str, body: &str, message: &str) {
@@ -40,6 +40,7 @@ fn checkpoint_ids_and_gate_tags_do_not_complete_local_or_external_tasks() {
         "feat: TASK-001 partial\n\n[macc:task TASK-001]\n[macc:result precondition_unmet]",
     ] {
         let commits = vec![GitCommitInfo {
+            parents: vec![],
             sha: "checkpoint".into(),
             subject: message.lines().next().unwrap().into(),
             full_message: message.into(),
@@ -152,6 +153,7 @@ fn an_integrated_dev_commit_cannot_complete_a_released_task_under_review() {
         .insert("decision_context".into(), json!({"phase":"dev"}));
     let msg = "feat: TASK-001 - implemented\n\n[macc:task TASK-001]\n[macc:phase dev]";
     let commit = GitCommitInfo {
+        parents: vec![],
         sha: "test".into(),
         subject: "implemented".into(),
         full_message: msg.into(),
@@ -508,3 +510,170 @@ fn each_authorized_branch_uses_the_previous_published_tree_as_its_base() {
 #[cfg(unix)]
 #[path = "commit_reconciler_concurrent_tests.rs"]
 mod concurrent;
+
+fn reference_report(root: &Path, tasks: &TaskRegistry) -> Result<ReconcileReport> {
+    let commits = read_commit_range(root, None, "main")?;
+    reconcile_reference(root, tasks, &commits)
+}
+
+#[test]
+fn revert_withdraws_older_proofs_and_a_reapply_restores_the_original_revision() {
+    let temp = repo();
+    let root = temp.path();
+    let mut tasks = registry();
+    let message = "feat: TASK-001 - change\n\n[macc:task TASK-001]";
+    commit(root, "first", "old", message);
+    commit(root, "second", "new", message);
+    let revision = git(root, &["rev-parse", "HEAD"]);
+    let report = reference_report(root, &tasks).unwrap();
+    apply_reconcile_report(&mut tasks, &report, "before");
+    assert!(tasks.tasks[0].is_merged());
+
+    git(root, &["revert", "--no-edit", "HEAD"]);
+    assert!(!root.join("second").exists());
+    let report = reference_report(root, &tasks).unwrap();
+    assert!(report.reconciled.is_empty());
+    assert_eq!(
+        report.invalidated["TASK-001"],
+        git(root, &["rev-parse", "HEAD"])
+    );
+    apply_reconcile_report(&mut tasks, &report, "after");
+    assert_eq!(tasks.tasks[0].state, "todo");
+    assert!(!tasks.tasks[0]
+        .task_runtime
+        .extra
+        .contains_key("completion_commit_sha"));
+    assert_eq!(
+        crate::git::latest_commit_with_task_trailer(root, "main", "TASK-001").unwrap(),
+        None
+    );
+
+    git(root, &["revert", "--no-edit", "HEAD"]);
+    let report = reference_report(root, &tasks).unwrap();
+    assert!(report.invalidated.is_empty());
+    assert_eq!(report.reconciled[0].matched_commit_sha, revision);
+    assert_eq!(
+        crate::git::latest_commit_with_task_trailer(root, "main", "TASK-001").unwrap(),
+        Some(revision)
+    );
+}
+
+#[test]
+fn a_new_delivery_after_revert_does_not_inherit_the_cancelled_verdict() {
+    let temp = repo();
+    let root = temp.path();
+    commit(
+        root,
+        "proof",
+        "old",
+        "feat: TASK-001 - old\n\n[macc:task TASK-001]\n[macc:gate_verdict accepted]",
+    );
+    let mut tasks = registry();
+    let original = reference_report(root, &tasks).unwrap();
+    apply_reconcile_report(&mut tasks, &original, "before");
+    assert!(tasks.tasks[0].task_runtime.gate_verdict.is_some());
+    git(root, &["revert", "--no-edit", "HEAD"]);
+    let report = reference_report(root, &registry()).unwrap();
+    assert!(report.completion_verdicts.is_empty());
+    assert!(report.reconciled.is_empty());
+    commit(
+        root,
+        "proof",
+        "fixed",
+        "feat: TASK-001 - replacement\n\n[macc:task TASK-001]",
+    );
+    let mut live = tasks.clone();
+    refresh_dependency_evidence(root, "main", &mut live).unwrap();
+    assert!(live.tasks[0].task_runtime.gate_verdict.is_none());
+    let report = reference_report(root, &tasks).unwrap();
+    apply_reconcile_report(&mut tasks, &report, "after");
+    assert!(tasks.tasks[0].task_runtime.gate_verdict.is_none());
+    assert_eq!(
+        report.reconciled[0].matched_commit_sha,
+        git(root, &["rev-parse", "HEAD"])
+    );
+    assert!(report.completion_verdicts.is_empty());
+}
+
+#[test]
+fn reverted_cross_prd_delivery_cannot_unlock_selection_or_auto_merge() {
+    use crate::coordinator::task_selector::{select_next_ready_task_typed, TaskSelectorConfig};
+    let temp = repo();
+    let root = temp.path();
+    let mut tasks = TaskRegistry::from_value(&json!({"tasks":[
+        {"id":"TASK-002","state":"todo","dependencies":["TASK-001"]}
+    ], "external_merged_task_ids":["OTHER"]}))
+    .unwrap();
+    commit(root, "first", "dep", "feat: TASK-001 - prerequisite");
+    let report = reference_report(root, &tasks).unwrap();
+    apply_reconcile_report(&mut tasks, &report, "before");
+    assert!(tasks.external_merged_task_ids.contains("TASK-001"));
+    git(root, &["revert", "--no-edit", "HEAD"]);
+    assert!(!discover_committed_task_ids(root, "main")
+        .unwrap()
+        .contains("TASK-001"));
+    let mut live = tasks.clone();
+    refresh_dependency_evidence(root, "main", &mut live).unwrap();
+    let cfg = TaskSelectorConfig {
+        default_tool: "tool".into(),
+        external_merged_ids: live.external_merged_task_ids.iter().cloned().collect(),
+        ..Default::default()
+    };
+    assert!(select_next_ready_task_typed(&live, &cfg).is_none());
+    git(root, &["switch", "-qc", "feature"]);
+    commit(root, "second", "dependent", "feat: TASK-002 - dependent");
+    git(root, &["switch", "-q", "main"]);
+    sync_unmerged_branches(&mut tasks, root, "main").unwrap();
+    assert!(!root.join("second").exists());
+    git(root, &["merge", "--ff-only", "feature"]);
+    let report = reference_report(root, &tasks).unwrap();
+    assert!(report.reconciled.is_empty());
+    apply_reconcile_report(&mut tasks, &report, "after");
+    assert_eq!(
+        tasks
+            .external_merged_task_ids
+            .into_iter()
+            .collect::<Vec<_>>(),
+        ["OTHER"]
+    );
+}
+
+#[test]
+fn reverting_a_merge_only_withdraws_deliveries_outside_its_mainline() {
+    let temp = repo();
+    let root = temp.path();
+    commit(root, "kept", "base", "feat: TASK-001 - retained");
+    git(root, &["switch", "-qc", "feature"]);
+    commit(root, "removed", "feature", "feat: TASK-002 - feature");
+    git(root, &["switch", "-q", "main"]);
+    git(
+        root,
+        &["merge", "--no-ff", "-m", "Merge feature", "feature"],
+    );
+    git(root, &["revert", "--no-edit", "-m", "1", "HEAD"]);
+    assert_eq!(
+        discover_committed_task_ids(root, "main").unwrap(),
+        HashSet::from(["TASK-001".to_owned()])
+    );
+    git(root, &["revert", "--no-edit", "HEAD"]);
+    assert_eq!(discover_committed_task_ids(root, "main").unwrap().len(), 2);
+}
+
+#[test]
+fn uncertain_revert_requires_verification_instead_of_granting_delivery() {
+    let temp = repo();
+    let root = temp.path();
+    commit(root, "file", "before", "feat: TASK-001 - change");
+    commit(
+        root,
+        "file",
+        "after",
+        "Revert \"feat: TASK-001 - change\"\n\nThis reverts commit abcdef0.",
+    );
+    let err = reference_report(root, &registry()).unwrap_err().to_string();
+    assert!(
+        err.contains("verification required") && err.contains("git show"),
+        "{err}"
+    );
+    assert!(discover_committed_task_ids(root, "main").is_err());
+}

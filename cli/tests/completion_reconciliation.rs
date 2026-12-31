@@ -632,3 +632,69 @@ fn moving_the_local_branch_after_discovery_invalidates_the_pending_write() {
     assert_eq!(registry.tasks.len(), 2);
     assert!(registry.tasks.iter().all(|task| task.state == "todo"));
 }
+
+#[test]
+fn sync_withdraws_and_restores_cross_prd_evidence_across_restarts() {
+    // FIX-002 was delivered on main in an earlier PRD. FIX-001 depends on it.
+    let temp = repo_with_shadowing_tag();
+    let root = temp.path();
+    std::fs::write(
+        root.join("prd.json"),
+        r#"{"tasks":[
+        {"id":"FIX-001","title":"Dependent","priority":"1","dependencies":["FIX-002"]}
+    ]}"#,
+    )
+    .unwrap();
+    let command = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_macc"))
+            .current_dir(root)
+            .arg("coordinator")
+            .args(args)
+            .env("MACC_INTERNAL_INVOCATION", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let ready = || {
+        command(&[
+            "select-ready-task",
+            "--default-tool",
+            "test-tool",
+            "--enabled-tools-json",
+            r#"["test-tool"]"#,
+            "--default-base-branch",
+            "main",
+            "--max-parallel",
+            "2",
+        ])
+        .contains("FIX-001")
+    };
+    let paths = ProjectPaths::from_root(root);
+    let db = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+    let recorded = || {
+        db.load_snapshot()
+            .unwrap()
+            .registry
+            .external_merged_task_ids
+            .contains("FIX-002")
+    };
+
+    git(root, &["revert", "--no-edit", "HEAD"]);
+    command(&["sync"]);
+    assert!(!recorded());
+    assert!(!ready());
+    git(root, &["revert", "--no-edit", "HEAD"]);
+    command(&["sync"]);
+    assert!(recorded());
+    assert!(ready());
+    git(root, &["revert", "--no-edit", "HEAD"]);
+    assert!(!ready(), "a stale external ID cannot authorize dispatch");
+    command(&["sync"]);
+    assert!(!recorded());
+    assert!(!ready());
+}

@@ -44,7 +44,22 @@ pub(super) fn check_publication<'a>(
     ids: impl IntoIterator<Item = &'a str>,
     review_skipped_at_limit: bool,
 ) -> Result<()> {
-    let current = super::approval::delivery_view(root, registry, base_sha)?;
+    let mut current = super::approval::delivery_view(root, registry, base_sha)?;
+    if registry
+        .tasks
+        .iter()
+        .any(|task| !task.dependencies.is_empty())
+    {
+        let history = crate::commit_completion::history::DeliveryIndex::at(root, base_sha)?;
+        let revoked = super::commit_reconciler::revoked_at(&current, &history);
+        if !revoked.is_empty() {
+            super::commit_reconciler::withdraw_deliveries(
+                current.to_mut(),
+                &revoked,
+                &super::helpers::now_iso_coordinator(),
+            );
+        }
+    }
     let satisfied = super::task_selector::effective_dependency_ids(
         &current,
         current.external_merged_task_ids.iter(),

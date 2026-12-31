@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output};
 
 mod evidence;
+pub(crate) mod history;
 pub use evidence::worktree_content_tree;
 pub(crate) use evidence::{worktree_index_tree, EvidenceIndex};
 mod task_changes;
@@ -695,34 +696,8 @@ pub(crate) fn latest_commit_with_task_trailer_at(
     sha: &str,
     task_id: &str,
 ) -> Result<Option<String>> {
-    let grep = format!("--grep=\\[macc:task {}\\]", regex_escape(task_id));
-    let output = run_git_output(
-        repo,
-        &["log", "-1", "--format=%H", &grep, sha, "--"],
-        "find latest commit for task trailer",
-    )?;
-    if !output.status.success() {
-        return Err(MaccError::Git {
-            operation: "log".to_string(),
-            message: format!(
-                "Failed to read commits for task {task_id} on {sha}: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        });
-    }
-    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok((!sha.is_empty()).then_some(sha))
-}
-
-fn regex_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        if "\\.^$|?*+()[]{}".contains(ch) {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
+    let index = crate::commit_completion::history::DeliveryIndex::at(repo, sha)?;
+    Ok(index.trailers.get(task_id).cloned())
 }
 
 pub fn commits_containing_pattern(
