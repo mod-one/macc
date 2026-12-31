@@ -4,7 +4,7 @@ use crate::{
     config::{CanonicalConfig, CoordinatorConfigResolved},
     coordinator::{
         decisions::{self as dm, Plan},
-        model::{Task, TaskRegistry},
+        model::TaskRegistry,
     },
     ProjectPaths, Result,
 };
@@ -347,55 +347,13 @@ fn update_parked(progress: &mut Progress, index: usize, plan: &Plan) -> Result<(
     let definitions: crate::coordinator::model::PrdInput =
         serde_json::from_value(plan.graph.clone()).map_err(|e| invalid(e.to_string()))?;
     for definition in definitions.tasks {
-        let index = if let Some(index) = registry
-            .tasks
-            .iter()
-            .position(|task| task.id == definition.id)
-        {
-            index
+        if let Some(task) = registry.find_task_mut(&definition.id) {
+            if !task.manual_review_held() {
+                *task = definition.project(Some(task));
+            }
         } else {
-            registry.tasks.push(Task {
-                id: definition.id.clone(),
-                state: "todo".into(),
-                ..Default::default()
-            });
-            registry.tasks.len() - 1
-        };
-        let task = &mut registry.tasks[index];
-        // Only contract fields change. Retained work, errors, gate observations
-        // and phase history stay intact until the native resume controller acts.
-        task.title = definition.title;
-        task.priority = definition.priority;
-        task.category = definition.category;
-        task.scope = definition.scope;
-        task.base_branch = definition.base_branch;
-        task.coordinator_tool = definition.coordinator_tool;
-        task.dependencies = definition.dependencies;
-        task.exclusive_resources = definition.exclusive_resources;
-        task.retained_resources = definition.retained_resources;
-        if let Some(mut block) = definition.blocked_on_external {
-            block.source = crate::coordinator::model::ExternalBlockSource::Prd;
-            task.blocked_on_external = Some(block);
-        } else if !task.blocked_on_external.as_ref().is_some_and(|block| {
-            block.source == crate::coordinator::model::ExternalBlockSource::Operator
-        }) {
-            task.blocked_on_external = None;
+            registry.tasks.push(definition.project(None));
         }
-        task.gate = definition.gate;
-        task.extra.retain(|key, _| {
-            !matches!(
-                key.as_str(),
-                "description"
-                    | "objective"
-                    | "result"
-                    | "steps"
-                    | "notes"
-                    | "decision_disposition"
-                    | "replacement_task_id"
-                    | "decision_refs"
-            )
-        });
-        task.extra.extend(definition.extra);
     }
     registry
         .extra

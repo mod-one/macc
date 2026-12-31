@@ -429,49 +429,20 @@ pub fn sync_registry_from_prd_native(
     let prd: PrdInput = serde_json::from_str(&raw_prd).map_err(|e| {
         MaccError::Validation(format!("Failed to parse PRD {}: {}", prd_file.display(), e))
     })?;
-    let mut by_id: HashMap<String, Task> = registry
-        .tasks
-        .iter()
-        .cloned()
-        .map(|task| (task.id.clone(), task))
-        .collect();
+    let mut by_id: HashMap<_, _> = stored.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
 
-    let mut merged = Vec::new();
+    let mut merged = Vec::with_capacity(prd.tasks.len());
     for prd_task in prd.tasks {
-        let id = prd_task.id.clone();
-        if id.is_empty() {
+        if prd_task.id.is_empty() {
             continue;
         }
-        let before = by_id.remove(&id);
-        if let Some(held) = before.as_ref().filter(|task| task.manual_review_held()) {
+        let before = by_id.remove(prd_task.id.as_str());
+        if let Some(held) = before.filter(|task| task.manual_review_held()) {
             // Synchronize the latest contract only after the retained work is released.
             merged.push(held.clone());
             continue;
         }
-        let mut task = before.clone().unwrap_or_else(|| Task {
-            id: id.clone(),
-            state: "todo".to_string(),
-            ..Task::default()
-        });
-        task.id = id;
-        task.title = prd_task.title.clone();
-        task.priority = prd_task.priority.clone();
-        task.category = prd_task.category.clone();
-        task.scope = prd_task.scope.clone();
-        task.base_branch = prd_task.base_branch.clone();
-        task.coordinator_tool = prd_task.coordinator_tool.clone();
-        task.dependencies = prd_task.dependencies.clone();
-        task.exclusive_resources = prd_task.exclusive_resources.clone();
-        task.retained_resources = prd_task.retained_resources.clone();
-        if let Some(mut block) = prd_task.blocked_on_external.clone() {
-            block.source = crate::coordinator::model::ExternalBlockSource::Prd;
-            task.blocked_on_external = Some(block);
-        } else if !task.blocked_on_external.as_ref().is_some_and(|block| {
-            block.source == crate::coordinator::model::ExternalBlockSource::Operator
-        }) {
-            task.blocked_on_external = None;
-        }
-        task.gate = prd_task.gate.clone();
+        let mut task = prd_task.project(before);
         if let Some(gate) = task.gate.as_ref() {
             let problems = gate.validate_human_approval(&task.id, &task.dependencies);
             if !problems.is_empty() {
@@ -494,41 +465,10 @@ pub fn sync_registry_from_prd_native(
                 runtime.last_error_message = None;
             }
         }
-        task.extra.retain(|key, _| {
-            !matches!(
-                key.as_str(),
-                "description"
-                    | "objective"
-                    | "result"
-                    | "steps"
-                    | "notes"
-                    | "category"
-                    | "dependencies"
-                    | "base_branch"
-                    | "coordinator_tool"
-                    | "scope"
-                    | "blocked_on_external"
-                    | "gate"
-            )
-        });
-        for (key, value) in prd_task.extra {
-            task.extra.insert(key, value);
-        }
-        let has_external_block = task.blocked_on_external.is_some();
         let runtime = task.ensure_runtime();
-        if runtime.status.is_none() {
-            runtime.status = Some("idle".to_string());
-        }
-        if runtime.merge_result_pending.is_none() {
-            runtime.merge_result_pending = Some(false);
-        }
-        if runtime.merge_result_file.is_none() {
-            runtime.merge_result_file = None;
-        }
-        if !has_external_block {
-            runtime.external_block_resolution = None;
-        }
-        if before.as_ref() != Some(&task) {
+        runtime.status.get_or_insert_with(|| "idle".into());
+        runtime.merge_result_pending.get_or_insert(false);
+        if before != Some(&task) {
             task.updated_at = Some(now_iso_coordinator());
         }
         merged.push(task);
@@ -539,7 +479,7 @@ pub fn sync_registry_from_prd_native(
         stored
             .tasks
             .iter()
-            .filter(|t| t.manual_review_held() && by_id.contains_key(&t.id))
+            .filter(|t| t.manual_review_held() && by_id.contains_key(t.id.as_str()))
             .cloned(),
     );
     let tasks_changed = registry.tasks != merged;
@@ -2899,6 +2839,80 @@ mod tests {
         )
         .expect("create worktree");
         created.pop().expect("one worktree created").path
+    }
+
+    #[test]
+    fn prd_sync_replaces_the_contract_while_preserving_retained_work() {
+        use crate::coordinator::state::{
+            coordinator_state_registry_load, coordinator_state_registry_save,
+        };
+        let repo = make_test_repo();
+        let prd = repo.join("prd.json");
+        let load = || {
+            let value = coordinator_state_registry_load(&repo, &BTreeMap::new()).unwrap();
+            TaskRegistry::from_value(&value).unwrap().tasks.remove(0)
+        };
+        let sync = |definition: serde_json::Value| {
+            fs::write(&prd, json!({"tasks":[definition]}).to_string()).unwrap();
+            sync_registry_from_prd_native(&repo, &prd, None).unwrap();
+            load()
+        };
+        let minimal = json!({"id":"TASK-1","title":"Work"});
+        let mut retained = sync(minimal.clone());
+        retained.state = "blocked".into();
+        retained.tool = Some("worker-tool".into());
+        retained.assignee = Some(json!("worker-01"));
+        retained.worktree = Some(
+            serde_json::from_value(json!({
+                "worktree_path":"worker-01","branch":"task/one","last_commit":"abc",
+                "session_id":"session-1","custom":"worker metadata"
+            }))
+            .unwrap(),
+        );
+        retained.review =
+            Some(serde_json::from_value(json!({"reason":"Changes requested"})).unwrap());
+        let rt = retained.ensure_runtime();
+        rt.claim_id = Some("claim-1".into());
+        rt.attempt = Some(3);
+        rt.retries = Some(2);
+        rt.review_cycles = Some(1);
+        rt.current_phase = Some("fix".into());
+        rt.extra.insert("custom".into(), json!({"checkpoint":1}));
+        coordinator_state_registry_save(&repo, &BTreeMap::new(), &json!({"tasks":[retained]}))
+            .unwrap();
+        let before = load();
+
+        let mut contract = json!({
+            "id":"TASK-1","title":"Work","description":"text","steps":["first"],
+            "acceptance_criteria":["criterion"],"change_scope":{"write":["src/**"]},
+            "tests":["unit"],"custom":{"obsolete":1},"scope":"library",
+            "exclusive_resources":["build"]
+        });
+        let added = sync(contract.clone());
+        assert_eq!(added.extra["custom"], json!({"obsolete":1}));
+        assert_eq!(added.extra["tests"], json!(["unit"]));
+        assert_eq!(added.scope.as_deref(), Some("library"));
+        contract["custom"] = json!({"updated":2});
+        contract["tests"] = json!(["integration"]);
+        contract["scope"] = json!("service");
+        let changed = sync(contract);
+        assert_eq!(changed.extra["custom"], json!({"updated":2}));
+        assert_eq!(changed.extra["tests"], json!(["integration"]));
+        assert_eq!(changed.scope.as_deref(), Some("service"));
+
+        let removed = sync(minimal.clone());
+        assert!(removed.extra.is_empty(), "{:?}", removed.extra);
+        assert!(removed.scope.is_none() && removed.exclusive_resources.is_empty());
+        for task in [&added, &changed, &removed] {
+            assert_eq!(task.state, "blocked");
+            assert_eq!(task.tool, before.tool);
+            assert_eq!(task.assignee, before.assignee);
+            assert_eq!(task.worktree, before.worktree);
+            assert_eq!(task.review, before.review);
+            assert_eq!(task.task_runtime, before.task_runtime);
+        }
+        assert_eq!(sync(minimal), removed);
+        fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]

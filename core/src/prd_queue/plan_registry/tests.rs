@@ -215,6 +215,15 @@ fn projection_updates_retained_definitions_and_queue_without_clearing_runtime() 
     let (temp, mut store, plan, _) = fixture();
     let root = temp.path();
     let active = dm::registry(root).unwrap();
+    let mut progress = load(root).unwrap();
+    let task = &mut progress.continuity.parked.get_mut(&0).unwrap().tasks[0];
+    task.extra
+        .insert("change_scope".into(), json!({"write":["old"]}));
+    task.extra.insert("custom".into(), json!({"old":1}));
+    task.task_runtime
+        .extra
+        .insert("custom".into(), json!({"checkpoint":2}));
+    save(root, &progress).unwrap();
     let previous = load(root).unwrap().continuity.parked.remove(&0).unwrap();
     let mut proposed = patch(&plan);
     proposed.operations.push(Operation::AddTask { task: json!({"id":"DEFERRED", "title":"Run supported-environment checks", "dependencies":["T"]}) });
@@ -237,6 +246,11 @@ fn projection_updates_retained_definitions_and_queue_without_clearing_runtime() 
     assert_eq!(
         registry.tasks[0].title.as_deref(),
         Some("Reconciled retained contract")
+    );
+    assert!(registry.tasks[0].extra.is_empty());
+    assert_eq!(
+        registry.tasks[0].task_runtime.extra["custom"],
+        json!({"checkpoint":2})
     );
     assert_eq!(registry.tasks[0].state, "blocked");
     assert_eq!(

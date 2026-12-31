@@ -778,6 +778,75 @@ pub struct PrdTaskInput {
     pub extra: BTreeMap<String, Value>,
 }
 
+impl PrdTaskInput {
+    /// Build a fresh contract. Only the coordinator owns execution fields,
+    /// including extensions nested in the runtime, worktree and review.
+    pub(crate) fn project(self, previous: Option<&Task>) -> Task {
+        let mut extra = self.extra;
+        // Both models flatten extensions. A PRD must never serialize a second
+        // copy of a registry field or supply execution state for a new task.
+        extra.retain(|key, _| {
+            !matches!(
+                key.as_str(),
+                "state"
+                    | "tool"
+                    | "assignee"
+                    | "claimed_at"
+                    | "pr_url"
+                    | "review"
+                    | "worktree"
+                    | "task_runtime"
+                    | "state_changed_at"
+                    | "updated_at"
+            )
+        });
+        let blocked_on_external = self
+            .blocked_on_external
+            .map(|mut block| {
+                block.source = ExternalBlockSource::Prd;
+                block
+            })
+            .or_else(|| {
+                previous?
+                    .blocked_on_external
+                    .as_ref()
+                    .filter(|block| block.source == ExternalBlockSource::Operator)
+                    .cloned()
+            });
+        let mut task_runtime = previous.map(|t| t.task_runtime.clone()).unwrap_or_default();
+        if blocked_on_external.is_none() {
+            task_runtime.external_block_resolution = None;
+        }
+        Task {
+            id: self.id,
+            title: self.title,
+            priority: self.priority,
+            category: self.category,
+            scope: self.scope,
+            base_branch: self.base_branch,
+            coordinator_tool: self.coordinator_tool,
+            dependencies: self.dependencies,
+            exclusive_resources: self.exclusive_resources,
+            retained_resources: self.retained_resources,
+            blocked_on_external,
+            gate: self.gate,
+            extra,
+            state: previous
+                .map(|t| t.state.clone())
+                .unwrap_or_else(default_todo_state),
+            tool: previous.and_then(|t| t.tool.clone()),
+            assignee: previous.and_then(|t| t.assignee.clone()),
+            claimed_at: previous.and_then(|t| t.claimed_at.clone()),
+            pr_url: previous.and_then(|t| t.pr_url.clone()),
+            review: previous.and_then(|t| t.review.clone()),
+            worktree: previous.and_then(|t| t.worktree.clone()),
+            task_runtime,
+            state_changed_at: previous.and_then(|t| t.state_changed_at.clone()),
+            updated_at: previous.and_then(|t| t.updated_at.clone()),
+        }
+    }
+}
+
 fn default_todo_state() -> String {
     "todo".to_string()
 }
@@ -1495,6 +1564,26 @@ mod tests {
         let r = make_registry_with_task("in_progress", "/wt/worker-02");
         // worker-01 has no task references — orphaned, safe to reuse.
         assert!(r.can_reuse_worktree_slot("/wt/worker-01"));
+    }
+
+    #[test]
+    fn prd_extensions_cannot_supply_or_shadow_execution_fields() {
+        let input: PrdTaskInput = serde_json::from_value(json!({
+            "id":"A", "state":"merged", "tool":"foreign", "review":{},
+            "assignee":"other", "worktree":{"branch":"other"}, "task_runtime":{"retries":9},
+            "claimed_at":"old", "pr_url":"other", "state_changed_at":"old", "updated_at":"old",
+            "extension":true
+        }))
+        .unwrap();
+        let task = input.project(None);
+        assert_eq!(
+            serde_json::to_value(&task).unwrap(),
+            json!({"id":"A","state":"todo","extension":true})
+        );
+        assert_eq!(
+            serde_json::from_str::<Task>(&serde_json::to_string(&task).unwrap()).unwrap(),
+            task
+        );
     }
 
     #[test]
