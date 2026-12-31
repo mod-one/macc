@@ -193,3 +193,107 @@ fn published_wip_is_not_delivery_after_sync_startup_or_state_clear() {
         .unwrap()
         .is_merged());
 }
+
+#[test]
+fn dual_write_sync_preserves_operator_and_worker_state_across_restarts() {
+    use macc_core::coordinator::engine::sync_storage_with_startup_reconcile;
+    use macc_core::coordinator::model::TaskWorktree;
+    use macc_core::coordinator_storage::CoordinatorStorageMode;
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let paths = ProjectPaths::from_root(root);
+    let storage = CoordinatorStoragePaths::from_project_paths(&paths);
+    fs::create_dir(root.join(".macc")).unwrap();
+    fs::write(&paths.config_path, "tools:\n  enabled: []\nautomation:\n  coordinator:\n    storage_mode: dual-write\n    reference_branch: main\n    prd_files: [prd.json]\n").unwrap();
+    fs::write(
+        root.join("prd.json"),
+        r#"{"tasks":[
+        {"id":"A","title":"Blocked","priority":"1"},
+        {"id":"B","title":"Assigned","priority":"1","exclusive_resources":["build"]}
+    ]}"#,
+    )
+    .unwrap();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["add", "prd.json"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    );
+
+    let coordinator = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_macc"))
+            .current_dir(root)
+            .arg("coordinator")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    coordinator(&["sync"]);
+    let db = SqliteStorage::new(storage.clone());
+    let mut snapshot = db.load_snapshot().unwrap();
+    let stale = serde_json::to_vec(&snapshot.registry).unwrap();
+    let b = snapshot.registry.find_task_mut("B").unwrap();
+    b.state = "in_progress".into();
+    b.assignee = Some("worker-02".into());
+    b.worktree = Some(TaskWorktree {
+        worktree_path: Some("worker-02".into()),
+        branch: Some("task/b".into()),
+        ..Default::default()
+    });
+    b.task_runtime.claim_id = Some("claim-B".into());
+    b.task_runtime.attempt = Some(3);
+    b.task_runtime.retries = Some(2);
+    b.task_runtime.status = Some("running".into());
+    b.task_runtime.pid = Some(std::process::id().into());
+    snapshot
+        .registry
+        .recompute_resource_locks("2026-01-01T00:00:00Z");
+    db.save_snapshot(&snapshot).unwrap();
+    coordinator(&[
+        "block-task",
+        "--task",
+        "A",
+        "--reason",
+        "pending approval",
+        "--clears-when",
+        "approved",
+    ]);
+    let baseline = db.load_registry().unwrap();
+    assert_eq!(baseline.find_task("A").unwrap().state, "blocked");
+    assert_eq!(baseline.resource_locks["build"].claim_id, "claim-B");
+    assert!(!storage.registry_json_path.exists());
+
+    // Each sync runs in a new process. Restore a stale mirror before the
+    // second process, then exercise the coordinator's own startup path.
+    for restart in [false, true] {
+        if restart {
+            fs::create_dir_all(storage.registry_json_path.parent().unwrap()).unwrap();
+            fs::write(&storage.registry_json_path, &stale).unwrap();
+        }
+        coordinator(&["sync"]);
+        sync_storage_with_startup_reconcile(&paths, CoordinatorStorageMode::DualWrite, false, None)
+            .unwrap();
+        let live = SqliteStorage::read_only(storage.clone())
+            .load_registry()
+            .unwrap();
+        for id in ["A", "B"] {
+            assert_eq!(live.find_task(id), baseline.find_task(id));
+        }
+        assert_eq!(live.resource_locks, baseline.resource_locks);
+    }
+}

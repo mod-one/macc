@@ -1905,14 +1905,8 @@ pub fn coordinator_sync<E: crate::engine::Engine + ?Sized>(
     let prd_file =
         crate::prd_queue::active_path(&paths.root, coordinator_cfg, env_cfg.prd.as_deref())?;
     let storage_mode = coordinator_engine::resolve_storage_mode(env_cfg, coordinator_cfg)?;
-    match storage_mode {
-        CoordinatorStorageMode::Sqlite => {
-            crate::coordinator_storage::coordinator_storage_bootstrap_sqlite_from_json(paths)?;
-        }
-        CoordinatorStorageMode::DualWrite => {
-            engine.coordinator_storage_import_json_to_sqlite(paths)?
-        }
-        CoordinatorStorageMode::Json => {}
+    if storage_mode != CoordinatorStorageMode::Json {
+        crate::coordinator_storage::coordinator_storage_bootstrap_sqlite_from_json(paths)?;
     }
     // Finalize a published range before importing PRD changes or inferring
     // deliveries from history, both of which may change the expected revisions.

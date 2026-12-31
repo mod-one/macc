@@ -159,9 +159,9 @@ fn preserve_deliveries(root: &Path, config: &CoordinatorConfig) -> Result<()> {
         let mut snapshot = store.load_snapshot()?;
         snapshot.registry = current;
         store.save_snapshot(&snapshot)?;
-        // Manual Sync imports the compatibility snapshot before PRD import.
-        // Keep its baseline aligned so earlier approvals/dependencies survive.
-        JsonStorage::new(paths).save_snapshot(&snapshot)?;
+        if config.json_compat.unwrap_or(false) {
+            JsonStorage::new(paths).save_snapshot(&snapshot)?;
+        }
     }
     Ok(())
 }

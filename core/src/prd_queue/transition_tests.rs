@@ -327,6 +327,7 @@ fn sqlite_transition_preserves_approved_dependency_in_the_sync_compatibility_sna
     let (tmp, mut cfg) = fixture();
     let root = tmp.path();
     cfg.storage_mode = Some("sqlite".into());
+    cfg.json_compat = Some(true);
     let approved =
         json!({"tasks":[{"id":"OLD","state":"approved","gate":{"kind":"human_approval"}}]});
     std::fs::write(
@@ -339,7 +340,7 @@ fn sqlite_transition_preserves_approved_dependency_in_the_sync_compatibility_sna
     cfg.prd_files = vec!["new.json".into()];
     reconcile(root, &cfg).unwrap();
     let paths = crate::ProjectPaths::from_root(root);
-    crate::coordinator_storage::coordinator_storage_import_json_to_sqlite(&paths).unwrap();
+    crate::coordinator_storage::coordinator_storage_verify_parity(&paths).unwrap();
     let snapshot = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths))
         .load_snapshot()
         .unwrap();

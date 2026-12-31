@@ -405,11 +405,11 @@ replacing its registry. The Web frontend has no new queue editor in this release
 | `cutover-gate` | Evaluate the cutover gate condition |
 | `sessions` | Manage session resumption state |
 | `validate-transition` | Validate a workflow state transition |
-| `storage-import` | Import storage snapshot |
+| `storage-import` | Initialize an empty SQLite registry from an existing JSON snapshot |
 | `storage-export` | Export storage snapshot |
 | `events-export` | Export coordinator events |
 | `storage-verify` | Verify storage consistency |
-| `storage-sync` | Sync SQLite ↔ JSON storage |
+| `storage-sync` | Select import, export or parity verification |
 | `select-ready-task` | Select the next ready task to dispatch |
 | `state-apply-transition` | Apply a workflow state transition |
 | `state-set-runtime` | Set runtime metadata for a task |
@@ -684,15 +684,17 @@ The web server binds to `127.0.0.1` by default. Use `macc web --daemon` to run i
 
 ### Storage backends
 
-The coordinator uses SQLite as its primary storage (`.macc/automation/task/coordinator.sqlite`) with optional JSON mirror:
+The coordinator stores its registry in `.macc/state/coordinator.sqlite` by default.
 
 | Mode | Description |
 |---|---|
 | `json` | Legacy JSON-only storage |
-| `dual-write` | Write to both SQLite and JSON simultaneously |
-| `sqlite` | SQLite primary; JSON mirror on a debounced schedule |
+| `dual-write` | SQLite owns the registry. Enable `json_compat` to refresh the JSON mirror during sync. |
+| `sqlite` | SQLite primary with optional JSON mirroring |
 
 Override with `--storage-mode <mode>`.
+
+In both SQLite-backed modes, startup and `sync` can seed a fresh registry from an existing `.macc/automation/task/task_registry.json`. Once initialized, SQLite remains authoritative even if the mirror disappears or changes. An intentionally empty registry also counts as initialized. `macc coordinator storage-import` follows the same restriction. Use `macc coordinator storage-verify` to compare snapshots and `macc coordinator storage-export` to refresh JSON from SQLite.
 
 ### Pause file
 

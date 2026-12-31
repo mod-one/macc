@@ -421,15 +421,8 @@ impl JsonStorage {
         let _guard = lock_json_registry(&self.paths.registry_json_path)?;
         write_json_atomic(&self.paths.registry_json_path, registry)
     }
-}
 
-impl CoordinatorStorage for JsonStorage {
-    fn load_snapshot(&self) -> Result<CoordinatorSnapshot> {
-        let registry = read_registry_or_default(
-            &self.paths.registry_json_path,
-            "read coordinator registry json",
-        )?;
-
+    fn load_with_registry(&self, registry: TaskRegistry) -> Result<CoordinatorSnapshot> {
         let mut events = Vec::new();
         if self.paths.events_jsonl_path.exists() {
             let raw =
@@ -463,6 +456,17 @@ impl CoordinatorStorage for JsonStorage {
             events,
             cursor,
         })
+    }
+}
+
+impl CoordinatorStorage for JsonStorage {
+    fn load_snapshot(&self) -> Result<CoordinatorSnapshot> {
+        let registry = read_registry_or_default(
+            &self.paths.registry_json_path,
+            "read coordinator registry json",
+        )?;
+
+        self.load_with_registry(registry)
     }
 
     fn save_snapshot(&self, snapshot: &CoordinatorSnapshot) -> Result<()> {
@@ -568,17 +572,38 @@ impl SqliteStorage {
     pub fn has_snapshot_data(&self) -> Result<bool> {
         let conn = self.open()?;
         self.init_schema(&conn)?;
-        let registry_meta_exists: i64 = conn
-            .query_row(
-                "SELECT COUNT(1) FROM metadata WHERE key='registry_json'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql_err)?;
-        let task_count: i64 = conn
-            .query_row("SELECT COUNT(1) FROM tasks", [], |row| row.get(0))
-            .map_err(sql_err)?;
-        Ok(registry_meta_exists > 0 || task_count > 0)
+        Self::has_snapshot_data_in(&conn)
+    }
+
+    // Protect every table replaced by a snapshot, even an intentionally empty
+    // registry. Append-only events can already include the current run's start.
+    fn has_snapshot_data_in(conn: &Connection) -> Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata WHERE key='registry_json')
+                 OR EXISTS(SELECT 1 FROM tasks)
+                 OR EXISTS(SELECT 1 FROM task_runtime)
+                 OR EXISTS(SELECT 1 FROM resource_locks)
+                 OR EXISTS(SELECT 1 FROM jobs)
+                 OR EXISTS(SELECT 1 FROM cursors)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)
+    }
+
+    fn initialize_snapshot(&self, snapshot: &CoordinatorSnapshot) -> Result<bool> {
+        let mut conn = self.open()?;
+        self.init_schema(&conn)?;
+        // Another process may have initialized SQLite while we read JSON.
+        let tx = write_transaction(&mut conn)?;
+        if Self::has_snapshot_data_in(&tx)? {
+            return Ok(false);
+        }
+        let now = now_iso_string();
+        self.write_registry_rows(&tx, &snapshot.registry, &now)?;
+        self.write_snapshot_history(&tx, snapshot, &now)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(true)
     }
 
     pub fn append_event(&self, event: &Value) -> Result<bool> {
@@ -2697,45 +2722,53 @@ pub fn sync_coordinator_storage(
     mode: CoordinatorStorageMode,
     phase: CoordinatorStoragePhase,
 ) -> Result<()> {
-    // Backward-compatible entry point. New code should call explicit transfer APIs.
-    match (mode, phase) {
-        (CoordinatorStorageMode::Json, _) => Ok(()),
-        (CoordinatorStorageMode::DualWrite, _) => {
-            coordinator_storage_import_json_to_sqlite(project_paths)
-        }
-        (CoordinatorStorageMode::Sqlite, CoordinatorStoragePhase::Pre) => {
-            let imported = coordinator_storage_bootstrap_sqlite_from_json(project_paths)?;
-            if !imported {
-                coordinator_storage_export_sqlite_to_json(project_paths)?;
-            }
-            Ok(())
-        }
-        (CoordinatorStorageMode::Sqlite, CoordinatorStoragePhase::Post) => {
-            coordinator_storage_export_sqlite_to_json(project_paths)
-        }
+    if mode == CoordinatorStorageMode::Json {
+        return Ok(());
     }
+    // Older dual-write callers may first enter here at Post. Seed only
+    // virgin storage, then keep transfers strictly SQLite -> JSON.
+    if (phase == CoordinatorStoragePhase::Pre || mode == CoordinatorStorageMode::DualWrite)
+        && coordinator_storage_bootstrap_sqlite_from_json(project_paths)?
+    {
+        return Ok(());
+    }
+    coordinator_storage_export_sqlite_to_json(project_paths)
 }
 
+/// SQLite owns the registry in both SQLite-backed modes. Only a legacy
+/// registry present at initialization can seed it. Never read a stale mirror
+/// once SQLite has state, even if the mirror is newer or malformed.
 pub fn coordinator_storage_bootstrap_sqlite_from_json(
     project_paths: &ProjectPaths,
 ) -> Result<bool> {
     let paths = CoordinatorStoragePaths::from_project_paths(project_paths);
-    let json_store = JsonStorage::new(paths.clone());
-    let sqlite_store = SqliteStorage::new(paths);
-    if sqlite_store.has_snapshot_data()? {
+    let sqlite = SqliteStorage::new(paths.clone());
+    if sqlite.has_snapshot_data()? {
         return Ok(false);
     }
-    let json_snapshot = json_store.load_snapshot()?;
-    sqlite_store.save_snapshot(&json_snapshot)?;
-    Ok(true)
+    let path = &paths.registry_json_path;
+    if !path.try_exists().map_err(|source| MaccError::Io {
+        path: path.display().to_string(),
+        action: "check legacy coordinator registry".into(),
+        source,
+    })? {
+        return Ok(false);
+    }
+    // Same lock order as export. An absent file must never turn into the
+    // synthetic empty registry used by ordinary JSON reads.
+    let _guard = lock_json_registry(path)?;
+    let registry = read_registry(path, "import legacy coordinator registry")?;
+    let snapshot = JsonStorage::new(paths).load_with_registry(registry)?;
+    sqlite.initialize_snapshot(&snapshot)
 }
 
 pub fn coordinator_storage_import_json_to_sqlite(project_paths: &ProjectPaths) -> Result<()> {
-    let paths = CoordinatorStoragePaths::from_project_paths(project_paths);
-    let json_store = JsonStorage::new(paths.clone());
-    let sqlite_store = SqliteStorage::new(paths);
-    let json_snapshot = json_store.load_snapshot()?;
-    sqlite_store.save_snapshot(&json_snapshot)
+    if coordinator_storage_bootstrap_sqlite_from_json(project_paths)? {
+        return Ok(());
+    }
+    Err(MaccError::Validation(
+        "Storage import requires an existing JSON registry and uninitialized SQLite storage. No data replaced. Use 'macc coordinator storage-verify' to compare or 'macc coordinator storage-export' to refresh the mirror.".into(),
+    ))
 }
 
 pub fn coordinator_storage_export_sqlite_to_json(project_paths: &ProjectPaths) -> Result<()> {
@@ -2891,6 +2924,10 @@ fn read_registry_or_default(path: &Path, action: &str) -> Result<TaskRegistry> {
     if !path.exists() {
         return Ok(default_registry());
     }
+    read_registry(path, action)
+}
+
+fn read_registry(path: &Path, action: &str) -> Result<TaskRegistry> {
     let raw = fs::read_to_string(path).map_err(|e| MaccError::Io {
         path: path.to_string_lossy().into(),
         action: action.into(),
@@ -3165,6 +3202,49 @@ mod tests {
                 state != "merged"
             );
         }
+    }
+
+    #[test]
+    fn initialized_sqlite_rejects_late_import_even_with_no_tasks() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = ProjectPaths::from_root(temp.path());
+        let storage = CoordinatorStoragePaths::from_project_paths(&paths);
+        let db = SqliteStorage::new(storage.clone());
+        assert!(!coordinator_storage_bootstrap_sqlite_from_json(&paths).unwrap());
+        assert!(coordinator_storage_import_json_to_sqlite(&paths).is_err());
+        assert!(!db.has_snapshot_data().unwrap());
+
+        seed_files(&storage);
+        let pending = JsonStorage::new(storage.clone()).load_snapshot().unwrap();
+        // Another writer initializes the registry between JSON read and commit.
+        db.replace_registry(&TaskRegistry::default()).unwrap();
+        assert!(!db.initialize_snapshot(&pending).unwrap());
+        assert!(coordinator_storage_import_json_to_sqlite(&paths).is_err());
+        assert!(db.load_registry().unwrap().tasks.is_empty());
+        assert!(db.load_snapshot().unwrap().cursor.is_none());
+    }
+
+    #[test]
+    fn dual_write_never_reimports_mirror_during_sync_or_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = ProjectPaths::from_root(temp.path());
+        let storage = CoordinatorStoragePaths::from_project_paths(&paths);
+        seed_files(&storage);
+        let mode = CoordinatorStorageMode::DualWrite;
+        sync_coordinator_storage(&paths, mode, CoordinatorStoragePhase::Pre).unwrap();
+        let db = SqliteStorage::new(storage.clone());
+        let expected = db.load_snapshot().unwrap();
+        assert_eq!(expected.registry.tasks.len(), 1);
+        for phase in [CoordinatorStoragePhase::Pre, CoordinatorStoragePhase::Post] {
+            write_json_atomic(&storage.registry_json_path, &json!({"tasks":[]})).unwrap();
+            sync_coordinator_storage(&paths, mode, phase).unwrap();
+            assert_eq!(db.load_snapshot().unwrap(), expected);
+            coordinator_storage_verify_parity(&paths).unwrap();
+        }
+        fs::write(&storage.registry_json_path, "invalid json").unwrap();
+        crate::coordinator::engine::sync_storage_with_startup_reconcile(&paths, mode, false, None)
+            .unwrap();
+        assert_eq!(db.load_snapshot().unwrap(), expected);
     }
 
     #[test]
