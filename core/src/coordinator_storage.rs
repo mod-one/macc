@@ -1577,13 +1577,13 @@ impl SqliteStorage {
             .map_err(sql_err)?;
         let mut task = parse_task_payload(&change.task_id, &task_raw)?;
 
-        let phase_changed = !change.phase.is_empty()
-            && task.task_runtime.current_phase.as_deref() != Some(&change.phase);
-        let became_running = task.task_runtime.status.as_deref() != Some("running");
-        task.task_runtime.status = Some(change.runtime_status.clone());
-        if !change.phase.is_empty() {
-            task.task_runtime.current_phase = Some(change.phase.clone());
-        }
+        task.task_runtime.update_phase_clock(
+            &change.phase,
+            &change.runtime_status,
+            change.attempt,
+            &change.now,
+            &change.heartbeat_ts,
+        );
         if let Some(msg) = &change.message {
             task.task_runtime.message = Some(msg.clone());
         }
@@ -1630,33 +1630,6 @@ impl SqliteStorage {
         if !change.last_error.is_empty() {
             task.task_runtime.last_error = Some(change.last_error.clone());
         }
-        if !change.heartbeat_ts.is_empty() {
-            task.task_runtime.last_heartbeat = Some(change.heartbeat_ts.clone());
-        }
-        if let Some(attempt) = change.attempt {
-            task.task_runtime.attempt = Some(attempt);
-        }
-        if change.runtime_status == "running"
-            && task
-                .task_runtime
-                .started_at
-                .as_deref()
-                .unwrap_or_default()
-                .is_empty()
-        {
-            task.task_runtime.start_attempt(&change.now);
-        }
-        if matches!(
-            change.runtime_status.as_str(),
-            "idle" | "phase_done" | "failed" | "stale"
-        ) {
-            task.task_runtime.phase_started_at = None;
-        } else if change.runtime_status == "running"
-            && (phase_changed || became_running || task.task_runtime.phase_started_at.is_none())
-        {
-            task.task_runtime.phase_started_at = Some(change.now.clone());
-        }
-
         task.updated_at = Some(change.now.clone());
 
         let state = task.state.clone();

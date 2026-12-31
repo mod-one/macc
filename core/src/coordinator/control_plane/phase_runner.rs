@@ -590,6 +590,13 @@ impl coordinator_runtime::PhaseExecutor for NativePhaseExecutor<'_> {
                     &crate::ProjectPaths::from_root(self.repo_root),
                 ),
             );
+            let pulse = format!(
+                "{}:{attempt}",
+                task.task_runtime
+                    .heartbeat_source
+                    .as_deref()
+                    .unwrap_or(&event_source)
+            );
             let mut warned = false;
             let mut dispatched = false;
             let output = phase_output(&self.attempts_started, &mut command, self.cancelled, || {
@@ -604,7 +611,7 @@ impl coordinator_runtime::PhaseExecutor for NativePhaseExecutor<'_> {
                     task.task_runtime.claim_id.as_deref().unwrap_or_default(),
                     task.task_runtime.run_id.as_deref().unwrap_or_default(),
                     mode,
-                    &event_source,
+                    &pulse,
                     chrono::Utc::now(),
                 ) {
                     if !warned {

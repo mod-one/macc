@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::str::FromStr;
 
 mod external_block;
+mod heartbeat;
 mod retained_resources;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -585,6 +586,9 @@ pub struct TaskRuntime {
     pub last_error_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_heartbeat: Option<String>,
+    /// Identifies one launched phase, even when the claim and phase are reused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
     /// First dispatch across retries. Older registries carry only the current dispatch start.
@@ -1386,6 +1390,8 @@ impl TaskRuntime {
             .get_or_insert_with(|| self.started_at.clone().unwrap_or_else(|| now.into()));
         self.current_phase = Some(phase.into());
         self.phase_started_at = Some(now.into());
+        self.heartbeat_source = Some(format!("native:{}", uuid::Uuid::new_v4()));
+        self.last_heartbeat = None;
     }
 
     pub(crate) fn start_attempt(&mut self, now: &str) {

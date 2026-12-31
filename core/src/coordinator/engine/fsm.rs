@@ -412,6 +412,8 @@ pub fn apply_dispatch_group_in_registry(
             message: format!("Task '{}' not found in registry", task_id),
         })?;
     apply_dispatch_pid_typed(task, group.map(|g| i64::from(g.leader)));
+    task.task_runtime.heartbeat_source =
+        group.map(|g| crate::coordinator::runtime::performer_source(task_id, g.generation));
     task.task_runtime.performer_group = group.cloned();
     *registry = typed.to_value()?;
     Ok(())
@@ -727,6 +729,8 @@ fn apply_dispatch_claim_typed(task: &mut Task, update: &DispatchClaimUpdate) {
     runtime.current_phase = Some(update.phase.clone());
     runtime.start_attempt(&update.now);
     runtime.phase_started_at = Some(update.now.clone());
+    runtime.last_heartbeat = None;
+    runtime.heartbeat_source = None;
     runtime.run_id = Some(update.run_id.clone());
     runtime.coordinator_epoch = Some(update.coordinator_epoch);
     runtime.claim_id = Some(update.session_id.clone());

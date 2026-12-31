@@ -151,13 +151,13 @@ pub fn coordinator_state_set_runtime(
         )));
     };
     let runtime = &mut task.task_runtime;
-    let old_status = runtime.status.clone().unwrap_or_else(|| "idle".to_string());
-    let old_phase = runtime.current_phase.clone().unwrap_or_default();
-
-    runtime.status = Some(runtime_status.clone());
-    if !phase.is_empty() {
-        runtime.current_phase = Some(phase.clone());
-    }
+    runtime.update_phase_clock(
+        &phase,
+        &runtime_status,
+        attempt.parse().ok(),
+        &now,
+        &heartbeat_ts,
+    );
     if let Some(msg) = args.get("message") {
         runtime.message = Some(msg.clone());
     }
@@ -199,35 +199,6 @@ pub fn coordinator_state_set_runtime(
     }
     if !last_error.is_empty() {
         runtime.last_error = Some(last_error.clone());
-    }
-    if !heartbeat_ts.is_empty() {
-        runtime.last_heartbeat = Some(heartbeat_ts);
-    }
-    if !attempt.is_empty() {
-        runtime.attempt = attempt.parse::<i64>().ok();
-    }
-    if runtime_status == RuntimeStatus::Running.as_str()
-        && runtime.started_at.as_deref().unwrap_or_default().is_empty()
-    {
-        runtime.start_attempt(&now);
-    }
-    let phase_changed = !phase.is_empty() && phase != old_phase;
-    let status_became_running = old_status != RuntimeStatus::Running.as_str()
-        && runtime_status == RuntimeStatus::Running.as_str();
-    let missing_phase_started = runtime
-        .phase_started_at
-        .as_deref()
-        .unwrap_or_default()
-        .is_empty();
-    if runtime_status == RuntimeStatus::Running.as_str()
-        && (phase_changed || status_became_running || missing_phase_started)
-    {
-        runtime.phase_started_at = Some(now.clone());
-    } else if matches!(
-        runtime_status.as_str(),
-        "idle" | "phase_done" | "failed" | "stale"
-    ) {
-        runtime.phase_started_at = None;
     }
     task.updated_at = Some(now.clone());
     typed.updated_at = Some(now);
@@ -365,6 +336,13 @@ pub(crate) fn record_retry_group(
             .ok_or_else(|| MaccError::Validation(format!("Assignment changed for {task_id}")))?;
         let mut next = task.clone();
         next.task_runtime.performer_group = Some(group.clone());
+        next.task_runtime.current_phase = Some("dev".into());
+        next.task_runtime.phase_started_at = Some(now_iso());
+        next.task_runtime.heartbeat_source = Some(crate::coordinator::runtime::performer_source(
+            task_id,
+            group.generation,
+        ));
+        next.task_runtime.last_heartbeat = None;
         next.task_runtime.pid = Some(group.leader.into());
         replace_phase_task(&ProjectPaths::from_root(root), args, task, &next)
     };

@@ -16,6 +16,10 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+pub(crate) fn performer_source(task_id: &str, generation: uuid::Uuid) -> String {
+    format!("coordinator-worktree:{task_id}:{generation}")
+}
+
 #[derive(Debug, Clone)]
 pub struct CoordinatorJob {
     pub tool: String,
@@ -107,6 +111,8 @@ pub enum CoordinatorRuntimeEventKind {
         claim_id: Option<String>,
         event_id: String,
         heartbeat_seq: i64,
+        phase: Option<String>,
+        attempt_key: String,
     },
     TaskDispatched {
         session_id: Option<String>,
@@ -922,6 +928,8 @@ pub fn raw_event_to_runtime_event(
             claim_id: event.claim_id.clone(),
             event_id: event.event_id.clone(),
             heartbeat_seq: event.seq,
+            phase: event_phase,
+            attempt_key: event.heartbeat_key(),
         },
         "task_dispatched" => CoordinatorRuntimeEventKind::TaskDispatched {
             session_id: event
@@ -1313,11 +1321,8 @@ pub fn spawn_performer_job(
     // timeout by sending signals to the negative PGID.
     #[cfg(unix)]
     run_cmd.process_group(0);
-    let event_source = format!(
-        "coordinator-worktree:{}:{}",
-        task_id,
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-    );
+    let generation = uuid::Uuid::new_v4();
+    let event_source = performer_source(task_id, generation);
     run_cmd
         .current_dir(repo_root)
         .env("MACC_INTERNAL_INVOCATION", "1")
@@ -1348,7 +1353,6 @@ pub fn spawn_performer_job(
     for (key, val) in extra_env {
         run_cmd.env(*key, val);
     }
-    let generation = uuid::Uuid::new_v4();
     run_cmd.env(Scope::PerformerGroup.env(), generation.to_string());
     let mut child = run_cmd.spawn().map_err(|e| MaccError::Io {
         path: worktree_path.to_string_lossy().into(),

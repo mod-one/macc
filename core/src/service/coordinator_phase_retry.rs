@@ -271,6 +271,8 @@ pub fn coordinator_retry_phase<E: crate::engine::Engine + ?Sized>(
         task.task_runtime.current_phase = before_retry.task_runtime.current_phase;
         task.task_runtime.first_started_at = before_retry.task_runtime.first_started_at;
         task.task_runtime.phase_started_at = before_retry.task_runtime.phase_started_at;
+        task.task_runtime.heartbeat_source = before_retry.task_runtime.heartbeat_source;
+        task.task_runtime.last_heartbeat = before_retry.task_runtime.last_heartbeat;
         task.task_runtime.retries = before_retry.task_runtime.retries;
         task.task_runtime.review_usage = before_retry.task_runtime.review_usage;
         crate::coordinator::state::replace_phase_task(paths, &state_args, &expected, task)?;

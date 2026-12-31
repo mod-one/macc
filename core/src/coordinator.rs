@@ -536,6 +536,15 @@ fn default_event_schema_version() -> String {
 }
 
 impl CoordinatorEventRecord {
+    pub(crate) fn heartbeat_key(&self) -> String {
+        let attempt = self
+            .payload
+            .get("attempt")
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
+        format!("{}:{attempt}", self.source)
+    }
+
     pub fn from_value(raw: Value) -> Result<Self, String> {
         serde_json::from_value(raw)
             .map_err(|e| format!("failed to parse coordinator event record: {}", e))

@@ -153,6 +153,7 @@ impl PhaseJob {
             && launch.coordinator_epoch == current.coordinator_epoch
             && launch.current_phase == current.current_phase
             && launch.phase_started_at == current.phase_started_at
+            && launch.heartbeat_source == current.heartbeat_source
             && launch.extra.get(TaskRuntime::TEST_REQUEST)
                 == current.extra.get(TaskRuntime::TEST_REQUEST)
     }
@@ -263,7 +264,7 @@ mod tests {
         let mut restarted = launch.clone();
         restarted
             .task_runtime
-            .start_phase("test", "2026-12-29T10:00:02Z");
+            .start_phase("test", "2026-12-29T10:00:00Z");
         assert!(!job.matches_task(&restarted));
         launch.task_runtime.claim_id = Some("replacement".into());
         assert!(!job.matches_task(&launch));

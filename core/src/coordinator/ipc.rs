@@ -349,15 +349,6 @@ fn process_ipc_event(
         let store = coordinator_storage::SqliteStorage::new(
             coordinator_storage::CoordinatorStoragePaths::from_project_paths(project_paths),
         );
-        let attempt = format!(
-            "{}:{}",
-            event.source,
-            event
-                .payload
-                .get("attempt")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or_default()
-        );
         let result = event
             .ts
             .parse::<chrono::DateTime<chrono::Utc>>()
@@ -368,7 +359,7 @@ fn process_ipc_event(
                     event.claim_id.as_deref().unwrap_or_default(),
                     event.run_id.as_deref().unwrap_or_default(),
                     event.phase.as_deref().unwrap_or_default(),
-                    &attempt,
+                    &event.heartbeat_key(),
                     ts,
                 )
             });
@@ -513,15 +504,17 @@ jq -nc \
         let root = tempfile::tempdir().unwrap();
         let paths = ProjectPaths::from_root(root.path());
         let (bus, _) = tokio::sync::broadcast::channel(16);
+        let source = crate::coordinator::runtime::performer_source("A", uuid::Uuid::new_v4());
+        let retired = crate::coordinator::runtime::performer_source("A", uuid::Uuid::new_v4());
         let mut registry =
             crate::coordinator::model::TaskRegistry::from_value(&serde_json::json!({
-                "tasks":[{"id":"A","task_runtime":{"claim_id":"c","run_id":"r"}}]
+                "tasks":[{"id":"A","task_runtime":{"claim_id":"c","run_id":"r", "current_phase":"dev","heartbeat_source":source}}]
             }))
             .unwrap();
-        for sec in [0, 2, 4] {
+        for (sec, sender) in [(0, &source), (2, &source), (4, &source), (6, &retired)] {
             let time = format!("2026-03-15T00:00:0{sec}Z");
             let ack = process_ipc_event(&serde_json::json!({
-                "schema_version":"1","source":"coordinator-worktree:A:123","coordinator_epoch":i64::MAX,
+                "schema_version":"1","source":sender,"coordinator_epoch":i64::MAX,
                 "claim_id":"c","run_id":"r","event_id":format!("hb-{sec}"),"task_id":"A","ts":time,
                 "type":"heartbeat","status":"running","phase":"dev","payload":{"attempt":2}
             }).to_string(), &paths, &bus);

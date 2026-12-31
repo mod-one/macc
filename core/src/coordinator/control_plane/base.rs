@@ -1865,7 +1865,6 @@ fn apply_pending_runtime_events(
 ) -> Result<usize> {
     #[derive(Default)]
     struct PendingRuntimeUpdate {
-        last_heartbeat: Option<String>,
         status: Option<String>,
         phase: Option<String>,
         last_error: Option<String>,
@@ -1929,10 +1928,33 @@ fn apply_pending_runtime_events(
                         event.task_id, event_type, event.source
                     ));
                 }
-                let update = runtime_updates.entry(event.task_id.clone()).or_default();
                 match event.kind {
-                    CoordinatorRuntimeEventKind::Heartbeat { .. } => {
-                        update.last_heartbeat = Some(event.ts)
+                    // Older event logs contain pulses. Replay them through the same
+                    // telemetry projection as IPC, never into a task by ID alone.
+                    CoordinatorRuntimeEventKind::Heartbeat {
+                        claim_id,
+                        run_id,
+                        phase,
+                        attempt_key,
+                        ..
+                    } => {
+                        if let Ok(time) = event.ts.parse() {
+                            use crate::coordinator_storage::{
+                                CoordinatorStoragePaths, SqliteStorage,
+                            };
+                            let paths = crate::ProjectPaths::from_root(repo_root);
+                            let store = SqliteStorage::new(
+                                CoordinatorStoragePaths::from_project_paths(&paths),
+                            );
+                            store.record_worker_heartbeat(
+                                &event.task_id,
+                                claim_id.as_deref().unwrap_or_default(),
+                                run_id.as_deref().unwrap_or_default(),
+                                phase.as_deref().unwrap_or_default(),
+                                &attempt_key,
+                                time,
+                            )?;
+                        }
                     }
                     CoordinatorRuntimeEventKind::TaskDispatched { .. }
                     | CoordinatorRuntimeEventKind::TaskCompleted { .. } => {}
@@ -1941,6 +1963,7 @@ fn apply_pending_runtime_events(
                         phase,
                         message,
                     } => {
+                        let update = runtime_updates.entry(event.task_id.clone()).or_default();
                         update.status = Some(status);
                         if let Some(phase) = phase {
                             update.phase = Some(phase);
@@ -1954,6 +1977,7 @@ fn apply_pending_runtime_events(
                         phase,
                         message,
                     } => {
+                        let update = runtime_updates.entry(event.task_id.clone()).or_default();
                         if let Some(log) = logger {
                             let _ = log.note(format!(
                                 "- performer phase_result persisted task={} source={} status={}",
@@ -1974,6 +1998,7 @@ fn apply_pending_runtime_events(
                         code,
                         origin,
                     } => {
+                        let update = runtime_updates.entry(event.task_id.clone()).or_default();
                         if code.is_some() {
                             update.error_code = code;
                         }
@@ -2051,9 +2076,6 @@ fn apply_pending_runtime_events(
             task.touch_state_changed(&now_iso_coordinator());
         }
         let runtime = task.ensure_runtime();
-        if let Some(ts) = &update.last_heartbeat {
-            runtime.last_heartbeat = Some(ts.clone());
-        }
         if let Some(status) = &update.status {
             runtime.status = Some(status.clone());
             if matches!(status.as_str(), "phase_done" | "failed" | "stale" | "idle") {
@@ -2328,6 +2350,7 @@ pub fn apply_stale_heartbeat_policy(
             .last_heartbeat
             .as_deref()
             .filter(|v| !v.is_empty())
+            .or(task.task_runtime.phase_started_at.as_deref())
             .or_else(|| {
                 task.task_runtime
                     .started_at

@@ -327,52 +327,41 @@ fn refresh_candidate_heartbeats_from_events_typed(
     let snapshot = crate::coordinator_storage::SqliteStorage::new(storage_paths)
         .load_snapshot()
         .unwrap_or_else(|_| crate::coordinator_storage::CoordinatorSnapshot::empty());
-    let mut latest_by_task: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
+    let mut updated = std::collections::HashSet::new();
     for event in &snapshot.events {
-        if let Some(expected_run_id) = run_id.as_deref() {
-            let event_run_id = event.run_id.as_deref().unwrap_or_default();
-            if !event_run_id.is_empty() && event_run_id != expected_run_id {
-                continue;
-            }
-        }
-        let event_type = event.event_type.as_str();
-        if event_type != "heartbeat" {
+        let id = event.task_id.as_deref().unwrap_or_default();
+        if event.event_type != "heartbeat" || !candidates.contains(id) {
             continue;
         }
-        let task_id = event.task_id.as_deref().unwrap_or_default();
-        if !candidates.contains(task_id) {
-            continue;
-        }
-        let ts = event.ts.as_str();
-        let Some(parsed) = chrono::DateTime::parse_from_rfc3339(ts).ok() else {
+        let Some(task) = registry.find_task_mut(id) else {
             continue;
         };
-        if now_ts.saturating_sub(parsed.timestamp()) > heartbeat_grace_seconds {
+        let rt = &task.task_runtime;
+        // New launches have dedicated telemetry. Only legacy snapshots may
+        // supply a heartbeat here, for exactly the same worker and phase.
+        if rt.heartbeat_source.is_some()
+            || rt.claim_id != event.claim_id
+            || rt.run_id != event.run_id
+            || event.phase.as_deref() != Some(task.current_phase())
+            || run_id
+                .as_ref()
+                .is_some_and(|run| event.run_id.as_ref() != Some(run))
+        {
             continue;
         }
-        let entry = latest_by_task
-            .entry(task_id.to_string())
-            .or_insert_with(|| ts.to_string());
-        let existing_ts = chrono::DateTime::parse_from_rfc3339(entry)
-            .ok()
-            .map(|dt| dt.timestamp())
-            .unwrap_or_default();
-        if parsed.timestamp() > existing_ts {
-            *entry = ts.to_string();
-        }
-    }
-    if latest_by_task.is_empty() {
-        return Ok(0);
-    }
-    let mut updated = 0usize;
-    for task in &mut registry.tasks {
-        let Some(ts) = latest_by_task.get(task.id.as_str()) else {
+        let Ok(time) = event.ts.parse::<chrono::DateTime<chrono::Utc>>() else {
             continue;
         };
-        task.ensure_runtime().last_heartbeat = Some(ts.clone());
-        updated += 1;
+        if now_ts.saturating_sub(time.timestamp()) <= heartbeat_grace_seconds
+            && rt
+                .heartbeat_rank(&event.heartbeat_key(), time.timestamp_millis())
+                .is_some()
+            && task.task_runtime.observe_heartbeat(time)
+        {
+            updated.insert(id);
+        }
     }
+    let updated = updated.len();
     if updated > 0 {
         if let Some(log) = logger {
             log(format!(
