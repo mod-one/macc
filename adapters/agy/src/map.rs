@@ -1,8 +1,18 @@
-use macc_core::{resolve::ResolvedConfig, ToolAdapter};
+use macc_core::{
+    resolve::ResolvedConfig,
+    tool::{ToolSpec, ToolSpecLoader},
+    MaccError, ToolAdapter,
+};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::collections::{BTreeMap, BTreeSet};
 
-const DEFAULT_MODEL: &str = "Gemini Neon (Low)";
+fn embedded_spec() -> Option<&'static ToolSpec> {
+    static SPEC: std::sync::LazyLock<Option<ToolSpec>> = std::sync::LazyLock::new(|| {
+        let (specs, _) = ToolSpecLoader::new(vec![]).load_all_with_embedded();
+        specs.into_iter().find(|spec| spec.id == "agy")
+    });
+    SPEC.as_ref()
+}
 
 #[derive(Debug, Clone)]
 pub struct AgyConfig {
@@ -13,7 +23,7 @@ pub struct AgyConfig {
 }
 
 impl AgyConfig {
-    pub fn from_resolved(resolved: &ResolvedConfig) -> Self {
+    pub fn from_resolved(resolved: &ResolvedConfig) -> macc_core::Result<Self> {
         let tool_config = resolved
             .tools
             .config
@@ -33,23 +43,28 @@ impl AgyConfig {
             }
         }
 
-        let model = tool_config
-            .pointer("/model")
-            .and_then(|v| v.as_str())
-            .unwrap_or(DEFAULT_MODEL)
-            .to_string();
+        let model = match tool_config.get("model").and_then(JsonValue::as_str) {
+            Some(model) => model.to_owned(),
+            None => embedded_spec()
+                .and_then(|spec| spec.model_tiers.get("standard"))
+                .ok_or_else(|| {
+                    MaccError::Validation("Missing standard model in embedded AGY catalog".into())
+                })?
+                .model
+                .clone(),
+        };
 
         let sandbox = tool_config
             .pointer("/sandbox")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
 
-        Self {
+        Ok(Self {
             model: crate::AgyAdapter.canonical_model(model),
             sandbox,
             mcp_servers,
             tool_config,
-        }
+        })
     }
 }
 
@@ -60,9 +75,8 @@ mod tests {
 
     #[test]
     fn catalog_and_adapter_agree_on_models_and_tiers() {
-        use macc_core::tool::{FieldKindSpec, ToolSpecLoader};
-        let (specs, _) = ToolSpecLoader::new(vec![]).load_all_with_embedded();
-        let spec = specs.iter().find(|spec| spec.id == "agy").unwrap();
+        use macc_core::tool::FieldKindSpec;
+        let spec = embedded_spec().unwrap();
         let field = |id: &str| spec.fields.iter().find(|f| f.id == id).unwrap();
         let model = field("model");
         let FieldKindSpec::Enum { options } = &model.kind else {
@@ -70,8 +84,10 @@ mod tests {
         };
         assert_eq!(options.iter().collect::<BTreeSet<_>>().len(), 23);
         assert_eq!(options.len(), 23);
-        assert!(options.iter().any(|name| name == DEFAULT_MODEL));
-        assert_eq!(model.default.as_ref().unwrap(), DEFAULT_MODEL);
+        assert_eq!(
+            model.default.as_ref().unwrap(),
+            spec.model_tiers["standard"].model.as_str()
+        );
         for tier in ["mini", "standard", "heavy"] {
             let selector = field(&format!("tier_{tier}_model"));
             assert_eq!(selector.kind, model.kind);
@@ -90,9 +106,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_agy_config_defaults() {
-        let resolved = ResolvedConfig {
+    fn resolved_config() -> ResolvedConfig {
+        ResolvedConfig {
             version: "v1".to_string(),
             tools: macc_core::resolve::ResolvedToolsConfig {
                 enabled: vec!["agy".to_string()],
@@ -112,10 +127,38 @@ mod tests {
             settings: macc_core::config::SettingsConfig::default(),
             context: None,
             skills_run_policy: None,
-        };
+        }
+    }
 
-        let config = AgyConfig::from_resolved(&resolved);
-        assert_eq!(config.model, DEFAULT_MODEL);
-        assert!(config.sandbox);
+    #[test]
+    fn unset_model_uses_the_catalog_default_in_workspace_settings() {
+        let config = AgyConfig::from_resolved(&resolved_config()).unwrap();
+        let settings: JsonValue =
+            serde_json::from_str(&crate::emit::settings_json::render_settings_json(&config))
+                .unwrap();
+        let model = embedded_spec()
+            .unwrap()
+            .fields
+            .iter()
+            .find(|field| field.id == "model")
+            .unwrap();
+        assert_eq!(settings["model"], *model.default.as_ref().unwrap());
+        assert_eq!(settings["sandbox"], true);
+    }
+
+    #[test]
+    fn explicit_model_takes_precedence_over_the_catalog() {
+        let mut resolved = resolved_config();
+        for (requested, expected) in [
+            ("Gemini Neon (Low)", "Gemini Neon (Low)"),
+            ("Gemini 4 Neon (High)", "Gemini Neon (High)"),
+            ("custom", "custom"),
+        ] {
+            resolved
+                .tools
+                .config
+                .insert("agy".into(), serde_json::json!({"model": requested}));
+            assert_eq!(AgyConfig::from_resolved(&resolved).unwrap().model, expected);
+        }
     }
 }

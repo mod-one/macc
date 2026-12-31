@@ -47,7 +47,7 @@ impl ToolAdapter for AgyAdapter {
     }
 
     fn plan(&self, ctx: &PlanningContext) -> macc_core::Result<ActionPlan> {
-        let config = AgyConfig::from_resolved(ctx.resolved);
+        let config = AgyConfig::from_resolved(ctx.resolved)?;
         let mut plan = ActionPlan::new();
 
         // Generate native Antigravity settings.
