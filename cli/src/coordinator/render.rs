@@ -1,7 +1,43 @@
 mod resume;
-use macc_core::service::coordinator_workflow::CoordinatorStatus;
+use macc_core::service::coordinator_workflow::{CoordinatorStatus, PsProcessEntry};
 pub(crate) use resume::format_summary as resume_summary;
 use std::path::Path;
+
+pub(crate) fn print_processes(processes: &[PsProcessEntry]) {
+    let width = |field: fn(&PsProcessEntry) -> &str| {
+        processes
+            .iter()
+            .map(|p| field(p).chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(12)
+    };
+    let task = width(|p| &p.task_id);
+    let claim = width(|p| p.claim_id.as_deref().unwrap_or("-"));
+    let session = width(|p| p.session_id.as_deref().unwrap_or("-"));
+    let tool = width(|p| &p.tool);
+    let header = format!(
+        "{:<task$} {:<claim$} {:<session$} {:<tool$} {:>8} {:>8} {:<10} {:<12} WORKTREE",
+        "TASK ID", "CLAIM ID", "SESSION ID", "TOOL", "PID", "PGID", "STATUS", "HEARTBEAT"
+    );
+    println!("{header}");
+    println!("{}", "-".repeat(header.len()));
+    let number = |id: Option<i64>| id.map_or_else(|| "-".into(), |n| n.to_string());
+    for p in processes {
+        println!(
+            "{:<task$} {:<claim$} {:<session$} {:<tool$} {:>8} {:>8} {:<10} {:<12} {}",
+            p.task_id,
+            p.claim_id.as_deref().unwrap_or("-"),
+            p.session_id.as_deref().unwrap_or("-"),
+            p.tool,
+            number(p.pid),
+            number(p.pgid),
+            p.status,
+            p.heartbeat,
+            p.worktree
+        );
+    }
+}
 
 pub(crate) fn print_status_summary(registry_path: &Path, status: &CoordinatorStatus) {
     println!("Registry: {}", registry_path.display());

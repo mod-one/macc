@@ -553,10 +553,11 @@ pub(super) struct ApiRecoverRequest {
 #[derive(Debug, Serialize)]
 pub(super) struct ApiPsProcessEntry {
     pub task_id: String,
-    pub claim_id: String,
+    pub claim_id: Option<String>,
+    pub session_id: Option<String>,
     pub tool: String,
-    pub pid: i64,
-    pub pgid: i64,
+    pub pid: Option<i64>,
+    pub pgid: Option<i64>,
     pub status: String,
     pub heartbeat: String,
     pub worktree: String,
@@ -567,6 +568,7 @@ impl From<PsProcessEntry> for ApiPsProcessEntry {
         Self {
             task_id: p.task_id,
             claim_id: p.claim_id,
+            session_id: p.session_id,
             tool: p.tool,
             pid: p.pid,
             pgid: p.pgid,

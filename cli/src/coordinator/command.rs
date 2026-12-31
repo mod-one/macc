@@ -549,17 +549,7 @@ Performers cannot commit without it. Fix this first:\n\
         );
     }
     if let Some(processes) = response.processes {
-        println!(
-            "{:<12} {:<12} {:<12} {:>8} {:>8} {:<10} {:<12} WORKTREE",
-            "TASK ID", "CLAIM ID", "TOOL", "PID", "PGID", "STATUS", "HEARTBEAT"
-        );
-        println!("{}", "-".repeat(100));
-        for p in processes {
-            println!(
-                "{:<12} {:<12} {:<12} {:>8} {:>8} {:<10} {:<12} {}",
-                p.task_id, p.claim_id, p.tool, p.pid, p.pgid, p.status, p.heartbeat, p.worktree
-            );
-        }
+        crate::coordinator::render::print_processes(&processes);
     }
     if let Some(report) = response.recovery_report {
         println!(

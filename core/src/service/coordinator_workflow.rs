@@ -205,17 +205,9 @@ pub struct CoordinatorCommandRequest<'a> {
     pub logger: Option<&'a dyn CoordinatorLog>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct PsProcessEntry {
-    pub task_id: String,
-    pub claim_id: String,
-    pub tool: String,
-    pub pid: i64,
-    pub pgid: i64,
-    pub status: String,
-    pub heartbeat: String,
-    pub worktree: String,
-}
+#[path = "coordinator_ps.rs"]
+mod ps;
+pub use ps::PsProcessEntry;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RecoveryReportEntry {
@@ -1397,84 +1389,7 @@ fn execute_resolved<E: crate::engine::Engine + ?Sized>(
             }
         }
         CoordinatorCommand::Ps => {
-            let registry = reader.registry()?;
-            let mut processes = Vec::new();
-
-            let db_pids: Vec<i64> = registry
-                .tasks
-                .iter()
-                .filter_map(|t| t.runtime_pid())
-                .collect();
-            let orphaned_pids = find_orphaned_pids_local(&paths.root, &db_pids)?;
-
-            for task in &registry.tasks {
-                let pid_opt = task.runtime_pid();
-                let is_active = task.is_active();
-                if pid_opt.is_some() || is_active {
-                    let pid = pid_opt.unwrap_or(0);
-                    let pgid = pid;
-                    let is_alive = if pid > 0 {
-                        crate::coordinator::helpers::is_pid_running(pid)
-                    } else {
-                        false
-                    };
-
-                    let mut heartbeat_str = "none".to_string();
-                    let mut is_stale = false;
-                    if let Some(ref lh) = task.task_runtime.last_heartbeat {
-                        if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(lh) {
-                            let elapsed = chrono::Utc::now().timestamp()
-                                - parsed.with_timezone(&chrono::Utc).timestamp();
-                            heartbeat_str = format!("{}s ago", elapsed);
-                            if elapsed > 180 {
-                                is_stale = true;
-                            }
-                        }
-                    }
-
-                    let status = if is_alive {
-                        if is_stale {
-                            "stale".to_string()
-                        } else {
-                            "alive".to_string()
-                        }
-                    } else if pid > 0 {
-                        "dead".to_string()
-                    } else {
-                        "none".to_string()
-                    };
-
-                    processes.push(PsProcessEntry {
-                        task_id: task.id.clone(),
-                        claim_id: task
-                            .task_runtime
-                            .active_session_id
-                            .clone()
-                            .unwrap_or_else(|| "-".to_string()),
-                        tool: task.tool.clone().unwrap_or_else(|| "-".to_string()),
-                        pid,
-                        pgid,
-                        status,
-                        heartbeat: heartbeat_str,
-                        worktree: task.worktree_path().unwrap_or("-").to_string(),
-                    });
-                }
-            }
-
-            for pid in orphaned_pids {
-                processes.push(PsProcessEntry {
-                    task_id: "-".to_string(),
-                    claim_id: "-".to_string(),
-                    tool: "-".to_string(),
-                    pid,
-                    pgid: pid,
-                    status: "orphaned".to_string(),
-                    heartbeat: "none".to_string(),
-                    worktree: "-".to_string(),
-                });
-            }
-
-            result.processes = Some(processes);
+            result.processes = Some(ps::snapshot(&paths.root, &reader.registry()?)?);
         }
         CoordinatorCommand::Recover { dry_run } => {
             let storage_paths =
@@ -3382,34 +3297,4 @@ fn parse_recover_args(args: &[String]) -> Result<bool> {
         }
     }
     Ok(dry_run)
-}
-
-fn find_orphaned_pids_local(repo_root: &std::path::Path, db_pids: &[i64]) -> Result<Vec<i64>> {
-    let mut candidate_pids = std::collections::HashSet::new();
-    if let Ok(pids) = crate::coordinator::helpers::pgrep_pids("performer") {
-        for pid in pids {
-            candidate_pids.insert(pid);
-        }
-    }
-    if let Ok(pids) = crate::coordinator::helpers::pgrep_pids("macc") {
-        for pid in pids {
-            candidate_pids.insert(pid);
-        }
-    }
-
-    let mut orphaned = Vec::new();
-    let current_pid = std::process::id() as i32;
-
-    for pid in candidate_pids {
-        if pid == current_pid {
-            continue;
-        }
-        if db_pids.contains(&(pid as i64)) {
-            continue;
-        }
-        if crate::coordinator::helpers::pid_in_repo(pid, repo_root) {
-            orphaned.push(pid as i64);
-        }
-    }
-    Ok(orphaned)
 }

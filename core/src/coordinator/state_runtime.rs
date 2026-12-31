@@ -981,7 +981,7 @@ fn is_merge_in_progress(repo_or_worktree: &Path) -> bool {
 
 /// Finds PIDs of performer/macc processes that are running in `repo_root`
 /// but are not recorded in `db_pids`.
-fn find_orphaned_pids_local(repo_root: &Path, db_pids: &[i64]) -> Result<Vec<i64>> {
+pub(crate) fn find_orphaned_pids_local(repo_root: &Path, db_pids: &[i64]) -> Result<Vec<i64>> {
     let mut candidate_pids = std::collections::HashSet::new();
     if let Ok(pids) = crate::coordinator::helpers::pgrep_pids("performer") {
         for pid in pids {

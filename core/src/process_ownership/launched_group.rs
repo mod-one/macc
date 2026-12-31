@@ -151,6 +151,50 @@ impl LaunchedGroup {
     }
 }
 
+/// A read-only process snapshot. A PID in an old registry can still be
+/// inspected, but a recorded launch identity must never be ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcessObservation {
+    Live { pgid: i64 },
+    Exited,
+    Unknown,
+}
+
+pub(crate) fn observe_performer(pid: i64, group: Option<&LaunchedGroup>) -> ProcessObservation {
+    let Some(pid) = i32::try_from(pid).ok().filter(|pid| *pid > 0) else {
+        return ProcessObservation::Unknown;
+    };
+    #[cfg(target_os = "linux")]
+    {
+        linux::observe(pid, group).unwrap_or(ProcessObservation::Unknown)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let Some(identity) = super::process_identity(pid.into()) else {
+            return ProcessObservation::Unknown;
+        };
+        if group.is_some_and(|g| {
+            g.scope != Scope::PerformerGroup
+                || g.leader != pid
+                || g.leader_identity.as_ref() != Some(&identity)
+        }) {
+            return ProcessObservation::Unknown;
+        }
+        // SAFETY: getpgid only reads kernel state for a positive PID.
+        let pgid = unsafe { libc::getpgid(pid) };
+        if pgid > 0 && super::process_identity(pid.into()) == Some(identity) {
+            ProcessObservation::Live { pgid: pgid.into() }
+        } else {
+            ProcessObservation::Unknown
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, group);
+        ProcessObservation::Unknown
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
@@ -161,6 +205,32 @@ mod linux {
 
     fn gone(e: &io::Error) -> bool {
         matches!(e.raw_os_error(), Some(libc::ESRCH | libc::ENOENT))
+    }
+
+    pub(super) fn observe(pid: i32, group: Option<&LaunchedGroup>) -> Result<ProcessObservation> {
+        use ProcessObservation::*;
+        let Some(target) = Target::open(pid)? else {
+            return Ok(Exited);
+        };
+        // Verify the same process is still alive after reading its group.
+        // A zombie or a reused numeric PID cannot supply a PGID.
+        let matches = match group {
+            None => true,
+            Some(g) if g.scope != Scope::PerformerGroup || g.generation.is_nil() => false,
+            Some(g) if pid == g.leader => leader_matches(g)?,
+            Some(g) => {
+                target.has_marker(format!("{}={}", g.scope.env(), g.generation).as_bytes())?
+            }
+        };
+        // SAFETY: getpgid reads kernel state without sending a signal.
+        let pgid = unsafe { libc::getpgid(pid) };
+        if !target.alive()? {
+            return Ok(Exited);
+        }
+        if !matches || pgid <= 0 || group.is_some_and(|g| pgid != g.leader) {
+            return Ok(Unknown);
+        }
+        Ok(Live { pgid: pgid.into() })
     }
 
     fn error(e: io::Error) -> MaccError {

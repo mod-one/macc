@@ -119,6 +119,25 @@ Response 200:
 
 ## Coordinator
 
+### GET `/api/v1/coordinator/processes`
+
+Returns the same process observations as `macc coordinator ps` in the
+`processes` array. The CLI displays missing identifiers as `-`. The API returns
+JSON `null` for those fields.
+
+| Field | Meaning |
+|---|---|
+| `claim_id` | Assignment ID from the task runtime |
+| `session_id` | Active session ID from the task runtime |
+| `pid` | Recorded process ID, or the observed PID for an orphan |
+| `pgid` | Process group read from the OS while the process was alive |
+| `status` | `alive`, `stale`, `dead`, `none`, `unknown` or `orphaned` |
+
+A dead process retains its recorded PID. Its PGID is null. A mismatch with
+the recorded launch identity yields `unknown` and a null PGID. For older
+records with only a PID, the group describes the process observed at query
+time. It cannot establish ownership of an earlier launch.
+
 ### POST `/api/v1/coordinator/{action}`
 
 Purpose: trigger coordinator actions.
