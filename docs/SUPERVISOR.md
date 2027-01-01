@@ -20,6 +20,28 @@ attaches. Both daemons detach from the launching terminal. Closing the terminal
 or disconnecting SSH does not stop them. `macc coordinator stop` stops the
 attached supervisor too. Standalone `macc supervisor start --daemon` is supported.
 
+A successful daemon start confirms the new supervisor generation has published
+initial health and can receive stop requests. Retained worktree recovery can
+continue beyond the launcher's ten-second wait. Follow `macc supervisor status`
+or the TUI status strip while health is `starting`. The stage identifies worker
+reconciliation, reservation checks, Git checkout, verification, ownership
+publication, ledger loading or pending responses. With info logging enabled,
+`.macc/log/supervisor/daemon.log` records each transition. A refreshed
+`checked_at` indicates a responsive monitor. Completion requires the checkout
+and ownership checks to succeed.
+
+During checkout, the supervisor continues to watch the coordinator. Stopping
+the supervisor interrupts its Git child and preserves the reservation for
+verification on the next start. Leave the reservation and Git locks in place.
+If the launcher reports a registered daemon still initializing, check status
+before attempting another start.
+
+For a stopped SQLite coordinator, startup checks workers from the last run
+and epoch against their saved claims, heartbeats, process groups, leases and
+terminal evidence. MACC can requeue an interrupted development claim with
+no retained work. Other interrupted phases and unpublished work stay attached
+for recovery. A live coordinator performs its own startup reconciliation.
+
 See [resuming a blocked task](resume-checks/README.md) for supervisor-authored readiness checks and coordinator restart behavior.
 
 ## Intervention contract

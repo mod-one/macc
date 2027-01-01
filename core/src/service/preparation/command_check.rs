@@ -69,10 +69,12 @@ impl std::fmt::Display for Failure {
             self.path.display()
         )?;
         use std::io::{Read, Seek, SeekFrom};
-        if self
-            .path
-            .extension()
-            .is_none_or(|extension| extension != "log")
+        // Account probes may contain private identity and organization details.
+        if self.kind == FailureKind::Authentication
+            || self
+                .path
+                .extension()
+                .is_none_or(|extension| extension != "log")
         {
             return Ok(());
         }

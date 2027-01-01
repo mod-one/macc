@@ -438,6 +438,8 @@ fn monitoring_error_is_reported_and_recovers_without_restarting_supervisor() {
 
 #[path = "support/supervisor_lifecycle.rs"]
 mod supervisor_lifecycle;
+#[path = "support/supervisor_startup.rs"]
+mod supervisor_startup;
 
 #[path = "support/supervisor_integration.rs"]
 mod supervisor_integration;

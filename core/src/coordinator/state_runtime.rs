@@ -1,3 +1,4 @@
+mod supervisor;
 use crate::coordinator::helpers::{is_pid_running, now_iso_coordinator};
 use crate::coordinator::model::TaskRegistry;
 use crate::coordinator::{engine as coordinator_engine, RuntimeStatus};
@@ -5,6 +6,7 @@ use crate::coordinator_storage::CoordinatorStorage;
 use crate::{MaccError, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
+pub use supervisor::reconcile_stopped_workers;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct CoordinatorPauseFile {

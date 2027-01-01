@@ -162,7 +162,11 @@ Controls coordinator runtime defaults for `.macc/automation/coordinator.sh`.
 - `macc coordinator status` prints the selected registry path. An explicit `--storage-mode` overrides the YAML for that command, including a coordinator restarted by `resume`. Set the YAML option for a persistent choice.
 - `json_compat` defaults to `false`. Enable it to refresh the JSON mirror from SQLite on startup and synchronization.
 - `tool_priority`: preferred tool order for task assignment.
-- `max_parallel_per_tool`: per-tool concurrency limits.
+- `max_parallel_per_tool` sets per-tool worker concurrency. A zero limit
+  excludes a worker from coordinator startup account probes and automatic
+  supervisor fallback. An explicitly assigned coordinator or supervisor tool
+  still requires verification for its own role. A run override replaces the
+  configured worker limits for that run. Apply still checks the enabled tools.
 - `tool_specializations`: category-to-tools routing map.
 - `max_dispatch`: max tasks launched per `dispatch` run (`0` means no cap).
 - `max_dispatch_retries`: max dispatch preparation retries per task before blocking it with `dispatch_retry_limit_exceeded` (default `5`, minimum effective runtime value `1`).

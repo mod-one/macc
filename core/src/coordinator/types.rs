@@ -45,6 +45,17 @@ pub struct CoordinatorEnvConfig {
 }
 
 impl CoordinatorEnvConfig {
+    /// An explicit run override replaces the entire map, including zero limits.
+    pub(crate) fn tool_limits(
+        &self,
+        cfg: &crate::config::CoordinatorConfigResolved,
+    ) -> std::collections::HashMap<String, usize> {
+        self.max_parallel_per_tool_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_else(|| cfg.max_parallel_per_tool.clone().into_iter().collect())
+    }
+
     /// Use the same delivery branch for history, startup recovery and dispatch.
     pub fn delivery_branch<'a>(
         &'a self,

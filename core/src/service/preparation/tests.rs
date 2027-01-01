@@ -502,3 +502,56 @@ fn apply_preflight_errors_do_not_return_a_previous_question() {
     assert_eq!(stored.run_id, previous.run_id);
     assert_eq!(stored.question, previous.question);
 }
+
+#[test]
+fn startup_skips_only_zero_capacity_workers_and_honors_run_overrides() {
+    use crate::coordinator::types::CoordinatorEnvConfig;
+    let temp = tempfile::tempdir().unwrap();
+    let paths = ProjectPaths::from_root(temp.path());
+    let folder = paths.macc_dir.join("tools.d");
+    std::fs::create_dir_all(&folder).unwrap();
+    let spec = serde_json::json!({"api_version":"v1","id":"unused","display_name":"Unused","fields":[],
+        "performer":{"command":"/bin/sh","runner":"unused","args":[],"preparation":{
+            "verify":{"command":"/bin/sh","args":["-c","touch probed; echo '{\"expires\":\"2000-01-01T00:00:00Z\",\"email\":\"private\"}'"]},
+            "expires_at_pointer":"/expires"}}});
+    std::fs::write(folder.join("unused.tool.json"), spec.to_string()).unwrap();
+    let config = "tools:\n  enabled: [unused]\ncontext_engine:\n  enabled: false\ncode_intelligence:\n  enabled: false\nautomation:\n  coordinator:\n    max_parallel_per_tool: {unused: 0}\n";
+    std::fs::write(&paths.config_path, config).unwrap();
+    assert!(preview(&paths)
+        .unwrap()
+        .unwrap()
+        .tools
+        .iter()
+        .any(|t| t.spec.id == "unused"));
+    require_ready(&paths.root).unwrap();
+    assert!(!paths.root.join("probed").exists());
+    for env in [
+        CoordinatorEnvConfig {
+            max_parallel_per_tool_json: Some(r#"{"unused":1}"#.into()),
+            ..Default::default()
+        },
+        CoordinatorEnvConfig {
+            coordinator_tool: Some("unused".into()),
+            ..Default::default()
+        },
+    ] {
+        let detail = require_ready_for_run(&paths.root, &env)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            detail.contains("login expired") && !detail.contains("private"),
+            "{detail}"
+        );
+    }
+    assert!(paths.root.join("probed").exists());
+    for extra in [
+        "    coordinator_tool: unused\n",
+        "  supervisor:\n    tool: unused\n",
+    ] {
+        std::fs::write(&paths.config_path, format!("{config}{extra}")).unwrap();
+        assert!(require_ready(&paths.root)
+            .unwrap_err()
+            .to_string()
+            .contains("login expired"));
+    }
+}

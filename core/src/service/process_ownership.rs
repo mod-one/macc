@@ -47,6 +47,18 @@ pub fn register_process(repo_root: &Path, handle: ProcessHandle) -> Result<()> {
         // Always make sure the project-wide lease record exists so the gate can
         // operate against a stable handle.
         ensure_project_lease_record(store, repo_root);
+        // A killed daemon cannot unregister itself. Retire only demonstrably
+        // dead records for this project, never a project lease or a live PID.
+        if handle.kind == ProcessKind::Supervisor {
+            store.records.retain(|item| {
+                let process = &item.process;
+                process.kind != ProcessKind::Supervisor
+                    || process.project_root != handle.project_root
+                    || process
+                        .pid
+                        .is_none_or(|pid| crate::coordinator::helpers::is_pid_running(pid.into()))
+            });
+        }
         store.upsert_record(record);
         Ok(())
     })?;
@@ -592,6 +604,30 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn supervisor_registration_retires_only_dead_supervisors() {
+        let root = tempfile::tempdir().unwrap();
+        let supervisor = |pid| ProcessHandle {
+            kind: ProcessKind::Supervisor,
+            project_root: root.path().into(),
+            pid: Some(pid),
+        };
+        let dead = supervisor(99_999_999);
+        let live = supervisor(std::process::id() as i32);
+        let other = ProcessHandle {
+            kind: ProcessKind::Coordinator,
+            ..dead.clone()
+        };
+        for handle in [&dead, &other, &live] {
+            register_process(root.path(), handle.clone()).unwrap();
+        }
+        assert!(get_record(root.path(), &dead).unwrap().is_none());
+        for handle in [&other, &live] {
+            assert!(get_record(root.path(), handle).unwrap().is_some());
+        }
+        assert!(project_lease(root.path()).unwrap().is_some());
+    }
 
     #[test]
     fn register_process_creates_inventory_record_and_seeds_project_lease() {

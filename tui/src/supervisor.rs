@@ -32,10 +32,23 @@ pub(crate) fn escalation(
 }
 
 pub fn status_strip(paths: &ProjectPaths) -> Option<String> {
-    let live = macc_core::supervisor::live::load(paths);
     let value = std::fs::read(paths.root.join(".macc/state/supervisor-health.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    if let Some(startup) = value
+        .as_ref()
+        .filter(|v| v.pointer("/health/status").and_then(Value::as_str) == Some("starting"))
+    {
+        if macc_core::supervisor::live::process_running(paths) {
+            let stage = startup["startup_stage"].as_str().unwrap_or("initializing");
+            let detail = startup["detail"].as_str().unwrap_or_default();
+            return Some(format!(
+                "Supervisor: starting · {stage} · {}",
+                compact(detail, 96)
+            ));
+        }
+    }
+    let live = macc_core::supervisor::live::load(paths);
     if live.is_none() && value.is_none() {
         return None;
     }
@@ -310,6 +323,19 @@ mod tests {
     }
     fn now() -> chrono::DateTime<chrono::Utc> {
         "2026-10-12T02:21:30Z".parse().unwrap()
+    }
+
+    #[test]
+    fn checkout_stage_is_only_shown_while_the_supervisor_is_alive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = ProjectPaths::from_root(tmp.path());
+        let owner = macc_core::supervisor::instance::Owner::acquire(&paths.root).unwrap();
+        std::fs::write(paths.root.join(".macc/state/supervisor-health.json"),r#"{"health":{"status":"starting"},"startup_stage":"checkout","detail":"Creating Git worktree supervisor-01"}"#).unwrap();
+        let strip = status_strip(&paths).unwrap();
+        assert!(strip.contains("starting · checkout") && strip.contains("supervisor-01"));
+        drop(owner);
+        let stopped = status_strip(&paths).unwrap();
+        assert!(stopped.contains("stopped") && !stopped.contains("checkout"));
     }
 
     #[test]

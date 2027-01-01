@@ -27,12 +27,20 @@ impl Agent {
             .coordinator
             .as_ref()
             .and_then(|c| c.coordinator_tool.clone());
+        let fallback = canonical.tools.enabled.iter().filter(|id| {
+            canonical
+                .automation
+                .coordinator
+                .as_ref()
+                .and_then(|cfg| cfg.max_parallel_per_tool.get(*id))
+                != Some(&0)
+        });
         for id in config
             .tool
             .iter()
             .cloned()
             .chain(coordinator)
-            .chain(canonical.tools.enabled.iter().cloned())
+            .chain(fallback.cloned())
         {
             if !id.is_empty() && !ids.contains(&id) {
                 ids.push(id);

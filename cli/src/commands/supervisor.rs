@@ -151,21 +151,43 @@ impl<'a> SupervisorCommand<'a> {
             })?;
 
             let deadline = Instant::now() + Duration::from_secs(10);
+            let log = log_dir.join("daemon.log");
             loop {
-                if Instance::running(&paths.root)?.is_some_and(|owner| owner.pid == child.id())
-                    && paths.root.join(SUPERVISOR_HEALTH_REL_PATH).exists()
-                {
-                    break;
-                }
-                if child
+                if let Some(status) = child
                     .try_wait()
                     .map_err(|e| MaccError::Validation(e.to_string()))?
-                    .is_some()
-                    || Instant::now() >= deadline
                 {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(MaccError::Validation(format!("Supervisor did not become ready; inspect {}/.macc/log/supervisor/daemon.log", paths.root.display())));
+                    return Err(MaccError::Validation(format!(
+                        "Supervisor {} exited before readiness ({status}). Inspect {}",
+                        child.id(),
+                        log.display()
+                    )));
+                }
+                let owner = Instance::running(&paths.root)?.filter(|owner| owner.pid == child.id());
+                if let Some(owner) = &owner {
+                    if owner.ready()? {
+                        break;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    // A registered supervisor owns its recovery. Never interrupt a
+                    // checkout just because the launcher stopped waiting.
+                    let detail = if owner.is_some() {
+                        "registered process left running. Check `macc supervisor status`"
+                    } else {
+                        child.kill().map_err(|e| {
+                            MaccError::Validation(format!(
+                                "Cannot stop unregistered supervisor: {e}"
+                            ))
+                        })?;
+                        let _ = child.wait();
+                        "no registration received"
+                    };
+                    return Err(MaccError::Validation(format!(
+                        "Supervisor {} readiness timeout after 10s ({detail}). Inspect {}",
+                        child.id(),
+                        log.display()
+                    )));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -357,6 +379,11 @@ impl<'a> SupervisorCommand<'a> {
                     .and_then(Value::as_str)
                     .unwrap_or("none")
             );
+            if running {
+                if let Some(stage) = health.get("startup_stage").and_then(Value::as_str) {
+                    println!("  startup_stage: {stage}");
+                }
+            }
             if let Some(detail) = health.get("detail").and_then(Value::as_str) {
                 println!("  detail: {detail}");
             }

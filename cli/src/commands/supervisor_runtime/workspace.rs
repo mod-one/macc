@@ -5,7 +5,7 @@ mod config_copy;
 mod creation;
 use super::{io, repair::git, report::write_json};
 pub use baseline::{enter_baseline, restore_repair};
-pub(super) use creation::reconcile;
+pub(super) use creation::reconcile_with_progress;
 use macc_core::supervisor::cleanup::{Cleanup, Retention};
 use macc_core::{MaccError, Result};
 use serde_json::{json, Value};
@@ -50,14 +50,58 @@ pub fn target(
     })
 }
 
+pub(super) async fn reconcile_pending(
+    paths: &macc_core::ProjectPaths,
+    config: &macc_core::supervisor::SupervisorConfig,
+) -> Result<()> {
+    let intent = paths.root.join(creation::INTENT);
+    if !intent.try_exists().map_err(|e| io(&intent, e))? {
+        return Ok(());
+    }
+    let root = paths.root.clone();
+    super::startup::watch(paths, config, &mut None, false, move |progress| {
+        reconcile_with_progress(&root, Some(progress))
+    })
+    .await
+}
+
+pub(super) async fn prepare_async(
+    paths: &macc_core::ProjectPaths,
+    config: &macc_core::supervisor::SupervisorConfig,
+    incident: &str,
+    target: &Target,
+) -> Result<PathBuf> {
+    let (root, incident, target, retain) = (
+        paths.root.clone(),
+        incident.to_owned(),
+        target.clone(),
+        config.retain_repair_branches,
+    );
+    super::startup::watch(paths, config, &mut None, false, move |progress| {
+        prepare_inner(&root, &incident, &target, retain, Some(progress))
+    })
+    .await
+}
+
+#[cfg(test)]
 pub fn prepare(
     root: &Path,
     incident: &str,
     target: &Target,
     retain_branch: bool,
 ) -> Result<PathBuf> {
+    prepare_inner(root, incident, target, retain_branch, None)
+}
+
+fn prepare_inner(
+    root: &Path,
+    incident: &str,
+    target: &Target,
+    retain_branch: bool,
+    progress: Option<&super::startup::Progress>,
+) -> Result<PathBuf> {
     macc_core::gitignore_policy::ensure_local_exclusions(root)?;
-    reconcile(root)?;
+    reconcile_with_progress(root, progress)?;
     let head = target.base.as_str();
     let pool = root.join(".macc/worktree");
     std::fs::create_dir_all(&pool).map_err(|e| io(&pool, e))?;
@@ -135,7 +179,7 @@ pub fn prepare(
     }
     let slot = vacant.ok_or_else(|| MaccError::Validation("No vacant supervisor slot".into()))?;
     let branch = repair_branch(root, incident, head)?;
-    let path = creation::create(root, slot, incident, target, branch)?;
+    let path = creation::create(root, slot, incident, target, branch, progress)?;
     config_copy::sync(root, &path)?;
     Ok(path)
 }

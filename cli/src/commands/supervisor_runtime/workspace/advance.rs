@@ -155,7 +155,8 @@ pub(crate) async fn replay(
     dir: &Path,
     resolver: Option<&dyn ConflictResolver>,
 ) -> Result<Option<Change>> {
-    super::reconcile(root)?;
+    // The intervention replays any interrupted checkout under the watchdog
+    // before comparing the retained repair against its new base.
     let pool = root.join(".macc/worktree");
     if !pool.exists() {
         return Ok(None);

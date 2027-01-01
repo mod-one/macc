@@ -355,6 +355,7 @@ pub(super) async fn intervene(
             ));
         }
     }
+    super::workspace::reconcile_pending(paths, config).await?;
     if let Some(change) = super::workspace::advance::replay(
         &paths.root,
         &report.incident.id,
@@ -382,12 +383,8 @@ pub(super) async fn intervene(
             "Reconciliation deferred: retained candidate slot was not available".into(),
         ));
     }
-    let worktree = super::workspace::prepare(
-        &paths.root,
-        &report.incident.id,
-        &target,
-        config.retain_repair_branches,
-    )?;
+    let worktree =
+        super::workspace::prepare_async(paths, config, &report.incident.id, &target).await?;
     report.worktree = Some(worktree.clone());
     agent.prepare_settings(&worktree)?;
     // A previous reference-only attempt may have left unrelated changes in

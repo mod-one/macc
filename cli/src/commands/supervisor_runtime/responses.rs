@@ -173,12 +173,7 @@ async fn process_claimed(
     let workspace_id = format!("response-{}-{}", context.job.id, uuid::Uuid::new_v4());
     let canonical = macc_core::load_canonical_config(&paths.config_path)?;
     let target = workspace::target(&paths.root, canonical.automation.coordinator.as_ref())?;
-    let cwd = workspace::prepare(
-        &paths.root,
-        &workspace_id,
-        &target,
-        config.retain_repair_branches,
-    )?;
+    let cwd = workspace::prepare_async(paths, config, &workspace_id, &target).await?;
     activity.worktree = Some(cwd.clone());
     activity.write(&paths.root)?;
     let result = async {

@@ -13,6 +13,7 @@ use uuid::Uuid;
 mod signal;
 
 const PID: &str = ".macc/state/supervisor.pid";
+const READY: &str = ".macc/state/supervisor-ready";
 const RECORD: &str = ".macc/state/supervisor-instance.json";
 const LOCK: &str = ".macc/state/supervisor.lock";
 
@@ -107,6 +108,26 @@ impl Instance {
         Ok(alive.then_some(instance))
     }
 
+    /// The runtime has installed its stop handlers and published initial health.
+    /// This does not imply completion of a retained checkout or intervention.
+    pub fn announce_ready(&self) -> Result<()> {
+        if self.pid != std::process::id() || !self.matches(&self.project)? || self.stop_requested()
+        {
+            return Err(error("startup owner changed or stop requested"));
+        }
+        crate::atomic_write(
+            &ProjectPaths::from_root(&self.project),
+            &self.project.join(READY),
+            self.generation.to_string().as_bytes(),
+        )
+    }
+
+    pub fn ready(&self) -> Result<bool> {
+        Ok(!self.stop_requested()
+            && read(&self.project.join(READY))?.as_deref()
+                == Some(self.generation.to_string().as_bytes()))
+    }
+
     fn request_path(&self) -> PathBuf {
         self.project
             .join(format!(".macc/state/supervisor-stop-{}", self.generation))
@@ -119,6 +140,7 @@ impl Instance {
     fn clear(&self, root: &Path) -> Result<()> {
         // Caller holds the lifetime lock, excluding registration by a successor.
         if self.matches(root)? {
+            remove(&root.join(READY))?;
             remove(&root.join(PID))?;
             remove(&root.join(RECORD))?;
         }
@@ -136,6 +158,7 @@ impl Owner {
     pub fn acquire(root: &Path) -> Result<Self> {
         let project = root.canonicalize().map_err(error)?;
         let lock = AdvisoryLock::acquire(&project.join(LOCK), Duration::ZERO, "supervisor")?;
+        remove(&project.join(READY))?;
         remove(&project.join(".macc/state/supervisor-health.json"))?;
         let pid = std::process::id();
         let instance = Instance {

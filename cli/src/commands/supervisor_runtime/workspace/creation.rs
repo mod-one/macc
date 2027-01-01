@@ -1,4 +1,5 @@
 //! Persist the checkout identity before Git can create a supervisor slot.
+use super::super::startup::Progress;
 use super::{git, io, Target, OWNER};
 use macc_core::{MaccError, Result};
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const INTENT: &str = ".macc/state/supervisor-worktree-creation.json";
+pub(super) const INTENT: &str = ".macc/state/supervisor-worktree-creation.json";
 
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Owner {
@@ -43,6 +44,7 @@ pub(super) fn create(
     incident: &str,
     target: &Target,
     repair_branch: String,
+    progress: Option<&Progress>,
 ) -> Result<PathBuf> {
     let intent = Intent {
         project: root.canonicalize().map_err(|e| io(root, e))?,
@@ -55,10 +57,13 @@ pub(super) fn create(
         },
     };
     publish(&root.join(INTENT), &intent)?;
-    complete(root, &intent)
+    complete(root, &intent, progress)
 }
 
-pub(in crate::commands::supervisor_runtime) fn reconcile(root: &Path) -> Result<()> {
+pub(in crate::commands::supervisor_runtime) fn reconcile_with_progress(
+    root: &Path,
+    progress: Option<&Progress>,
+) -> Result<()> {
     let record = root.join(INTENT);
     let raw = match fs::read(&record) {
         Ok(raw) => raw,
@@ -71,13 +76,22 @@ pub(in crate::commands::supervisor_runtime) fn reconcile(root: &Path) -> Result<
             record.display()
         ))
     })?;
-    complete(root, &intent).map(|_| ())
+    complete(root, &intent, progress).map(|_| ())
 }
 
-fn complete(root: &Path, intent: &Intent) -> Result<PathBuf> {
+fn complete(root: &Path, intent: &Intent, progress: Option<&Progress>) -> Result<PathBuf> {
     let pool = root.join(".macc/worktree");
     let name = format!("supervisor-{:02}", intent.slot);
     let path = pool.join(&name);
+    let stage = |id, action: &str| -> Result<()> {
+        if let Some(tx) = progress {
+            tx.send((id, format!("{action} {name}"))).map_err(|_| {
+                MaccError::Validation("Supervisor worktree operation canceled".into())
+            })?;
+        }
+        Ok(())
+    };
+    stage("reservation", "Verifying reservation for")?;
     let owner = &intent.owner;
     let uncertain = |why: &str| {
         MaccError::Validation(format!(
@@ -93,16 +107,23 @@ fn complete(root: &Path, intent: &Intent) -> Result<PathBuf> {
         return Err(uncertain("project, slot or branch identity differs"));
     }
     let branch = &owner.repair_branch;
-    let expected = intent.project.join(".macc/worktree").join(name);
+    let expected = intent.project.join(".macc/worktree").join(&name);
     let registered = macc_core::git::worktrees_for_branch(root, branch)?;
     let dest = path
         .to_str()
         .ok_or_else(|| uncertain("unsupported slot path"))?;
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == ErrorKind::NotFound && registered.is_empty() => {
+            stage("checkout", "Creating Git worktree")?;
             match macc_core::git::resolve_ref(root, &format!("refs/heads/{branch}")) {
-                None => git(root, &["worktree", "add", "-b", branch, dest, &owner.base])?,
-                Some(tip) if tip == owner.base => git(root, &["worktree", "add", dest, branch])?,
+                None => checkout(
+                    root,
+                    progress,
+                    &["worktree", "add", "-b", branch, dest, &owner.base],
+                )?,
+                Some(tip) if tip == owner.base => {
+                    checkout(root, progress, &["worktree", "add", dest, branch])?
+                }
                 Some(_) => return Err(uncertain("reserved branch moved")),
             };
         }
@@ -117,6 +138,7 @@ fn complete(root: &Path, intent: &Intent) -> Result<PathBuf> {
             ))
         }
     }
+    stage("verification", "Verifying checkout and ownership of")?;
     super::baseline::verify_checkout(root, &path)?;
     if git(&path, &["rev-parse", "HEAD"])? != owner.base
         || git(&path, &["branch", "--show-current"])? != *branch
@@ -148,10 +170,84 @@ fn complete(root: &Path, intent: &Intent) -> Result<PathBuf> {
         Ok(_) => return Err(uncertain("unexpected owner marker type")),
         Err(e) => return Err(io(&marker, e)),
     }
+    stage("publication", "Recording ownership of")?;
     macc_core::project_ownership::record_branch(root, branch)?;
     let record = root.join(INTENT);
     fs::remove_file(&record).map_err(|e| io(&record, e))?;
     Ok(path)
+}
+
+/// Keep stderr out of a bounded pipe during a large checkout. On shutdown
+/// stop the dedicated checkout group while its leader is still our unreaped
+/// child. Git runs the actual checkout in a separate reset process.
+fn checkout(root: &Path, progress: Option<&Progress>, args: &[&str]) -> Result<()> {
+    use std::{
+        io::{Read, Seek},
+        process::{Command, Stdio},
+        time::Duration,
+    };
+    let mut errors = tempfile::tempfile().map_err(|e| io(root, e))?;
+    let mut command = Command::new("git");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .args(args)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(errors.try_clone().map_err(|e| io(root, e))?)
+        .spawn()
+        .map_err(|e| io(root, e))?;
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| io(root, e))? {
+            if status.success() {
+                return Ok(());
+            }
+            errors.rewind().map_err(|e| io(root, e))?;
+            let mut raw = Vec::new();
+            errors
+                .take(8192)
+                .read_to_end(&mut raw)
+                .map_err(|e| io(root, e))?;
+            return Err(MaccError::Validation(format!(
+                "Supervisor git worktree add failed ({status}): {}",
+                String::from_utf8_lossy(&raw)
+            )));
+        }
+        if progress.is_some_and(Progress::is_closed) {
+            #[cfg(unix)]
+            {
+                // SAFETY: process_group(0) created this private group and a
+                // successful try_wait(None) above pins the leader PID until reap.
+                let pgid = child.id() as i32;
+                unsafe {
+                    libc::killpg(pgid, libc::SIGTERM);
+                }
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if child.try_wait().map_err(|e| io(root, e))?.is_some() {
+                        break;
+                    }
+                }
+                if child.try_wait().map_err(|e| io(root, e))?.is_none() {
+                    // SAFETY: the owned leader has still not been reaped.
+                    unsafe {
+                        libc::killpg(pgid, libc::SIGKILL);
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = child.kill();
+            child.wait().map_err(|e| io(root, e))?;
+            return Err(MaccError::Validation(
+                "Supervisor checkout interrupted. Reservation retained".into(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[cfg(test)]
@@ -199,8 +295,8 @@ mod tests {
             if stage == 2 {
                 publish(&slot.join(OWNER), &intent.owner).unwrap();
             }
-            reconcile(root).unwrap();
-            reconcile(root).unwrap();
+            reconcile_with_progress(root, None).unwrap();
+            reconcile_with_progress(root, None).unwrap();
             let target = super::super::target(root, None).unwrap();
             assert_eq!(
                 super::super::prepare(root, "incident", &target, false).unwrap(),
@@ -218,7 +314,7 @@ mod tests {
         let (_, slot) = reserve(root);
         fs::create_dir(&slot).unwrap();
         fs::write(slot.join("personal"), b"keep").unwrap();
-        let error = reconcile(root).unwrap_err().to_string();
+        let error = reconcile_with_progress(root, None).unwrap_err().to_string();
         assert!(error.contains("Git registration") && error.contains("supervisor-01"));
         assert_eq!(fs::read(slot.join("personal")).unwrap(), b"keep");
         assert!(root.join(INTENT).exists());

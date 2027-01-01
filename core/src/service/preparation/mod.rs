@@ -238,6 +238,13 @@ pub(crate) fn execute_attempt(
     }
 }
 pub fn require_ready(root: &Path) -> Result<()> {
+    require_ready_for_run(root, &Default::default())
+}
+
+pub(crate) fn require_ready_for_run(
+    root: &Path,
+    env: &crate::coordinator::types::CoordinatorEnvConfig,
+) -> Result<()> {
     let paths = ProjectPaths::from_root(root);
     let _guard = lock(&paths)?;
     let Some(plan) = preview(&paths)? else {
@@ -245,7 +252,32 @@ pub fn require_ready(root: &Path) -> Result<()> {
     };
     crate::o2::activation::require_ready(root)?;
     crate::hooks::native::verify(&paths)?;
+    // Apply and Doctor still inspect the entire installation. At launch only
+    // probe adapters that can run, including tools with a separate fixed role.
+    let config = crate::load_canonical_config(&paths.config_path)?;
+    let coordinator = config.automation.coordinator.as_ref();
+    let limits = env.tool_limits(&crate::config::CoordinatorConfigResolved::resolve(
+        coordinator,
+    ));
+    let fixed = env
+        .coordinator_tool
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| coordinator.and_then(|c| c.coordinator_tool.as_deref()));
+    let supervisor = config
+        .automation
+        .supervisor
+        .as_ref()
+        .and_then(|s| s.tool.as_deref());
     for tool in &plan.tools {
+        let id = tool.spec.id.as_str();
+        if limits.get(id) == Some(&0) && fixed != Some(id) && supervisor != Some(id) {
+            tracing::debug!(
+                tool = id,
+                "Skipping worker readiness probe at zero capacity"
+            );
+            continue;
+        }
         if tool.install_needed {
             return Err(MaccError::Validation(format!(
                 "{} is unavailable; complete Apply preparation before running",

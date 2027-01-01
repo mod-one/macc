@@ -26,6 +26,7 @@ mod review_protocol_recovery;
 mod scope;
 mod scoped_prd_recovery;
 mod shutdown;
+mod startup;
 mod task_requeue;
 mod validation_results;
 mod watchdog;
@@ -65,6 +66,12 @@ pub async fn run(
     attached: bool,
     instance: &macc_core::supervisor::instance::Instance,
 ) -> Result<()> {
+    startup::publish(
+        &paths.root,
+        "initializing",
+        "Initializing supervisor monitor",
+    )?;
+    instance.announce_ready()?;
     tokio::select! {
         result = run_monitor(paths.clone(), canonical, policy) => result,
         result = shutdown::wait_for_operator_stop(policy, &paths, attached, instance) => result,
@@ -96,7 +103,9 @@ async fn monitor(
     policy: &StopPolicy,
     observer: &mut resume_observer::Observer,
 ) -> Result<()> {
-    workspace::reconcile(&paths.root)?;
+    let mut stall_observation = None;
+    startup::recover(&paths, policy, &mut stall_observation).await?;
+    startup::publish(&paths.root, "ledger", "Loading intervention ledger")?;
     let ledger_path = paths.root.join(".macc/state/supervisor-interventions.json");
     let mut ledger: policy::Ledger = if ledger_path.exists() {
         serde_json::from_str(
@@ -108,13 +117,11 @@ async fn monitor(
     } else {
         policy::Ledger::default()
     };
-    // Readiness precedes any pending work: an operator instruction can occupy
-    // the first cycle with a long AI call, and launchers wait for this record.
-    write_json(
-        &paths.root.join(".macc/state/supervisor-health.json"),
-        &json!({"checked_at":chrono::Utc::now().to_rfc3339(),"health":{"status":"starting"},"detail":"Supervisor started; processing pending work before the first health check"}),
+    startup::publish(
+        &paths.root,
+        "pending_work",
+        "Checking pending supervisor responses",
     )?;
-    let mut stall_observation = None;
     let mut publication_incident = None;
     let response_owner = responses::owner();
     let mut replay = replay::Schedule::default();

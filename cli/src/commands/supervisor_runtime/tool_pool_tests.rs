@@ -208,3 +208,26 @@ fn config_check_uses_live_catalog_and_reports_unavailable_model() {
         .unwrap()
         .contains("account and model verified"));
 }
+
+#[test]
+fn zero_capacity_excludes_implicit_fallbacks_but_preserves_fixed_roles() {
+    let (_temp, _, mut canonical, config) = project();
+    let limits = &mut canonical
+        .automation
+        .coordinator
+        .get_or_insert_with(Default::default)
+        .max_parallel_per_tool;
+    limits.insert("backup".into(), 0);
+    limits.insert("primary".into(), 0);
+    assert_eq!(Agent::candidates(&canonical, &config), ["primary"]);
+    canonical
+        .automation
+        .coordinator
+        .as_mut()
+        .unwrap()
+        .coordinator_tool = Some("backup".into());
+    assert_eq!(
+        Agent::candidates(&canonical, &config),
+        ["primary", "backup"]
+    );
+}

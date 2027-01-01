@@ -141,11 +141,7 @@ fn build_task_selector_config(
                     .collect::<Vec<_>>()
             })
             .unwrap_or_else(|| cfg.tool_priority.clone()),
-        max_parallel_per_tool: env_cfg
-            .max_parallel_per_tool_json
-            .clone()
-            .and_then(|raw| serde_json::from_str::<HashMap<String, usize>>(&raw).ok())
-            .unwrap_or_else(|| cfg.max_parallel_per_tool.clone().into_iter().collect()),
+        max_parallel_per_tool: env_cfg.tool_limits(cfg),
         tool_specializations: env_cfg
             .tool_specializations_json
             .clone()
