@@ -612,7 +612,7 @@ pub(super) async fn run_dispatch_pipeline(
     } = ctx;
     let mut dispatched = 0usize;
     let mut deferred: BTreeMap<String, MaccError> = BTreeMap::new();
-    while dispatched < remaining_budget {
+    'dispatch: while dispatched < remaining_budget {
         if state.effective_max_parallel > 0
             && state.active_jobs.len() >= state.effective_max_parallel
         {
@@ -652,10 +652,13 @@ pub(super) async fn run_dispatch_pipeline(
                     })
                 });
             if !other_work {
-                if let Some((id, error)) = deferred.pop_first() {
+                while let Some((id, error)) = deferred.pop_first() {
+                    if super::resource_wait::defer(state, logger, &id, &error) {
+                        continue;
+                    }
                     if let MaccError::ScopedPrd(incident) = error {
                         failure::before_claim(repo_root, &mut registry, &id, *incident)?;
-                        continue;
+                        continue 'dispatch;
                     }
                     return Err(error);
                 }

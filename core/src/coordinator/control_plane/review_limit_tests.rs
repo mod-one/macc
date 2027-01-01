@@ -252,3 +252,80 @@ esac
         "review\nfix\nreview\nfix\nretry\n"
     );
 }
+
+#[tokio::test]
+async fn busy_checkpoint_defers_only_its_phase_and_rechecks_after_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join(".macc/state")).unwrap();
+    let args = BTreeMap::new();
+    let mut tasks = Vec::new();
+    for id in ["A", "B"] {
+        let path = root.join(id);
+        git(root, &["init", "-q", "-b", "main", id]);
+        git(&path, &["config", "user.name", "Phase fixture"]);
+        git(&path, &["config", "user.email", "test@example.invalid"]);
+        git(&path, &["commit", "--allow-empty", "-qm", "baseline"]);
+        git(&path, &["switch", "-qc", id]);
+        fs::create_dir_all(path.join(".macc")).unwrap();
+        let runner = path.join(".macc/runner.sh");
+        fs::write(
+            &runner,
+            "#!/bin/sh\necho 'REVIEW_VERDICT: CHANGES_REQUESTED'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            path.join(".macc/tool.json"),
+            json!({"id":"fixture","performer":{"runner":runner,"session":{"enabled":false}}})
+                .to_string(),
+        )
+        .unwrap();
+        tasks.push(
+            json!({"id":id,"state":"testing","tool":"fixture","exclusive_resources":[id],
+          "worktree":{"worktree_path":path,"branch":id,"base_branch":"main"},
+          "task_runtime":{"claim_id":id,"review_refresh_required":"current review required"}}),
+        );
+    }
+    coordinator_state_registry_save(root, &args, &json!({"tasks":tasks})).unwrap();
+    let key = crate::session_store::digest(b"A");
+    let lock = crate::fs_lock::AdvisoryLock::try_acquire(
+        &root.join(format!(".macc/state/checkpoint-task-{key}.lock")),
+        "capture",
+    )
+    .unwrap()
+    .unwrap();
+    let env = CoordinatorEnvConfig {
+        max_review_cycles: Some(1),
+        disable_testing: Some(true),
+        ..Default::default()
+    };
+    let mut state = CoordinatorRunState::new();
+    advance_tasks_native(root, &env, None, None, 4, &mut state, None)
+        .await
+        .unwrap();
+    assert!(state.resource_waits.contains_key("A"));
+    let job = state.phase_job.as_mut().unwrap();
+    assert_eq!(job.task.id, "B");
+    job.wait().await;
+    advance_tasks_native(root, &env, None, None, 4, &mut state, None)
+        .await
+        .unwrap();
+    let registry = coordinator_state_registry_load(root, &args).unwrap();
+    assert_eq!(registry["tasks"][0]["state"], "testing");
+    assert_eq!(
+        registry["tasks"][0]["task_runtime"]["review_cycles"]
+            .as_u64()
+            .unwrap_or_default(),
+        0
+    );
+    drop(lock);
+    if state.phase_job.is_none() {
+        advance_tasks_native(root, &env, None, None, 4, &mut state, None)
+            .await
+            .unwrap();
+    }
+    let job = state.phase_job.as_mut().unwrap();
+    assert_eq!(job.task.id, "A");
+    job.wait().await;
+}

@@ -749,11 +749,12 @@ async fn restart(
     // A native resume validates the retained tree during startup before
     // publishing the new claim. Use the watchdog window for that scan.
     let native = report.restart_only
-        && report.incident.tasks.iter().any(|t| {
-            ids.contains(&t.id)
-                && t.task_runtime.last_error_code.as_deref() == Some("E902")
-                && t.task_runtime.extra.contains_key("decision_context")
-        });
+        && (macc_core::prd_queue::reporting::is_resource_wait(&report.incident.reason)
+            || report.incident.tasks.iter().any(|t| {
+                ids.contains(&t.id)
+                    && t.task_runtime.last_error_code.as_deref() == Some("E902")
+                    && t.task_runtime.extra.contains_key("decision_context")
+            }));
     let wait_seconds = if native {
         progress.config.log_analysis_window_seconds.max(30)
     } else {

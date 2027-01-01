@@ -8,7 +8,7 @@ use crate::coordinator::ipc::ensure_performer_ipc_listener;
 use crate::coordinator::model::{PrdInput, Task, TaskRegistry};
 use crate::coordinator::rate_limit::E602_QUOTA_EXHAUSTED;
 use crate::coordinator::runtime::{
-    CoordinatorJob, CoordinatorMergeJob, CoordinatorRunState, CoordinatorRuntimeEventKind,
+    CoordinatorMergeJob, CoordinatorRunState, CoordinatorRuntimeEventKind,
 };
 use crate::coordinator::types::CoordinatorEnvConfig;
 use crate::coordinator::EventKind;
@@ -861,6 +861,7 @@ async fn advance_owned(
         }
     }
     let mut pending_phase = None;
+    let mut phase_owner = None;
     // Keep ownership through the final registry write, even after the job
     // itself leaves scope. A sync must never see a result half-collected.
     let mut collected_owner = None;
@@ -887,11 +888,25 @@ async fn advance_owned(
                     // context preparation before worker execution is itself a writer.
                     if pending_phase.is_none() {
                         // Restored review/fix phases bypass the normal todo selector.
-                        crate::coordinator::worker_activity::ensure_available(
+                        if !super::resource_wait::available(
                             repo_root,
                             &registry_snapshot,
                             &task_snapshot,
-                        )?;
+                            state,
+                            logger,
+                        )? {
+                            continue;
+                        }
+                        let Some(owner) = super::phase_owner::acquire(repo_root, &task_id)? else {
+                            super::resource_wait::record(
+                                state,
+                                logger,
+                                &task_id,
+                                format!("Native phase still owns {task_id}"),
+                            );
+                            continue;
+                        };
+                        phase_owner = Some(owner);
                         pending_phase = Some((task_snapshot, mode, transition));
                         progressed = true;
                     }
@@ -1127,6 +1142,17 @@ async fn advance_owned(
                 base,
                 merge_context,
             } => {
+                if let Some(task) = registry_snapshot.find_task(&task_id) {
+                    if !super::resource_wait::available(
+                        repo_root,
+                        &registry_snapshot,
+                        task,
+                        state,
+                        logger,
+                    )? {
+                        continue;
+                    }
+                }
                 if let Err(error) = crate::coordinator::decisions::check_merge_receipt(
                     repo_root,
                     &task_id,
@@ -1273,9 +1299,7 @@ async fn advance_owned(
             let _ = log.note("- Advance done".to_string());
         }
     }
-    let mut phase_owner = None;
     if let Some((task, mode, _)) = pending_phase.as_mut() {
-        phase_owner = Some(super::phase_owner::reserve(repo_root, &task.id)?);
         // Publish the running phase in the same snapshot as the launch intent.
         let mut current = TaskRegistry::from_value(&registry)?;
         let stored = current
@@ -1425,6 +1449,17 @@ pub async fn monitor_active_jobs_native(
     crate::coordinator::control::drain(repo_root, env_cfg, coordinator, state);
     apply_stale_heartbeat_policy(repo_root, env_cfg, coordinator, logger)?;
     force_kill_stale_failures(repo_root, env_cfg, coordinator, state, logger)?;
+    for retry in std::mem::take(&mut state.deferred_retries) {
+        super::resource_wait::retry(
+            repo_root,
+            env_cfg,
+            &cfg,
+            state,
+            phase_timeout_seconds,
+            logger,
+            retry,
+        )?;
+    }
     let retry_codes = resolve_error_code_retry_list(env_cfg, coordinator);
     let retry_max = resolve_error_code_retry_max(env_cfg, coordinator);
     loop {
@@ -1713,150 +1748,18 @@ pub async fn monitor_active_jobs_native(
                     let task = typed.find_task(&evt.task_id).ok_or_else(|| {
                         MaccError::Validation(format!("Retry task {} disappeared", evt.task_id))
                     })?;
-                    crate::coordinator::worker_activity::ensure_available(repo_root, &typed, task)?;
-                    let claim_id = task.task_runtime.claim_id.clone().unwrap_or_default();
-                    let epoch = task.task_runtime.coordinator_epoch.unwrap_or(0);
-                    let salvage_attempt_msg = format!(
-                        "pre-retry salvage check started task={} attempt={} status={}",
-                        evt.task_id, job.attempt, completion.status_label
-                    );
-                    let _ = append_coordinator_event_with_severity(
+                    super::resource_wait::retry(
                         repo_root,
-                        EventKind::SalvageAttempt,
-                        &evt.task_id,
-                        "dev",
-                        "started",
-                        &salvage_attempt_msg,
-                        "info",
-                    );
-                    let salvage_result = coordinator_engine::salvage_check_in_registry(
-                        &mut registry,
-                        &evt.task_id,
-                        repo_root,
-                        env_cfg.merge_ai_fix.unwrap_or(cfg.merge_ai_fix),
-                        env_cfg
-                            .merge_hook_timeout_seconds
-                            .or(Some(cfg.merge_hook_timeout_seconds)),
-                        &now_iso_coordinator(),
-                        |event_type, task_id, phase, status, detail, severity| {
-                            let _ = append_coordinator_event_with_severity(
-                                repo_root, event_type, task_id, phase, status, detail, severity,
-                            );
-                        },
-                    )?;
-                    match salvage_result {
-                        coordinator_engine::SalvageResult::Merged => {
-                            let msg = format!(
-                                "pre-retry salvage merged committed work task={} base={}",
-                                evt.task_id, job.base_branch
-                            );
-                            let _ = append_coordinator_event_with_severity(
-                                repo_root,
-                                EventKind::SalvageSuccess,
-                                &evt.task_id,
-                                "dev",
-                                "done",
-                                &msg,
-                                "info",
-                            );
-                            recompute_resource_locks_from_tasks(&mut registry);
-                            set_registry_updated_at(&mut registry);
-                            crate::coordinator::state::coordinator_state_registry_save(
-                                repo_root,
-                                &BTreeMap::new(),
-                                &registry,
-                            )?;
-                            if let Some(log) = logger {
-                                let _ = log.note(format!("- {}", msg));
-                            }
-                            continue;
-                        }
-                        coordinator_engine::SalvageResult::ConflictProceedRetry => {
-                            let msg = format!(
-                                "pre-retry salvage found commits but merge conflicted task={}; proceeding with retry",
-                                evt.task_id
-                            );
-                            let _ = append_coordinator_event_with_severity(
-                                repo_root,
-                                EventKind::SalvageConflict,
-                                &evt.task_id,
-                                "dev",
-                                "warning",
-                                &msg,
-                                "warning",
-                            );
-                            if let Some(log) = logger {
-                                let _ = log.note(format!("- {}", msg));
-                            }
-                        }
-                        coordinator_engine::SalvageResult::NoCommitsProceedRetry => {
-                            let msg = format!(
-                                "pre-retry salvage found no task commits task={}; proceeding with retry",
-                                evt.task_id
-                            );
-                            let _ = append_coordinator_event_with_severity(
-                                repo_root,
-                                EventKind::SalvageNoCommits,
-                                &evt.task_id,
-                                "dev",
-                                "done",
-                                &msg,
-                                "info",
-                            );
-                            if let Some(log) = logger {
-                                let _ = log.note(format!("- {}", msg));
-                            }
-                        }
-                    }
-                    let task_id = evt.task_id.clone();
-                    let current_exe = std::env::current_exe().map_err(|e| {
-                        MaccError::Validation(format!(
-                            "Failed to resolve current executable path: {}",
-                            e
-                        ))
-                    })?;
-                    let group = coordinator_runtime::spawn_performer_job(
-                        &current_exe,
-                        repo_root,
-                        &task_id,
-                        &job.base_branch,
-                        &job.worktree_path,
-                        &state.event_tx,
-                        &mut state.join_set,
+                        env_cfg,
+                        &cfg,
+                        state,
                         phase_timeout_seconds,
-                        state.performer_ipc_addr.as_deref(),
-                        &claim_id,
-                        epoch,
-                        &[], // retry preserves previous performer env
-                        state.activity_wake.clone(),
-                    )?;
-                    crate::coordinator::state::record_retry_group(
-                        repo_root,
-                        &BTreeMap::new(),
-                        &task_id,
-                        &claim_id,
-                        epoch,
-                        group.as_ref(),
-                    )?;
-                    state.active_jobs.insert(
-                        task_id,
-                        CoordinatorJob {
-                            tool: job.tool,
-                            base_branch: job.base_branch,
-                            worktree_path: job.worktree_path,
-                            attempt: job.attempt + 1,
-                            started_at: std::time::Instant::now(),
-                            group,
-                            failure_signaled_at: None,
+                        logger,
+                        super::resource_wait::Retry {
+                            task: task.clone(),
+                            job,
                         },
-                    );
-                    if let Some(log) = logger {
-                        let _ = log.note(format!(
-                            "- Task {} retry scheduled attempt={}",
-                            evt.task_id,
-                            job.attempt + 1
-                        ));
-                    }
+                    )?;
                 } else if let Some(log) = logger {
                     let _ = log.note(format!(
                         "- Task {} completion status={} attempt={} detail={}",

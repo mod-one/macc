@@ -56,6 +56,17 @@ pub fn retained_resource_wait(
         &Default::default(),
     )?
     .registry()?;
+    if resource_stop {
+        if let Some(wait) = super::reporting_phase::recheck(
+            root,
+            config,
+            entry,
+            &registry,
+            queue.reason.as_deref().unwrap_or_default(),
+        )? {
+            return Ok(Some(wait));
+        }
+    }
     let mut waiting = Vec::new();
     let mut owners = std::collections::BTreeSet::new();
     for task in registry.tasks.iter().filter(|t| {

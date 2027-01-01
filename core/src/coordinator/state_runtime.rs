@@ -1,4 +1,4 @@
-use crate::coordinator::helpers::now_iso_coordinator;
+use crate::coordinator::helpers::{is_pid_running, now_iso_coordinator};
 use crate::coordinator::model::TaskRegistry;
 use crate::coordinator::{engine as coordinator_engine, RuntimeStatus};
 use crate::coordinator_storage::CoordinatorStorage;
@@ -128,25 +128,6 @@ pub fn resume_paused_task_merge(repo_root: &Path, task_id: &str) -> Result<()> {
     crate::coordinator::state::coordinator_state_set_runtime(repo_root, &runtime_args)
 }
 
-fn is_pid_running(pid: i64) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-    }
-    #[cfg(not(unix))]
-    {
-        std::process::Command::new("kill")
-            .arg("-0")
-            .arg(pid.to_string())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-}
-
 pub fn cleanup_dead_runtime_tasks_in_registry(
     registry: &mut serde_json::Value,
     reason: &str,
@@ -258,11 +239,16 @@ pub fn cleanup_dead_runtime_tasks_in_typed_registry(
     };
 
     let mut registry_value = registry.to_value()?;
-    let cleaned = coordinator_engine::cleanup_dead_runtime_tasks_in_registry_with(
+    let cleaned = coordinator_engine::cleanup_dead_workers(
         &mut registry_value,
         &now,
         heartbeat_grace_seconds,
-        is_pid_running,
+        |task, pid| {
+            repo_root.map_or_else(
+                || is_pid_running(pid),
+                |root| super::worker_activity::occupied(root, task).unwrap_or(true),
+            )
+        },
         has_terminal_result,
         holds_unmerged_work,
     )?;
@@ -649,7 +635,18 @@ pub fn execute_startup_recovery_sweep(
             // An interrupted phase has a known handoff, not a dead claim.
             continue;
         }
-        if !task.is_active() && task.state != "blocked" {
+        if task.manual_review_held() || (!task.is_active() && task.state != "blocked") {
+            continue;
+        }
+        let live_leader = task.runtime_pid().is_some_and(|pid| {
+            match task.task_runtime.performer_group.as_ref() {
+                Some(group) if i64::from(group.leader) == pid => group.is_running().unwrap_or(true),
+                _ => is_pid_running(pid),
+            }
+        });
+        if !live_leader && super::worker_activity::occupied(repo_root, task).unwrap_or(true) {
+            // A capture, provider, or descendant is still draining. The
+            // regular monitor will recheck without detaching this worker.
             continue;
         }
 
@@ -676,7 +673,7 @@ pub fn execute_startup_recovery_sweep(
             classification = "merged".to_string();
             action = "Close runtime claim".to_string();
             proposed_action = Some(MutationAction::Merge);
-        } else if task.state == "blocked" && !task.runtime_pid().is_some_and(is_pid_running) {
+        } else if task.state == "blocked" && !live_leader {
             // A recorded block belongs to its native recovery, not to a new
             // implementation claim. Keep its diagnostics and retained work.
             situation = "Recorded block with retained recovery evidence".into();
@@ -684,7 +681,7 @@ pub fn execute_startup_recovery_sweep(
             action = "Keep blocked for native recovery".into();
             proposed_action = None;
         } else if task.runtime_status() == RuntimeStatus::Failed
-            && !task.runtime_pid().is_some_and(is_pid_running)
+            && !live_leader
             && task.has_worktree_attached()
         {
             situation = task.task_runtime.last_error.clone().unwrap_or_else(|| {
@@ -695,7 +692,7 @@ pub fn execute_startup_recovery_sweep(
             proposed_action = Some(MutationAction::Blocked);
         } else if task.worktree_path().is_some()
             && task.branch().is_some()
-            && !task.runtime_pid().is_some_and(is_pid_running)
+            && !live_leader
             && (crate::supervisor::incident::in_flight_phase(task)
                 || (task.state == "in_progress"
                     && task.runtime_status() == RuntimeStatus::PhaseDone))
@@ -704,8 +701,8 @@ pub fn execute_startup_recovery_sweep(
             classification = "retained_phase_resume".into();
             action = "Resume the retained phase in its original worktree".into();
             proposed_action = Some(MutationAction::ResumePhase);
-        } else if let Some(pid) = task.runtime_pid() {
-            let is_alive = crate::coordinator::helpers::is_pid_running(pid);
+        } else if task.runtime_pid().is_some() {
+            let is_alive = live_leader;
             let mut is_stale = false;
             let mut elapsed_sec = 0i64;
 
@@ -756,7 +753,7 @@ pub fn execute_startup_recovery_sweep(
 
                 // Step 7: inspect worktree cleanliness
                 let is_dirty = if let Some(wt) = wt_path_opt {
-                    crate::git::is_dirty(&repo_root.join(wt)).unwrap_or(false)
+                    crate::git::is_dirty(&repo_root.join(wt)).unwrap_or(true)
                 } else {
                     false
                 };
@@ -847,6 +844,9 @@ pub fn execute_startup_recovery_sweep(
                         _ => "Recovery classification".to_string(),
                     });
                 }
+                if !matches!(act, MutationAction::Stale) {
+                    task.task_runtime.pid = None;
+                }
                 match act {
                     MutationAction::Merge => {
                         task.state = "merged".to_string();
@@ -863,7 +863,6 @@ pub fn execute_startup_recovery_sweep(
                         task.task_runtime.status = Some("phase_done".to_string());
                     }
                     MutationAction::ResumePhase => {
-                        task.task_runtime.pid = None;
                         // No phase result or delivery is inferred. The pending
                         // phase re-runs its normal ownership/context checks.
                         if task.runtime_status() != RuntimeStatus::PhaseDone {
@@ -1518,6 +1517,27 @@ mod tests {
         }))
         .expect("typed registry");
 
+        fs::create_dir_all(repo.join(".macc/state")).unwrap();
+        let key = crate::session_store::digest(b"T-DEAD-EMPTY");
+        let capture = crate::fs_lock::AdvisoryLock::try_acquire(
+            &repo.join(format!(".macc/state/checkpoint-task-{key}.lock")),
+            "capture",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            cleanup_dead_runtime_tasks_in_typed_registry(
+                &mut registry,
+                "test",
+                60,
+                None,
+                Some(&repo)
+            )
+            .unwrap(),
+            0
+        );
+        assert!(registry.tasks[0].has_worktree_attached());
+        drop(capture);
         cleanup_dead_runtime_tasks_in_typed_registry(&mut registry, "test", 60, None, Some(&repo))
             .expect("cleanup");
 

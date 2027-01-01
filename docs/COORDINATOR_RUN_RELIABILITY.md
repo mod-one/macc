@@ -69,6 +69,25 @@ free. For an exhausted pre-upgrade counter, MACC checks the exact stored wait,
 plan revision, stage inputs and checkpoint authority before reopening that
 stage. The normal publication checks still apply.
 
+During dispatch, a checkpoint capture protects its task and checkout.
+It does not reserve the resources of a former occupant of that checkout.
+MACC checks the current claim, worker and run epoch for resource locks. It
+compares a live session with its process identity, request, acquisition
+receipt and generation. An unverifiable lease stays fenced until release
+or verified dead-owner expiry.
+
+The coordinator rechecks temporary conflicts on ordinary scheduling ticks.
+Independent work can proceed while a retained phase waits. Waiting does not
+reserve another review or spend a performer retry. On restart MACC checks for
+surviving processes, captures and leases before reclaiming a dead worker.
+A supervisor can restart a previously stopped queue after checking the PRD,
+dependencies, retained assignment, review limit and current resource owners.
+The normal startup recovery and phase checks still apply.
+
+In Coordinator Live, retained rows remain visible. Only a verified performer
+or a live native phase counts as active. A saved running status without live
+evidence appears as STALE. HB is blank for inactive rows.
+
 If worker preparation publishes a new checkpoint during a launch check,
 MACC discards the stale preview and checks the affected response item again.
 It reloads decision authority, execution receipts, worker ownership and leases.

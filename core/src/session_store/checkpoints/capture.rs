@@ -18,17 +18,19 @@ fn version(db: &Connection, project: &str, identity: &Value) -> Result<Option<Ve
 
 // Do not treat a heartbeat or an unrelated registry update as a new owner.
 fn attempt(root: &Path, task: &str) -> Result<Option<Value>> {
-    Ok(recovery::registry(root)?.find_task(task).map(|t| {
-        let rt = &t.task_runtime;
-        json!([
-            rt.run_id,
-            rt.coordinator_epoch,
-            rt.claim_id,
-            rt.current_phase,
-            t.worktree_path(),
-            t.branch()
-        ])
-    }))
+    Ok(recovery::registry(root)?.find_task(task).map(assignment))
+}
+
+pub(in crate::session_store) fn assignment(t: &crate::coordinator::model::Task) -> Value {
+    let rt = &t.task_runtime;
+    json!({"run":rt.run_id,"epoch":rt.coordinator_epoch,"claim":rt.claim_id,
+           "phase":rt.current_phase,"worker":t.worktree_path(),"branch":t.branch()})
+}
+
+impl Scanned {
+    pub(in crate::session_store) fn assignment(&self) -> Option<&Value> {
+        self.reserved.attempt.as_ref()
+    }
 }
 
 pub(in crate::session_store) struct Reserved {

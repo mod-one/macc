@@ -246,3 +246,68 @@ fn parallel_publication_rejects_changes_in_every_slice() {
         assert!(inspect(root).unwrap().checkpoints.is_empty());
     }
 }
+
+#[test]
+fn reused_checkout_does_not_lend_its_capture_or_session_to_the_merged_task() {
+    use crate::coordinator::{model::TaskRegistry, worker_activity::ensure_available};
+    let temp = fixture();
+    let root = temp.path();
+    let other = root.join("worker-01");
+    let mut registry = TaskRegistry::from_value(&serde_json::json!({"tasks":[
+        {"id":"OLD","state":"merged","worktree":{"worktree_path":root},
+         "exclusive_resources":["code"],"task_runtime":{"claim_id":"old"}},
+        {"id":"B","state":"claimed","worktree":{"worktree_path":root},
+         "exclusive_resources":["docs"],"task_runtime":{"claim_id":"current","run_id":"run","coordinator_epoch":4}},
+        {"id":"VERIFY","state":"changes_requested","worktree":{"worktree_path":other},
+         "exclusive_resources":["code"],"task_runtime":{"claim_id":"fix","current_phase":"fix"}}
+    ]}))
+    .unwrap();
+    registry.recompute_resource_locks("now");
+    crate::coordinator::state::coordinator_state_registry_save(
+        root,
+        &Default::default(),
+        &registry.to_value().unwrap(),
+    )
+    .unwrap();
+    let verify = &registry.tasks[2];
+    let spec = &registry.tasks[1];
+    let mut capture = reservation::Capture::start(root, "B").unwrap();
+    capture.reserve_owned(root, root).unwrap();
+    ensure_available(root, &registry, verify).unwrap();
+    assert!(ensure_available(root, &registry, spec)
+        .unwrap_err()
+        .to_string()
+        .contains("checkpoint capture"));
+    drop(capture);
+    let request = context(root, "B", "performer", "fake");
+    let prepared = prepare(root, &request).unwrap();
+    let lease = acquire(root, &acquisition_request(&request, &prepared)).unwrap();
+    ensure_available(root, &registry, verify).unwrap();
+    assert!(ensure_available(root, &registry, spec)
+        .unwrap_err()
+        .to_string()
+        .contains("session lease"));
+    let mut stale = registry.clone();
+    stale.tasks[1].task_runtime.claim_id = Some("later".into());
+    assert!(ensure_available(root, &stale, verify)
+        .unwrap_err()
+        .to_string()
+        .contains("unverified"));
+    let (db, _) = db::active(root).unwrap();
+    db.execute("UPDATE session_requests SET generation=generation+1", [])
+        .unwrap();
+    assert!(ensure_available(root, &registry, verify)
+        .unwrap_err()
+        .to_string()
+        .contains("unverified"));
+    db.execute("UPDATE session_requests SET generation=generation-1", [])
+        .unwrap();
+    drop(db);
+    release(root, &lease.key, true).unwrap();
+    ensure_available(root, &registry, spec).unwrap();
+    let mut newer = registry.clone();
+    newer.tasks[1].task_runtime.coordinator_epoch = Some(5);
+    assert!(ensure_available(root, &newer, &newer.tasks[1]).is_err());
+    newer.recompute_resource_locks("later");
+    ensure_available(root, &newer, &newer.tasks[1]).unwrap();
+}

@@ -84,26 +84,12 @@ fn performer(
     context: &ContextPackage,
     run: &crate::coordinator_storage::CoordinatorRun,
 ) -> bool {
-    use crate::process_ownership::launched_group::Scope;
     let rt = &task.task_runtime;
-    let Some(group) = &rt.performer_group else {
-        return false;
-    };
     matches!(task.state.as_str(), "claimed" | "in_progress")
-        && rt.status.as_deref() == Some("running")
         && rt.claim_id.as_deref() == Some(&context.attempt_id)
         && rt.run_id.as_deref() == Some(&run.run_id)
         && rt.coordinator_epoch == Some(run.epoch)
-        && group.scope == Scope::PerformerGroup
-        && rt.pid == Some(group.leader.into())
-        && group
-            .matches_launch(&[
-                format!("MACC_EVENT_TASK_ID={}", task.id),
-                format!("MACC_CLAIM_ID={}", context.attempt_id),
-                format!("COORDINATOR_RUN_ID={}", run.run_id),
-                format!("COORDINATOR_EPOCH={}", run.epoch),
-            ])
-            .unwrap_or(false)
+        && task.live_performer()
 }
 
 // Without generation verification, fall through to normal retained validation.

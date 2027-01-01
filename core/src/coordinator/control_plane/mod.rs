@@ -13,6 +13,7 @@ pub(crate) mod phase_recovery;
 mod phase_runner;
 #[cfg(test)]
 mod quota_tests;
+pub(crate) mod resource_wait;
 #[cfg(test)]
 mod review_limit_tests;
 mod sanitize;

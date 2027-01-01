@@ -949,6 +949,7 @@ impl TaskRegistry {
                 .filter(|s| !s.is_empty())
                 .or(task.task_runtime.active_session_id.clone())
                 .unwrap_or_else(|| format!("unclaimed-{}", task.id));
+            let generation = task.resource_generation();
             let expires_at = task.task_runtime.lease_expires_at.clone();
             for resource in &task.exclusive_resources {
                 if resource.is_empty() {
@@ -960,6 +961,7 @@ impl TaskRegistry {
                         lock.task_id == task.id
                             && lock.claim_id == claim_id
                             && lock.worktree_path == worktree_path
+                            && lock.extra == generation
                     })
                     .map(|lock| lock.locked_at.clone())
                     .unwrap_or_else(|| now_iso.to_string());
@@ -971,7 +973,7 @@ impl TaskRegistry {
                         worktree_path: worktree_path.clone(),
                         locked_at,
                         expires_at: expires_at.clone(),
-                        extra: BTreeMap::new(),
+                        extra: generation.clone(),
                     },
                 );
             }

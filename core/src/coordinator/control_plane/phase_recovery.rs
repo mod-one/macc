@@ -110,6 +110,11 @@ fn recover(root: &Path, task: &mut Task, limit: Option<usize>, now: &str) -> Res
     if review && session_store::is_sqlite(root)? {
         session_store::recover(root)?;
         if let Some(worker) = task.worktree_path() {
+            if session_store::checkpoints::task_busy(root, &task.id)?
+                || session_store::checkpoints::worker_busy(root, Path::new(worker))?
+            {
+                return Err(crate::MaccError::Validation(format!("{} Checkpoint capture in progress; review reservation retained until publication",crate::prd_queue::reporting::RESOURCE_WAIT)));
+            }
             if session_store::worktree_leased(root, worker)? {
                 return Err(crate::MaccError::Validation(format!("{} Review reservation retained while the worker is leased; waiting for verified release or dead-owner expiry",crate::prd_queue::reporting::RESOURCE_WAIT)));
             }

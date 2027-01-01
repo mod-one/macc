@@ -14,6 +14,7 @@ mod progress_store;
 pub use probes::has_parked_checks;
 pub(crate) use probes::replay_parked;
 pub mod reporting;
+mod reporting_phase;
 pub use plan_registry::registry_for_plan;
 pub mod readiness;
 pub mod recovery;

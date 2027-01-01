@@ -3,6 +3,7 @@
 pub(crate) mod bundle;
 pub mod checkpoints;
 mod db;
+pub(crate) mod occupancy;
 pub(crate) use db::{
     active as active_database, readonly as readonly_database, snapshot as snapshot_database,
 };

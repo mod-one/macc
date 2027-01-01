@@ -50,8 +50,15 @@ fn available(key: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(in crate::session_store) fn worker_busy(root: &Path, worker: &Path) -> Result<bool> {
-    let key = worker_key(root, worker);
+pub(crate) fn worker_busy(root: &Path, worker: &Path) -> Result<bool> {
+    busy(worker_key(root, worker))
+}
+
+pub(crate) fn task_busy(root: &Path, task: &str) -> Result<bool> {
+    busy(task_key(root, task))
+}
+
+fn busy(key: PathBuf) -> Result<bool> {
     Ok(!matches!(key.try_exists(), Ok(false))
         && AdvisoryLock::try_acquire(&key, "checkpoint capture")?.is_none())
 }

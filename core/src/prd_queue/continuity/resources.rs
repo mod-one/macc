@@ -78,7 +78,8 @@ pub(super) fn reserved(
                 && crate::coordinator::phase_diagnostics::blocked_decision_id(task).is_none();
             let waiting = if (local_candidate || suspended(task)) && idle(task) {
                 match task.worktree_path() {
-                    Some(path) => !crate::session_store::worktree_leased(root, path)?,
+                    Some(path) => !crate::session_store::occupancy::inspect(root, path, registry)?
+                        .is_some_and(|owner| owner.holds_resources_for(&task.id)),
                     None => false,
                 }
             } else {

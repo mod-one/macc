@@ -486,3 +486,50 @@ fn retained_retries_reacquire_shared_resources_one_at_a_time() {
     assert_eq!(second.id, "CHILD");
     assert_eq!(second.resume_worktree.unwrap().path, "/retained/two");
 }
+
+#[test]
+fn stopped_fix_wait_rechecks_the_reused_worker_without_requeuing_or_buying_a_review() {
+    let (temp, mut config, mut progress, _, _store, _) =
+        staging_fixture(decisions::Consultation::NeverAsk);
+    let root = temp.path();
+    config.max_review_cycles = Some(2);
+    progress.status = "failed".into();
+    progress.reason=Some("Validation error: MACC-PRD-RESOURCE-WAIT task A awaits code held by DONE on /worker-02 (session lease still active)".into());
+    save(root, &progress).unwrap();
+    let mut registry=TaskRegistry::from_value(&json!({"tasks":[
+        {"id":"A","state":"changes_requested","exclusive_resources":["code","device"],
+         "worktree":{"worktree_path":"/worker-01","branch":"fix"},
+         "task_runtime":{"claim_id":"verify","status":"idle","current_phase":"fix","review_cycles":2}},
+        {"id":"CHILD","state":"claimed","exclusive_resources":["docs"],
+         "worktree":{"worktree_path":"/worker-02","branch":"spec"},
+         "task_runtime":{"claim_id":"spec","status":"running","current_phase":"dev","pid":std::process::id()}},
+        {"id":"DONE","state":"merged","exclusive_resources":["code"],"worktree":{"worktree_path":"/worker-02","branch":"old"}}
+    ]})).unwrap();
+    registry.recompute_resource_locks("now");
+    let persist = |registry: &TaskRegistry| {
+        crate::coordinator::state::coordinator_state_registry_save(
+            root,
+            &Default::default(),
+            &registry.to_value().unwrap(),
+        )
+        .unwrap();
+    };
+    persist(&registry);
+    let wait = reporting::retained_resource_wait(root, &config)
+        .unwrap()
+        .unwrap();
+    assert!(wait.released_tasks.is_empty());
+    assert!(wait.owners.iter().any(|o| o.contains("CHILD")));
+    registry.tasks[1].task_runtime.pid = Some(2_000_000_000);
+    persist(&registry);
+    let wait = reporting::retained_resource_wait(root, &config)
+        .unwrap()
+        .unwrap();
+    assert_eq!(wait.released_tasks, ["A"]);
+    let saved = transition::registry(root, &config).unwrap();
+    assert_eq!(saved.tasks[0], registry.tasks[0]);
+    config.max_review_cycles = Some(1);
+    assert!(reporting::retained_resource_wait(root, &config)
+        .unwrap()
+        .is_none());
+}

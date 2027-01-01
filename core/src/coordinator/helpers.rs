@@ -1381,7 +1381,14 @@ pub fn is_pid_running(pid: i64) -> bool {
     }
     #[cfg(unix)]
     {
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // EPERM still means the process exists. Only ESRCH proves absence.
+        unsafe {
+            libc::kill(pid, 0) == 0
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        }
     }
     #[cfg(not(unix))]
     {

@@ -211,6 +211,8 @@ pub struct CoordinatorRuntimeEvent {
 }
 
 pub struct CoordinatorRunState {
+    pub(crate) resource_waits: HashMap<String, (String, bool)>,
+    pub(crate) deferred_retries: Vec<super::control_plane::resource_wait::Retry>,
     pub(crate) phase_job: Option<super::control_plane::phase_job::PhaseJob>,
     pub(crate) activity_wake: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) pending_job_event: Option<CoordinatorJobEvent>,
@@ -366,6 +368,8 @@ impl CoordinatorRunState {
             replay_events: Vec::new(),
             replay_cursor: None,
             phase_job: None,
+            resource_waits: HashMap::new(),
+            deferred_retries: Vec::new(),
             activity_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
             pending_job_event: None,
             pending_merge_event: None,

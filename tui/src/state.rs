@@ -962,14 +962,15 @@ impl AppState {
                 .unwrap_or_default()
         });
         for task in &root.tasks {
-            let executing = activity.filter(|a| a.matches_task(task));
+            let executing = activity.filter(|a| a.matches_task(task) && a.phase != "dev");
+            let running = executing.is_some() || task.live_performer();
             let state = if task.state.is_empty() {
                 "todo".to_string()
             } else {
                 task.state.to_ascii_lowercase()
             };
             let runtime_status = task.task_runtime.status.as_deref().unwrap_or("-");
-            let is_live_active = executing.is_some()
+            let visible = executing.is_some()
                 || matches!(
                     state.as_str(),
                     "claimed"
@@ -982,7 +983,7 @@ impl AppState {
                 ) && !(state == "claimed" && runtime_status == "phase_done");
 
             // Blocked tasks remain actionable even without a typed resume check.
-            if is_live_active || state == "blocked" {
+            if visible || state == "blocked" {
                 let (model, effort) = self
                     .working_copy
                     .as_ref()
@@ -1001,6 +1002,18 @@ impl AppState {
                     }
                     row.phase = activity.phase.clone().into();
                     row.runtime_status = macc_core::coordinator::RuntimeStatus::Running;
+                    row.health = macc_core::coordinator::view_model::TaskHealth::Healthy;
+                    if task.current_phase() != activity.phase || runtime_status != "running" {
+                        row.heartbeat_age = None;
+                    }
+                } else if !running {
+                    // Retained work stays selectable. Its last performer heartbeat
+                    // cannot describe an idle phase or an unverified process.
+                    row.heartbeat_age = None;
+                    if matches!(runtime_status, "running" | "dispatched") {
+                        row.runtime_status = macc_core::coordinator::RuntimeStatus::Stale;
+                        row.health = macc_core::coordinator::view_model::TaskHealth::Stale;
+                    }
                 }
                 if state == "blocked" {
                     if let Some(worker) = row.worktree.as_deref() {
@@ -1029,7 +1042,7 @@ impl AppState {
                 snapshot.task_rows.push(row);
             }
             match state.as_str() {
-                _ if is_live_active => snapshot.active += 1,
+                _ if running => snapshot.active += 1,
                 "todo" => snapshot.todo += 1,
                 "claimed" => {
                     // Claimed + phase_done can happen after coordinator restart before reconciliation.
@@ -8127,6 +8140,24 @@ mod tests {
                 .active,
             0
         );
+    }
+
+    #[test]
+    fn stopped_run_does_not_count_dead_dev_or_idle_fix_as_running() {
+        let state = AppState::with_engine(Arc::new(NoopEngine::default()));
+        let registry = macc_core::coordinator::model::TaskRegistry::from_value(&serde_json::json!({"tasks":[
+            {"id":"SPEC","state":"claimed","task_runtime":{"pid":2000000000,"status":"running","current_phase":"dev","last_heartbeat":"2026-01-01T04:53:40Z"}},
+            {"id":"VERIFY","state":"changes_requested","task_runtime":{"status":"idle","current_phase":"fix","last_heartbeat":"2026-01-01T04:53:58Z"}}
+        ]})).unwrap();
+        let snapshot = state.snapshot_with_activity(&registry, None).unwrap();
+        assert_eq!(snapshot.active, 0);
+        assert_eq!(snapshot.task_rows.len(), 2);
+        assert_eq!(snapshot.task_rows[0].status_label(), "STALE");
+        assert_eq!(snapshot.task_rows[1].status_label(), "IDLE");
+        assert!(snapshot
+            .task_rows
+            .iter()
+            .all(|row| row.heartbeat_age.is_none()));
     }
 
     #[test]

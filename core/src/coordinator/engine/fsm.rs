@@ -272,6 +272,9 @@ pub trait ControlPlaneBackend {
     fn should_terminate_run(&self, _counts: &CoordinatorCounts) -> Option<String> {
         None
     }
+    fn waiting_for_resources(&self) -> bool {
+        false
+    }
     fn last_dispatch_failure(&self) -> Option<String> {
         None
     }
@@ -1436,11 +1439,34 @@ pub fn cleanup_dead_runtime_tasks_in_registry_with<F, G, H>(
     now: &str,
     heartbeat_grace_seconds: i64,
     mut is_pid_running: F,
+    has_terminal_result: G,
+    holds_unmerged_work: H,
+) -> Result<Vec<DeadRuntimeCleanupEntry>>
+where
+    F: FnMut(i64) -> bool,
+    G: FnMut(&str, &str) -> bool,
+    H: FnMut(&Task) -> Option<&'static str>,
+{
+    cleanup_dead_workers(
+        registry,
+        now,
+        heartbeat_grace_seconds,
+        |_, pid| is_pid_running(pid),
+        has_terminal_result,
+        holds_unmerged_work,
+    )
+}
+
+pub(crate) fn cleanup_dead_workers<F, G, H>(
+    registry: &mut Value,
+    now: &str,
+    heartbeat_grace_seconds: i64,
+    mut occupied: F,
     mut has_terminal_result: G,
     mut holds_unmerged_work: H,
 ) -> Result<Vec<DeadRuntimeCleanupEntry>>
 where
-    F: FnMut(i64) -> bool,
+    F: FnMut(&Task, i64) -> bool,
     G: FnMut(&str, &str) -> bool,
     H: FnMut(&Task) -> Option<&'static str>,
 {
@@ -1455,7 +1481,10 @@ where
             continue;
         };
         let runtime_status = task.runtime_status();
-        if runtime_status != RuntimeStatus::Running || is_pid_running(pid) {
+        if runtime_status != RuntimeStatus::Running
+            || task.manual_review_held()
+            || occupied(task, pid)
+        {
             continue;
         }
         // The process is gone -- but did it die, or did it finish? If a result
@@ -1754,7 +1783,10 @@ async fn run_control_plane_cycle<B: ControlPlaneBackend + ?Sized>(
         return Ok(ControlPlaneDecision::Complete);
     }
     let last_fail = backend.last_dispatch_failure();
-    if counts.active == 0 && counts.todo > 0 && backend.waiting_for_tools() {
+    if counts.active == 0
+        && counts.todo > 0
+        && (backend.waiting_for_tools() || backend.waiting_for_resources())
+    {
         controller.no_progress_cycles = 0;
         controller.previous_counts = None;
     }
@@ -1907,6 +1939,9 @@ impl ControlPlaneBackend for NativeControlPlaneBackend<'_> {
     }
     async fn on_cycle_start(&mut self, _cycle: usize) -> Result<()> {
         self.enter_stage("cycle setup")?;
+        for (_, seen) in self.run_state.resource_waits.values_mut() {
+            *seen = false;
+        }
         if self
             .coordinator
             .and_then(|c| c.decisions.as_ref())
@@ -2292,6 +2327,7 @@ impl ControlPlaneBackend for NativeControlPlaneBackend<'_> {
         dispatched: usize,
     ) -> Result<CoordinatorCounts> {
         self.enter_stage("refresh decisions and queue")?;
+        self.run_state.resource_waits.retain(|_, (_, seen)| *seen);
         self.last_cycle_progressed = advance.progressed || dispatched > 0;
         let mut snapshot = crate::coordinator::state::coordinator_state_snapshot(
             self.repo_root,
@@ -2376,6 +2412,9 @@ impl ControlPlaneBackend for NativeControlPlaneBackend<'_> {
         None
     }
 
+    fn waiting_for_resources(&self) -> bool {
+        !self.run_state.resource_waits.is_empty()
+    }
     fn last_dispatch_failure(&self) -> Option<String> {
         self.run_state.last_dispatch_failure.clone()
     }

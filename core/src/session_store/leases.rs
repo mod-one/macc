@@ -52,7 +52,7 @@ pub(super) fn validate_import_identity(root: &Path, value: &Value) -> Result<()>
 }
 // Only a confirmed absence authorizes expiry. EPERM, a reused PID or
 // unverifiable process metadata must keep the lease fenced.
-fn confirmed_absent(pid: i64) -> bool {
+pub(super) fn confirmed_absent(pid: i64) -> bool {
     #[cfg(unix)]
     {
         let Ok(pid) = libc::pid_t::try_from(pid) else {
@@ -312,7 +312,8 @@ pub fn acquire(root: &Path, request: &AcquireRequest) -> Result<LeaseGrant> {
         } else {
             "session_reused"
         },
-        json!({"generation":generation,"role":v["role"],"tool":v["tool_id"],"task":v["task_id"],"checkpoint_id":request.checkpoint_id}),
+        json!({"generation":generation,"role":v["role"],"tool":v["tool_id"],"task":v["task_id"],"checkpoint_id":request.checkpoint_id,
+               "assignment": scanned.as_ref().and_then(|s| s.assignment())}),
     )?;
     sql(tx.commit())?;
     Ok(LeaseGrant {

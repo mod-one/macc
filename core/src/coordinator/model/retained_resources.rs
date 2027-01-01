@@ -1,7 +1,46 @@
 //! Preserve parked workers' exclusive resources when recomputing active locks.
 use super::*;
 
+impl Task {
+    pub(super) fn resource_generation(&self) -> BTreeMap<String, Value> {
+        let rt = &self.task_runtime;
+        let mut stamp = BTreeMap::new();
+        if let Some(id) = &rt.run_id {
+            stamp.insert("run_id".into(), Value::String(id.clone()));
+        }
+        if let Some(epoch) = rt.coordinator_epoch {
+            stamp.insert("coordinator_epoch".into(), Value::from(epoch));
+        }
+        stamp
+    }
+}
+
 impl ResourceLock {
+    /// Old snapshots do not have a run stamp. Present fields must agree
+    /// until the writer recomputes locks from the current assignments.
+    pub(crate) fn matches_assignment(&self, task: &Task) -> bool {
+        let rt = &task.task_runtime;
+        let claim = rt
+            .claim_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(rt.active_session_id.as_deref());
+        self.task_id == task.id
+            && claim.map_or_else(
+                || self.claim_id == format!("unclaimed-{}", task.id),
+                |c| c == self.claim_id,
+            )
+            && self.worktree_path == task.worktree_path().unwrap_or_default()
+            && self
+                .extra
+                .get("run_id")
+                .is_none_or(|v| v.as_str() == rt.run_id.as_deref())
+            && self
+                .extra
+                .get("coordinator_epoch")
+                .is_none_or(|v| v.as_i64() == rt.coordinator_epoch)
+    }
+
     pub(crate) fn retained_owner(&self) -> Option<&str> {
         if self.claim_id != "retained-prd" {
             return None;

@@ -40,6 +40,56 @@ pub(crate) fn process_active(task: &Task) -> Result<bool> {
     Ok(false)
 }
 
+/// Process liveness and task liveness differ when a worker has been reused.
+/// No PID-only fallback for the Live view: the same number can be recycled.
+impl Task {
+    pub fn live_performer(&self) -> bool {
+        let rt = &self.task_runtime;
+        let (Some(group), Some(claim), Some(run), Some(epoch)) = (
+            &rt.performer_group,
+            &rt.claim_id,
+            &rt.run_id,
+            rt.coordinator_epoch,
+        ) else {
+            return false;
+        };
+        if !self.is_active()
+            || self.runtime_status() != RuntimeStatus::Running
+            || group.scope != super::runtime::Scope::PerformerGroup
+            || rt.pid != Some(group.leader.into())
+            || claim.is_empty()
+            || run.is_empty()
+            || epoch <= 0
+        {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        return group
+            .matches_launch(&[
+                format!("MACC_EVENT_TASK_ID={}", self.id),
+                format!("MACC_CLAIM_ID={claim}"),
+                format!("COORDINATOR_RUN_ID={run}"),
+                format!("COORDINATOR_EPOCH={epoch}"),
+            ])
+            .unwrap_or(false);
+        #[cfg(not(target_os = "linux"))]
+        group.is_running().unwrap_or(false)
+    }
+}
+
+/// A dead launcher alone does not release a worker. Check remaining writers
+/// before the recovery sweep inspects Git or changes an assignment.
+pub(crate) fn occupied(root: &Path, task: &Task) -> Result<bool> {
+    Ok(process_active(task)?
+        || super::control_plane::phase_owner::busy(root, task)?
+        || crate::session_store::checkpoints::task_busy(root, &task.id)?
+        || task
+            .worktree_path()
+            .map(|w| crate::session_store::worktree_leased(root, w))
+            .transpose()?
+            .unwrap_or(false))
+}
+
 pub(crate) fn idle(task: &Task) -> bool {
     !task.is_active()
         && !matches!(
@@ -91,6 +141,25 @@ pub(crate) fn ensure_available(
             lock.describe(name)
         )));
     }
+    if crate::session_store::checkpoints::task_busy(root, &candidate.id)? {
+        return Err(MaccError::Validation(format!(
+            "{RESOURCE_WAIT} task {} awaits worktree (checkpoint capture in progress)",
+            candidate.id
+        )));
+    }
+    // A task ID can survive a reassignment. Never treat a different
+    // claim's reservation as our own just because the ID still matches.
+    for name in &candidate.exclusive_resources {
+        if let Some(lock) = registry.resource_locks.get(name) {
+            if lock.task_id == candidate.id && !lock.matches_assignment(candidate) {
+                return Err(MaccError::Validation(format!(
+                    "{RESOURCE_WAIT} task {} awaits {name} (assignment changed)",
+                    candidate.id
+                )));
+            }
+        }
+    }
+    use crate::session_store::occupancy::{self, Occupancy};
     for owner in &registry.tasks {
         let Some(path) = owner.worktree_path() else {
             continue;
@@ -100,20 +169,49 @@ pub(crate) fn ensure_available(
             .exclusive_resources
             .iter()
             .find(|r| !r.is_empty() && candidate.exclusive_resources.contains(r));
-        let same_checkout = candidate
-            .worktree_path()
-            .is_some_and(|candidate_path| candidate_path == path);
+        let same_checkout = candidate.worktree_path().is_some_and(|candidate_path| {
+            candidate_path == path
+                || super::worktree_roles::same_path(Path::new(candidate_path), Path::new(path))
+        });
         if !same && !same_checkout && shared.is_none() {
             continue;
         }
         let reason = if !same && owner.is_active() {
             "active claim"
-        } else if process_active(owner)? {
-            "performer group still draining"
-        } else if crate::session_store::worktree_leased(root, path)? {
-            "session lease still active"
+        } else if process_active(owner).or_else(|error| match error {
+            MaccError::Io { source, .. }
+                if source.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                Ok(true)
+            }
+            other => Err(other),
+        })? {
+            "performer group active or still draining"
         } else {
-            continue;
+            // Historical assignments keep their paths for evidence. A path
+            // collision always fences files, never transfers resource ownership.
+            let Some(occupied) = occupancy::inspect(root, path, registry)? else {
+                continue;
+            };
+            if !same_checkout && !same && !occupied.holds_resources_for(&owner.id) {
+                continue;
+            }
+            let detail = match occupied {
+                Occupancy::Capture => "checkpoint capture in progress".to_owned(),
+                Occupancy::Session { task, generation } => {
+                    format!("session lease for {task}, generation {generation}")
+                }
+                Occupancy::Unverified => "unverified session lease owner".to_owned(),
+            };
+            return Err(MaccError::Validation(format!(
+                "{RESOURCE_WAIT} task {} awaits {} on {path} ({detail})",
+                candidate.id,
+                if same_checkout {
+                    "worktree"
+                } else {
+                    shared.map(String::as_str).unwrap_or("worktree")
+                }
+            )));
         };
         return Err(MaccError::Validation(format!(
             "{RESOURCE_WAIT} task {} awaits {} held by {} on {path} ({reason})",
