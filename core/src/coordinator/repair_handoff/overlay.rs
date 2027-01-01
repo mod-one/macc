@@ -9,6 +9,69 @@ pub struct Overlay {
 }
 
 impl Overlay {
+    /// Start a correction from the worker's complete tree, including unstaged
+    /// and untracked files. The original index stays pinned separately.
+    pub async fn isolate(root: &Path, task: &Task, target: &str, dest: &Path) -> Result<Self> {
+        task.require_released()?;
+        let (worker, _, _lock) = owned_worker(root, task)?;
+        let advance = Advance::plan(worker, target, "worker", false, None).await?;
+        let snapshot = merge::commit(
+            worker,
+            &advance.merged,
+            target,
+            "wip: retained correction input",
+        )?;
+        merge::clone_at(root, dest, &snapshot)?;
+        Ok(Self {
+            revision: super::super::control::task_revision(task)?,
+            merged: advance.merged.clone(),
+            advance,
+            snapshot,
+        })
+    }
+
+    /// Import only the staged delta through a private index. Do not fetch
+    /// branches from an agent-controlled clone or write the worker's index.
+    pub fn capture_correction(&mut self, root: &Path, dest: &Path) -> Result<()> {
+        let expected = git(dest, &["write-tree"])?;
+        if git(dest, &["rev-parse", "HEAD"])? != self.snapshot || expected == self.advance.merged {
+            return Err(MaccError::Validation(
+                "Correction changed HEAD or left the worker unchanged".into(),
+            ));
+        }
+        let diff = tempfile::NamedTempFile::new().map_err(crate::persistent::error)?;
+        let file = diff
+            .path()
+            .to_str()
+            .ok_or_else(|| MaccError::Validation("Invalid temporary path".into()))?;
+        git(
+            dest,
+            &[
+                "diff",
+                "--cached",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--binary",
+                "--full-index",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                &format!("--output={file}"),
+                &self.snapshot,
+            ],
+        )?;
+        let index = checkout::PrivateIndex::new(root)?;
+        index.run(root, &["read-tree", &self.advance.merged])?;
+        index.run(root, &["apply", "--cached", "--whitespace=nowarn", file])?;
+        if index.run(root, &["write-tree"])? != expected {
+            return Err(MaccError::Validation(
+                "Imported correction differs from staged worker candidate".into(),
+            ));
+        }
+        self.merged = expected;
+        Ok(())
+    }
+
     /// Reconcile both sides against the same reference before computing the
     /// supervisor delta. No live branch or index changes during validation.
     pub async fn preview(
@@ -73,7 +136,9 @@ impl Overlay {
     }
 
     pub(crate) fn apply(&self, root: &Path, task: &Task, reference: &str) -> Result<String> {
-        if self.revision != super::super::control::task_revision(task)? {
+        if self.merged == self.advance.merged
+            || self.revision != super::super::control::task_revision(task)?
+        {
             return Err(MaccError::Validation(
                 "Stale supervisor handoff; task changed".into(),
             ));

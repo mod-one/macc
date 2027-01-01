@@ -133,7 +133,7 @@ pub(super) async fn intervene(
     if let Some(diagnosis) = publication.filter(|_| restart_now) {
         report.detail = diagnosis.summary.clone();
         report.diagnosis = Some(diagnosis);
-        // Keep the original E902 and claim until native sync verifies the
+        // Keep the original failure and claim until native sync verifies the
         // checkpoint. A generic unblock would erase the invocation binding.
         if config.auto_restart && restart_allowed {
             report.restart_only = true;
@@ -390,6 +390,33 @@ pub(super) async fn intervene(
     )?;
     report.worktree = Some(worktree.clone());
     agent.prepare_settings(&worktree)?;
+    // A previous reference-only attempt may have left unrelated changes in
+    // the supervisor slot. Never mix them into this worker's correction.
+    let mut correction = None;
+    if candidate.is_none() {
+        if let [task] = report.incident.tasks.as_slice() {
+            if super::worker_patch::correction(task)
+                && macc_core::coordinator::decisions::pending_for_task(&paths.root, &task.id)?
+                    .is_none()
+            {
+                correction = Some(
+                    super::worker_patch::Preview::isolate(&paths.root, task, &target.base, &agent)
+                        .await?,
+                );
+                report.diagnosis = None;
+            }
+        }
+    }
+    let capture_bindings = |incident: &incident::Incident| {
+        macc_core::coordinator::resume_check::DiagnosisSnapshot::capture(
+            &paths.root,
+            canonical.automation.coordinator.as_ref(),
+            &incident.tasks,
+        )
+    };
+    let mut bindings = correction
+        .as_ref()
+        .map(|_| capture_bindings(&report.incident));
     let activity = if report.diagnosis.is_some() {
         "Reusing the recorded diagnosis".to_string()
     } else {
@@ -405,7 +432,7 @@ pub(super) async fn intervene(
         let result = repair::diagnose(
             &agent,
             &paths.root,
-            &worktree,
+            correction.as_ref().map_or(worktree.as_path(), |p| p.path()),
             dir,
             &report.incident,
             canonical.automation.coordinator.as_ref(),
@@ -431,6 +458,9 @@ pub(super) async fn intervene(
         result?
     };
     progress.policy.ensure_not_stopped(paths)?;
+    if let Some(input) = &correction {
+        input.check_tree()?;
+    }
     for id in deferred {
         if !diagnosis.related_task_ids.contains(&id) {
             diagnosis.related_task_ids.push(id)
@@ -484,6 +514,30 @@ pub(super) async fn intervene(
             return restart_only(paths, canonical, report, lock, &progress, &ids).await;
         }
     }
+    // An older agent may request product input without an owner packet even
+    // after the protocol retry. Never reinterpret an external or technical wait.
+    if diagnosis.requires_human
+        && diagnosis.external_prerequisites.is_empty()
+        && diagnosis.resume_check_ids.is_empty()
+        && diagnosis.unavailable_tool.is_none()
+        && diagnosis.retry_at.is_none()
+        && report
+            .incident
+            .tasks
+            .iter()
+            .any(macc_core::coordinator::phase_diagnostics::retained_fix_obstacle)
+    {
+        if let Some(binding) = bindings.as_ref() {
+            return super::owner_wait::clarify(
+                paths,
+                canonical.automation.coordinator.as_ref(),
+                report,
+                &diagnosis,
+                binding,
+                &diagnosis.summary,
+            );
+        }
+    }
     if diagnosis.requires_human || !diagnosis.repairable {
         return Err(MaccError::Validation(format!(
             "Intervention escalated: {}",
@@ -527,8 +581,51 @@ pub(super) async fn intervene(
     let revalidate = candidate
         .as_ref()
         .is_some_and(|c| c.diagnosis.task_ids == diagnosis.task_ids && c.worktree == worktree);
-    let verified =
-        repair::fix(&agent, &progress, &worktree, &diagnosis, report, revalidate).await?;
+    if let [id] = diagnosis.task_ids.as_slice() {
+        if let Some(task) = report
+            .incident
+            .tasks
+            .iter()
+            .find(|t| t.id == *id && super::worker_patch::correction(t))
+        {
+            if !source_repair_refs.is_empty() || revalidate {
+                return Err(MaccError::Validation(
+                    "A retained correction cannot replace a governed source publication".into(),
+                ));
+            }
+            if correction.is_none() {
+                bindings = Some(capture_bindings(&report.incident));
+                correction = Some(
+                    super::worker_patch::Preview::isolate(&paths.root, task, &target.base, &agent)
+                        .await?,
+                );
+            }
+        }
+    }
+    let verified = match repair::fix(
+        &agent, &progress, &worktree, &diagnosis, report, revalidate, correction,
+    )
+    .await?
+    {
+        repair::Outcome::Verified(verified) => verified,
+        repair::Outcome::Clarify(question) => {
+            progress.policy.ensure_not_stopped(paths)?;
+            let Some(bindings) = bindings else {
+                return Err(MaccError::Validation(format!(
+                    "{}: {question}",
+                    repair::HUMAN_DECISION
+                )));
+            };
+            return super::owner_wait::clarify(
+                paths,
+                canonical.automation.coordinator.as_ref(),
+                report,
+                &diagnosis,
+                &bindings,
+                &question,
+            );
+        }
+    };
     let proof = verified.proof;
     if let Some(patch) = verified.patch {
         progress.policy.ensure_not_stopped(paths)?;
@@ -556,7 +653,7 @@ pub(super) async fn intervene(
             task,
             &patch,
         )?;
-        report.detail=format!("Validated correction returned to {id} as unfinished work. Native dev and acceptance required.");
+        report.detail=format!("Validated correction returned to {id} as unfinished work. Resume {} on the retained worker. Acceptance remains open.",task.current_phase());
         report.status = "ready_to_resume".into();
         if config.auto_restart && restart_allowed {
             restart(paths, canonical, report, lock, &progress, None).await?;
@@ -752,7 +849,8 @@ async fn restart(
         && (macc_core::prd_queue::reporting::is_resource_wait(&report.incident.reason)
             || report.incident.tasks.iter().any(|t| {
                 ids.contains(&t.id)
-                    && t.task_runtime.last_error_code.as_deref() == Some("E902")
+                    && (t.task_runtime.last_error_code.as_deref() == Some("E902")
+                        || macc_core::coordinator::phase_diagnostics::retained_fix_obstacle(t))
                     && t.task_runtime.extra.contains_key("decision_context")
             }));
     let wait_seconds = if native {

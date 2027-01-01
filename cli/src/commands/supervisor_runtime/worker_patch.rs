@@ -4,8 +4,13 @@ use super::{
     candidate, repair::Diagnosis, repair_changes, repair_evidence, report::Intervention, scope,
     tool::Agent,
 };
+use macc_core::coordinator::{model::Task, phase_diagnostics::worker_patch_candidate};
 use macc_core::{coordinator::repair_handoff::Overlay, MaccError, Result};
 use std::path::Path;
+
+pub(super) fn correction(task: &Task) -> bool {
+    task.current_phase() == "fix" && worker_patch_candidate(task) && !scope::waiting(task)
+}
 
 pub(super) fn prepare_checkout(root: &Path, dest: &Path, agent: Option<&Agent>) -> Result<()> {
     let local = dest.join(".macc");
@@ -48,6 +53,35 @@ impl Preview {
         self.checkout.path()
     }
 
+    pub async fn isolate(root: &Path, task: &Task, target: &str, agent: &Agent) -> Result<Self> {
+        let checkout = tempfile::tempdir().map_err(|e| super::io(root, e))?;
+        let patch = Overlay::isolate(root, task, target, checkout.path()).await?;
+        prepare_checkout(root, checkout.path(), Some(agent))?;
+        let input = Self { checkout, patch };
+        input.check_tree()?;
+        Ok(input)
+    }
+
+    pub fn capture(&mut self, root: &Path, task: &Task, report: &Intervention) -> Result<()> {
+        let paths = candidate::checked_paths(self.path())?;
+        if let Some(path) = paths
+            .iter()
+            .find(|p| !macc_core::coordinator::precondition_scope::writable(task, p))
+        {
+            return Err(MaccError::Validation(format!(
+                "Correction outside {} change scope at {path}. Worker preserved.",
+                task.id
+            )));
+        }
+        for (id, path) in repair_changes::overlaps(self.path(), &report.incident)? {
+            if id != task.id {
+                return Err(repair_changes::refusal(&id, &path));
+            }
+        }
+        self.patch.capture_correction(root, self.checkout.path())?;
+        self.check()
+    }
+
     pub async fn prepare(
         root: &Path,
         slot: &Path,
@@ -69,10 +103,8 @@ impl Preview {
         if owners.len() != 1
             || diagnosis.task_ids.as_slice() != [id.as_str()]
             || scope::waiting(task)
-            || task.state != "blocked"
+            || !worker_patch_candidate(task)
             || task.current_phase() != "dev"
-            || task.task_runtime.last_error_code.as_deref() != Some("E902")
-            || task.task_runtime.completion_kind.as_deref() != Some("error_with_changes")
         {
             return Err(repair_changes::refusal(id, path));
         }
@@ -88,13 +120,18 @@ impl Preview {
     }
 
     pub fn check(&self) -> Result<()> {
+        self.check_tree()?;
+        repair_evidence::require_changes(self.path())
+    }
+
+    pub fn check_tree(&self) -> Result<()> {
         let state = repair_evidence::snapshot(self.path())?;
         if state["index_tree"] != self.patch.tree() || state["content_tree"] != self.patch.tree() {
             return Err(MaccError::Validation(
                 "Integrated worker candidate changed during validation; handoff refused".into(),
             ));
         }
-        repair_evidence::require_changes(self.path())
+        Ok(())
     }
 }
 
@@ -111,10 +148,7 @@ pub(super) fn select_owner(
         diagnosis.task_ids.contains(&t.id)
             && t.has_worktree_attached()
             && !scope::waiting(t)
-            && t.state == "blocked"
-            && t.current_phase() == "dev"
-            && t.task_runtime.last_error_code.as_deref() == Some("E902")
-            && t.task_runtime.completion_kind.as_deref() == Some("error_with_changes")
+            && worker_patch_candidate(t)
     }) else {
         return;
     };
@@ -141,4 +175,25 @@ fn separate_workers_cannot_share_a_delivery_patch() {
     select_owner(&mut diagnosis, &incident);
     assert_eq!(diagnosis.task_ids, ["A"]);
     assert_eq!(diagnosis.related_task_ids, ["B"]);
+}
+
+#[test]
+fn retained_corrections_exclude_governed_or_out_of_scope_failures() {
+    let mut task: Task = serde_json::from_value(serde_json::json!({
+        "id":"A","state":"blocked","worktree":{"worktree_path":"worker-01"},
+        "task_runtime":{"current_phase":"fix","last_error_code":"E902","completion_kind":"error_with_changes"}
+    })).unwrap();
+    assert!(correction(&task));
+    task.task_runtime.last_error_code = Some("E903".into());
+    task.task_runtime.last_error_origin = Some("precondition".into());
+    task.task_runtime.completion_kind = Some("precondition_unmet".into());
+    task.task_runtime.unmet_preconditions = vec!["DM_PENDING: approval required".into()];
+    assert!(!correction(&task));
+    task.task_runtime.unmet_preconditions = vec!["Missing replay behavior".into()];
+    assert!(correction(&task));
+    task.task_runtime.extra.insert(
+        "out_of_scope_fix".into(),
+        serde_json::json!({"paths":["other.txt"]}),
+    );
+    assert!(!correction(&task));
 }

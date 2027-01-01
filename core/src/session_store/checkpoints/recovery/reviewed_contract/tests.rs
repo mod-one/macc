@@ -79,10 +79,31 @@ impl Fixture {
         edit_graph: impl FnOnce(&mut Value),
         candidate: impl FnOnce(&Path, &Path),
     ) -> Self {
-        let phase = if owner.is_some() { "dev" } else { "fix" };
+        Self::with_phase(
+            instruction,
+            ask_before_finish,
+            scope,
+            future,
+            owner.map(|q| (q, "dev")),
+            edit_graph,
+            candidate,
+        )
+    }
+
+    fn with_phase(
+        instruction: bool,
+        ask_before_finish: bool,
+        scope: dm::InstructionScope,
+        future: bool,
+        owner: Option<(&dm::OwnerQuestion, &str)>,
+        edit_graph: impl FnOnce(&mut Value),
+        candidate: impl FnOnce(&Path, &Path),
+    ) -> Self {
+        let phase = owner.map_or("fix", |(_, phase)| phase);
+        let owner = owner.map(|(q, _)| q);
         let (root, id, _) = super::super::tests::setup_with_prd(|graph| {
             edit_graph(graph);
-            if owner.is_some() {
+            if phase == "dev" {
                 graph["tasks"][0]["device_phase"] =
                     json!({"mode":"session","platform":"android","covers":["B"]});
             }
@@ -255,9 +276,15 @@ impl Fixture {
         } else {
             let d = if let Some(q) = owner {
                 let rt = &mut task.task_runtime;
-                rt.set_last_error_details("E902", "performer", "Acceptance incomplete");
-                rt.completion_kind = Some("error_with_changes".into());
-                rt.current_phase = None;
+                if phase == "fix" {
+                    rt.set_last_error_details("E903", "precondition", "Missing product rule");
+                    rt.completion_kind = Some("precondition_unmet".into());
+                    rt.unmet_preconditions = vec!["Missing product rule".into()];
+                } else {
+                    rt.set_last_error_details("E902", "performer", "Acceptance incomplete");
+                    rt.completion_kind = Some("error_with_changes".into());
+                    rt.current_phase = None;
+                }
                 rt.claim_id = Some("retained-dev".into());
                 let mut binding = checkpoint.decision_context.clone().unwrap();
                 binding["attempt_id"] = json!("retained-dev");
@@ -871,6 +898,21 @@ fn keep_question() -> dm::OwnerQuestion {
         investigated: vec!["Read the contract".into()],
         recommendation: "Confirm participant scope".into(),
     }
+}
+
+#[test]
+fn applied_owner_replan_resumes_retained_fix_precondition() {
+    let mut f = Fixture::with_phase(
+        false,
+        false,
+        dm::InstructionScope::Task,
+        false,
+        Some((&keep_question(), "fix")),
+        |_| {},
+        |_, _| {},
+    );
+    f.propose_replan();
+    assert_retained_fix_resumes(f);
 }
 
 #[test]

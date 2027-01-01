@@ -42,7 +42,8 @@ impl DiagnosisSnapshot {
             || task.blocked_on_external.is_some()
             || phase_diagnostics::decision_wait_id(task).is_some()
             || rt.pid.is_some()
-            || !rt.unmet_preconditions.is_empty()
+            || (!rt.unmet_preconditions.is_empty()
+                && !phase_diagnostics::retained_fix_obstacle(task))
             || rt.resume_checks != reported.task_runtime.resume_checks
             || binding::anchor(&prd, task, &contract, Some(head))? != original.anchor
         {
@@ -138,6 +139,65 @@ mod tests {
             recommendation: "Retain existing limits".into(),
         };
         (tmp, c, task, question)
+    }
+
+    #[test]
+    fn retained_fix_question_preserves_work_and_does_not_override_a_second_gate() {
+        let (tmp, c, mut task, q) = fixture();
+        let root = tmp.path();
+        let worker = root.join(".macc/worktree/worker-01");
+        assert!(crate::git::run_git_output_mapped(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "ai/test/worker-01",
+                worker.to_str().unwrap()
+            ],
+            "fixture"
+        )
+        .unwrap()
+        .status
+        .success());
+        std::fs::create_dir_all(worker.join(".macc")).unwrap();
+        std::fs::write(worker.join(".macc/worktree.json"),json!({"id":"worker-01","slug":"worker-01","tool":"test","base":"main","branch":"ai/test/worker-01"}).to_string()).unwrap();
+        task.worktree = Some(crate::coordinator::model::TaskWorktree {
+            worktree_path: Some(worker.display().to_string()),
+            branch: Some("ai/test/worker-01".into()),
+            ..Default::default()
+        });
+        let rt = &mut task.task_runtime;
+        rt.current_phase = Some("fix".into());
+        rt.last_error_code = Some("E903".into());
+        rt.last_error_origin = Some("precondition".into());
+        rt.completion_kind = Some("precondition_unmet".into());
+        rt.unmet_preconditions = vec!["E903: ambiguous rule".into(), "external gate".into()];
+        let ask = |task: &Task| {
+            state::coordinator_state_registry_save(
+                root,
+                &Default::default(),
+                &json!({"tasks":[task]}),
+            )
+            .unwrap();
+            DiagnosisSnapshot::capture(root, Some(&c), std::slice::from_ref(task)).ask_owner(
+                root,
+                Some(&c),
+                task,
+                &q,
+            )
+        };
+        assert!(ask(&task).is_err());
+        task.task_runtime.unmet_preconditions.pop();
+        let d = ask(&task).unwrap();
+        assert_eq!(d.status, "pending_human");
+        assert_eq!(ask(&task).unwrap().id, d.id);
+        let held = dm::registry(root).unwrap().tasks.remove(0);
+        assert_eq!(held.state, "blocked");
+        assert_eq!(
+            held.task_runtime.unmet_preconditions,
+            task.task_runtime.unmet_preconditions
+        );
     }
 
     #[test]

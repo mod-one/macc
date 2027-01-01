@@ -637,11 +637,14 @@ fn historical_scoped_prd_is_recovered_without_ai_with_manual_restart_policy() {
     );
 }
 
-#[test]
-fn owner_question_allows_isolated_repair_but_no_publication_or_worker_restart() {
+fn retained_worker(
+    root: &Path,
+) -> (
+    std::path::PathBuf,
+    SqliteStorage,
+    macc_core::config::CoordinatorConfig,
+) {
     use macc_core::coordinator::{decisions as dm, model::TaskWorktree};
-    let temp = fixture(false);
-    let root = temp.path();
     let paths = ProjectPaths::from_root(root);
     let mut cfg = macc_core::load_canonical_config(&paths.config_path).unwrap();
     cfg.automation.supervisor.as_mut().unwrap().auto_restart = false;
@@ -690,6 +693,116 @@ fn owner_question_allows_isolated_repair_but_no_publication_or_worker_restart() 
         base_branch: Some("master".into()),
         ..Default::default()
     });
+    db.save_snapshot(&snapshot).unwrap();
+    (worker, db, c)
+}
+
+fn stopped_fix(root: &Path) -> (std::path::PathBuf, SqliteStorage) {
+    let (worker, db, _) = retained_worker(root);
+    std::fs::write(worker.join("defect.txt"), "unfinished").unwrap();
+    let mut snapshot = db.load_snapshot().unwrap();
+    let task = &mut snapshot.registry.tasks[0];
+    task.task_runtime.last_error_origin = Some("precondition".into());
+    task.task_runtime.completion_kind = Some("precondition_unmet".into());
+    task.task_runtime.current_phase = Some("fix".into());
+    task.task_runtime.last_error = Some("Missing acceptance rule".into());
+    task.extra.insert(
+        "change_scope".into(),
+        json!({"allowed_paths":["defect.txt"]}),
+    );
+    db.save_snapshot(&snapshot).unwrap();
+    let script = root.join(".macc/fake-agent.sh");
+    let fake = std::fs::read_to_string(&script).unwrap();
+    std::fs::write(
+        script,
+        fake.replace(
+            "case \"$1\" in",
+            "test \"$(cat evidence.txt)\" = retained || exit 8\ncase \"$1\" in",
+        ),
+    )
+    .unwrap();
+    (worker, db)
+}
+
+fn fix_outcome(root: &Path) -> Value {
+    wait_for(|| {
+        report(root).is_some_and(|v| {
+            matches!(
+                v["intervention"]["status"].as_str(),
+                Some("escalated" | "ready_to_resume" | "waiting_condition")
+            )
+        })
+    });
+    report(root).unwrap()["intervention"].take()
+}
+
+#[test]
+fn retained_fix_validation_returns_only_the_combined_tree_to_its_owner() {
+    let temp = fixture(false);
+    let root = temp.path();
+    let (worker, db) = stopped_fix(root);
+    let _supervisor = start(root);
+    let i = fix_outcome(root);
+    assert_eq!(i["status"], "ready_to_resume", "{i}");
+    assert!(i["commit"].is_null() && i["restart_pid"].is_null());
+    assert_eq!(
+        std::fs::read_to_string(root.join("defect.txt")).unwrap(),
+        "broken\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worker.join("defect.txt")).unwrap(),
+        "fixed\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worker.join("evidence.txt")).unwrap(),
+        "retained"
+    );
+    let task = db.load_snapshot().unwrap().registry.tasks.remove(0);
+    assert_eq!(task.state, "changes_requested");
+    assert_eq!(task.current_phase(), "fix");
+}
+
+#[test]
+fn retained_fix_verifier_question_opens_inbox_without_installing_candidate() {
+    use macc_core::coordinator::decisions as dm;
+    let temp = fixture(false);
+    let root = temp.path();
+    let (worker, db) = stopped_fix(root);
+    let script = root.join(".macc/fake-agent.sh");
+    let fake = std::fs::read_to_string(&script).unwrap();
+    std::fs::write(
+        script,
+        fake.replace("verified", "needs_decision").replace(
+            "fixture root corrected and regression command passed",
+            "Which historical behavior applies?",
+        ),
+    )
+    .unwrap();
+    let _supervisor = start(root);
+    let i = fix_outcome(root);
+    assert_eq!(i["status"], "waiting_condition", "{i}");
+    let d = dm::pending_for_task(root, "ROOT").unwrap().unwrap();
+    assert!(d.question.contains("historical behavior"));
+    assert_eq!(d.status, "pending_human");
+    assert!(i["next_action"].as_str().unwrap().contains(&d.id));
+    assert_eq!(
+        std::fs::read_to_string(worker.join("defect.txt")).unwrap(),
+        "unfinished"
+    );
+    assert_eq!(
+        db.load_snapshot().unwrap().registry.tasks[0].state,
+        "blocked"
+    );
+}
+
+#[test]
+fn owner_question_allows_isolated_repair_but_no_publication_or_worker_restart() {
+    use macc_core::coordinator::decisions as dm;
+    let temp = fixture(false);
+    let root = temp.path();
+    let (worker, db, c) = retained_worker(root);
+    let mut snapshot = db.load_snapshot().unwrap();
+    let task = &mut snapshot.registry.tasks[0];
     task.task_runtime.unmet_preconditions.clear();
     task.task_runtime.last_error_code = Some("E902".into());
     task.task_runtime.completion_kind = Some("error_with_changes".into());
@@ -798,4 +911,72 @@ fn owner_question_allows_isolated_repair_but_no_publication_or_worker_restart() 
     assert!(decisions
         .iter()
         .any(|d| !d.is_owner_question() && d.status == "resolved"));
+}
+
+#[test]
+fn retained_fix_must_pass_combined_validation_before_installation() {
+    let temp = fixture(false);
+    let root = temp.path();
+    let (worker, db) = stopped_fix(root);
+    let paths = ProjectPaths::from_root(root);
+    let mut cfg = macc_core::load_canonical_config(&paths.config_path).unwrap();
+    let supervisor = cfg.automation.supervisor.as_mut().unwrap();
+    supervisor.max_repair_rounds = 1;
+    supervisor.validation_commands = vec!["test ! -e evidence.txt".into()];
+    macc_core::save_canonical_config(&paths, &cfg).unwrap();
+    let _supervisor = start(root);
+    let i = fix_outcome(root);
+    assert_eq!(i["status"], "escalated", "{i}");
+    assert!(
+        i["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Integrated worker validation failed"),
+        "{i}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worker.join("defect.txt")).unwrap(),
+        "unfinished"
+    );
+    assert_eq!(
+        db.load_snapshot().unwrap().registry.tasks[0].state,
+        "blocked"
+    );
+    assert!(i["commit"].is_null() && i["restart_pid"].is_null());
+}
+
+#[test]
+fn retained_fix_legacy_diagnosis_requiring_product_input_opens_one_question() {
+    use macc_core::coordinator::decisions as dm;
+    let temp = fixture(false);
+    let root = temp.path();
+    let (worker, _) = stopped_fix(root);
+    let script = root.join(".macc/fake-agent.sh");
+    let fake = std::fs::read_to_string(&script).unwrap();
+    let fake = fake
+        .replace(
+            r#""repairable":true"#,
+            r#""repairable":false,"requires_human":true"#,
+        )
+        .replace(
+            "defect.txt is broken; repair it",
+            "Historical response rule is unspecified",
+        );
+    std::fs::write(script, fake).unwrap();
+    let _supervisor = start(root);
+    let i = fix_outcome(root);
+    assert_eq!(i["status"], "waiting_condition", "{i}");
+    let d = dm::pending_for_task(root, "ROOT").unwrap().unwrap();
+    assert!(d.question.contains("Historical response rule"));
+    assert_eq!(
+        dm::poll_snapshot(root).unwrap()["decisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_to_string(worker.join("defect.txt")).unwrap(),
+        "unfinished"
+    );
 }

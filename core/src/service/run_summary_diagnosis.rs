@@ -173,6 +173,12 @@ impl CoordinatorRunSummary {
                 self.cause = file.reason;
                 self.next_action = "Inspect the supervisor diagnosis and recovery outcome.".into();
             }
+            if let Some(n) = note.as_ref().filter(|n| {
+                matches!(n.status.as_str(), "escalated" | "waiting_condition")
+                    && self.error_code.as_deref() == Some("E903")
+            }) {
+                self.next_action = n.next_action.clone().unwrap_or_else(||"Inspect the supervisor outcome with `macc supervisor report` before resuming the retained worker.".into());
+            }
             self.supervisor = note;
         }
     }

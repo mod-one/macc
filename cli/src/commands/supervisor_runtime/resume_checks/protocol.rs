@@ -15,8 +15,8 @@ fn problems_for(response: &Response, incident: &Incident) -> Result<Vec<(String,
         if let [id] = d.task_ids.as_slice() {
             if incident.tasks.iter().any(|t| {
                 t.id == *id
-                    && t.task_runtime.last_error_code.as_deref() == Some("E902")
-                    && t.task_runtime.completion_kind.as_deref() == Some("error_with_changes")
+                    && (macc_core::coordinator::phase_diagnostics::unfinished_delivery(t)
+                        || macc_core::coordinator::phase_diagnostics::retained_fix_obstacle(t))
             }) {
                 errors.push((id.clone(), "Explain the indispensable human input. Use request_owner_decision for a missing product rule and identify independent repairs. Never infer a question from unfinished acceptance work.".to_owned()));
             }

@@ -1,7 +1,7 @@
 //! Owner clarifications can arrive after a failed worker has released its phase.
 //! Recover only the exact invocation and publication, never an unrelated E902.
 use super::*;
-use crate::coordinator::model::Task;
+use crate::coordinator::{model::Task, phase_diagnostics};
 
 impl Store {
     // Bind the question to the graph on which it was recorded. The request's
@@ -82,13 +82,13 @@ impl Store {
     ) -> crate::Result<Option<Decision>> {
         let rt = &task.task_runtime;
         if task.state != "blocked"
-            || rt.last_error_code.as_deref() != Some("E902")
-            || rt.completion_kind.as_deref() != Some("error_with_changes")
+            || !(phase_diagnostics::retained_fix_obstacle(task)
+                || (phase_diagnostics::unfinished_delivery(task)
+                    && rt.unmet_preconditions.is_empty()))
             || !task.has_worktree_attached()
             || task.is_human_approval_gate()
             || task.blocked_on_external.is_some()
             || !rt.resume_checks.is_empty()
-            || !rt.unmet_preconditions.is_empty()
             || rt.pid.is_some()
             || rt.extra.contains_key("decision_wait")
         {

@@ -590,3 +590,25 @@ fn unlinked_response_has_its_own_details_without_replacing_stop_advice() {
     crate::handle_key(&mut state, KeyCode::Char('b'));
     assert!(state.coordinator_task_explain_popup.is_none());
 }
+
+#[test]
+fn retained_fix_popup_distinguishes_worker_block_from_supervisor_refusal() {
+    let (_project, mut state) = state_with_worker_and_intervention();
+    state.coordinator_pause_error = Some("unblock-task --evidence".into());
+    let mut pause = state.coordinator_run_summary.clone().unwrap();
+    pause.error_code = Some("E903".into());
+    pause.cause = "Missing historical response".into();
+    pause.supervisor = Some(serde_json::from_value(serde_json::json!({
+        "status":"escalated", "diagnosis":"Initial investigation",
+        "outcome":"Validation failed in worker copy", "next_action":"Inspect the validation log."
+    })).unwrap());
+    state.coordinator_pause_summary = Some(pause);
+    let screen = text(&render(&state, 120, 40));
+    assert!(
+        screen.contains("Missing historical response")
+            && screen.contains("Validation failed in worker copy")
+            && screen.contains("Inspect the validation log."),
+        "{screen}"
+    );
+    assert!(!screen.contains("unblock-task --evidence"));
+}

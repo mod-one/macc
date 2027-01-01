@@ -154,10 +154,74 @@ pub(super) fn resume_after_publication(
 fn eligible(task: &Task) -> bool {
     task.state == "blocked"
         && matches!(task.current_phase(), "dev" | "review" | "fix" | "test")
-        && task.task_runtime.last_error_code.as_deref() == Some("E902")
-        && task.task_runtime.completion_kind.as_deref() == Some("error_with_changes")
+        && (macc_core::coordinator::phase_diagnostics::unfinished_delivery(task)
+            || macc_core::coordinator::phase_diagnostics::retained_fix_obstacle(task))
         && task.has_worktree_attached()
         && !super::scope::waiting(task)
+}
+
+/// A repair agent or independent verifier identified an unresolved product
+/// rule after diagnosis. Bind it to the original stopped attempt.
+pub fn clarify(
+    paths: &macc_core::ProjectPaths,
+    config: Option<&macc_core::config::CoordinatorConfig>,
+    report: &mut Intervention,
+    diagnosis: &Diagnosis,
+    bindings: &macc_core::coordinator::resume_check::DiagnosisSnapshot,
+    reason: &str,
+) -> Result<()> {
+    let task = report
+        .incident
+        .tasks
+        .iter()
+        .find(|t| {
+            diagnosis.task_ids.as_slice() == [t.id.as_str()] && super::worker_patch::correction(t)
+        })
+        .ok_or_else(|| {
+            MaccError::Validation("No single retained correction for clarification".into())
+        })?;
+    if !dm::policy(&paths.root)?.enabled || reason.trim().is_empty() {
+        return Err(MaccError::Validation(format!(
+            "{}: {reason}",
+            repair::HUMAN_DECISION
+        )));
+    }
+    let obstacle = task
+        .task_runtime
+        .last_error
+        .as_deref()
+        .unwrap_or(&diagnosis.summary);
+    let topic = dm::digest(&(task.id.as_str(), task.current_phase(), obstacle));
+    let question = dm::OwnerQuestion {
+        task_id: task.id.clone(),
+        topic: format!("correction-{}", topic.trim_start_matches("sha256:")),
+        question: format!("Which rule should the retained correction follow? {reason}"),
+        context: obstacle.to_owned(),
+        investigated: vec![diagnosis.summary.clone()],
+        recommendation: "Clarify the expected behavior before resuming the correction. Keep acceptance checks open.".into(),
+    };
+    let decision = bindings.ask_owner(&paths.root, config, task, &question)?;
+    if decision.status != "pending_human" {
+        return Err(MaccError::Validation(format!(
+            "Owner decision {} already {}. Refresh the retained context.",
+            decision.id, decision.status
+        )));
+    }
+    let wait = Wait {
+        task_id: task.id.clone(),
+        decision: dm::DecisionRef {
+            id: decision.id,
+            version: decision.version,
+        },
+        question: decision.request.question,
+        independent_repair: None,
+    };
+    report.detail = wait.message();
+    let mut diagnosis = diagnosis.clone();
+    route(&mut diagnosis, vec![wait], &report.incident);
+    report.diagnosis = Some(diagnosis);
+    report.status = "waiting_condition".into();
+    Ok(())
 }
 
 pub async fn handle(
@@ -200,12 +264,22 @@ pub async fn handle(
             && progress.config.repair_enabled
             && progress.config.ai_verification_enabled
             && eligible(task)
+            && !super::worker_patch::correction(task)
     }) {
         scope.validate()?;
         report.validation = repair::validation_commands(root, progress.config)?;
         let mut isolated = diagnosis.clone();
         isolated.summary = format!("ONLY address this independent defect: {}. Allowed files (including tests): {:?}. Deferred owner question (do not decide, implement, or require it for this limited verification): {}. Check all regressions of this correction. Other acceptance work stays with the worker. No publication or worker restart is authorized.", scope.description, scope.paths, wait.question);
-        let verified = repair::fix(agent, progress, slot, &isolated, report, false).await?;
+        let verified =
+            match repair::fix(agent, progress, slot, &isolated, report, false, None).await? {
+                repair::Outcome::Verified(verified) => verified,
+                repair::Outcome::Clarify(reason) => {
+                    return Err(MaccError::Validation(format!(
+                        "{}: {reason}",
+                        repair::HUMAN_DECISION
+                    )))
+                }
+            };
         super::report::write_json(
             &progress.dir.join("independent-repair.json"),
             &serde_json::json!({

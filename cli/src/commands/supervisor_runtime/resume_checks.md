@@ -102,3 +102,12 @@ Otherwise omit independent_repair. Do not mix this action with another dossier
 for the same task. A previous passive wait that repeats the whole acceptance
 criterion can be replaced by this question. Never request a decision already
 answered in the current contract. Record unresolved measurements separately.
+
+For a retained fix reporting E903 precondition_unmet, inspect the worker's
+actual code and tests, the reference history and the exact acceptance rule.
+Separate an implementation defect from missing product intent. A schema
+change alone does not establish that historical data was populated.
+When a rule is missing, use request_owner_decision with the specific question
+and evidence. Do not classify ambiguity as an external resource failure.
+For an in-scope correction, repair the retained snapshot without guessing
+policy, accepting delivery or changing another task.

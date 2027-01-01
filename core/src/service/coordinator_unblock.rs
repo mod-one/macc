@@ -168,12 +168,7 @@ fn apply_inner(
         crate::coordinator::review_budget::ensure_resume_available(task, limit)?;
     }
     if patch.is_some() {
-        if task.task_runtime.last_error_code.as_deref() != Some("E902")
-            || task.task_runtime.completion_kind.as_deref() != Some("error_with_changes")
-            || task.current_phase() != "dev"
-            || !crate::supervisor::incident::repair_candidate(task)
-            || !task.has_worktree_attached()
-            || !task.task_runtime.resume_checks.is_empty()
+        if !crate::coordinator::phase_diagnostics::worker_patch_candidate(task)
             || task
                 .worktree_path()
                 .is_some_and(|p| occupied.iter().any(|other| other == p))
@@ -284,7 +279,8 @@ fn apply_inner(
                 tracking_id: block.tracking_id.clone(),
             });
     }
-    let next_state = if merge_checkpoint
+    let next_state = if (patch.is_some() && task.current_phase() == "fix")
+        || merge_checkpoint
         || matches!(
             task.task_runtime.last_error_origin.as_deref(),
             Some("worktree_ownership" | "review_budget")

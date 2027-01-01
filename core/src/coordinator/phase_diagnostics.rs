@@ -1,5 +1,44 @@
 //! Structured phase diagnostics and eligibility for retained review recovery.
 use super::model::Task;
+/// A single performer-reported correction obstacle can be investigated in the
+/// retained checkout. Never turn an independent gate into a source correction.
+pub fn retained_fix_obstacle(task: &Task) -> bool {
+    let rt = &task.task_runtime;
+    retained_phase_precondition(task)
+        && task.current_phase() == "fix"
+        && rt.last_error_origin.as_deref() == Some("precondition")
+        && rt.completion_kind.as_deref() == Some("precondition_unmet")
+        && matches!(rt.unmet_preconditions.as_slice(), [reason] if !reason.trim().is_empty() && !decision_precondition(reason))
+        && !rt
+            .extra
+            .contains_key(super::precondition_scope::OUT_OF_SCOPE_FIX_KEY)
+        && !rt.extra.contains_key("decision_wait")
+        && rt.resume_checks.is_empty()
+        && rt.pid.is_none()
+        && crate::supervisor::incident::repair_candidate(task)
+}
+
+pub fn unfinished_delivery(task: &Task) -> bool {
+    task.task_runtime.last_error_code.as_deref() == Some("E902")
+        && task.task_runtime.completion_kind.as_deref() == Some("error_with_changes")
+}
+
+pub fn worker_patch_candidate(task: &Task) -> bool {
+    let rt = &task.task_runtime;
+    task.state == "blocked"
+        && task.has_worktree_attached()
+        && crate::supervisor::incident::repair_candidate(task)
+        && rt.pid.is_none()
+        && rt.resume_checks.is_empty()
+        && !rt.extra.contains_key("decision_wait")
+        && !rt.extra.contains_key("diagnostic_delivery")
+        && rt.last_error_origin.as_deref() != Some("review_budget")
+        && (retained_fix_obstacle(task)
+            || (unfinished_delivery(task)
+                && rt.unmet_preconditions.is_empty()
+                && matches!(task.current_phase(), "dev" | "fix")))
+}
+
 /// Source and governance prerequisites resume the interrupted phase after
 /// native checkpoint/worktree reconciliation, never a fresh implementation.
 pub fn retained_phase_precondition(task: &Task) -> bool {

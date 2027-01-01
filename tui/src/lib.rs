@@ -1862,6 +1862,19 @@ fn render_coordinator_pause_overlay(f: &mut Frame, state: &AppState) {
     if let Some((note, lines)) = supervisor.and_then(|n| {
         supervisor::escalation(n, area.width.saturating_sub(2).into()).map(|l| (n, l))
     }) {
+        let mut lines = lines;
+        if let Some(s) = summary.filter(|s| s.error_code.as_deref() == Some("E903")) {
+            lines.insert(
+                0,
+                format!(
+                    "Worker · {}",
+                    supervisor::compact(&s.cause, usize::from(area.width) * 2)
+                ),
+            );
+            if let Some(outcome) = lines.get_mut(1) {
+                *outcome = format!("Supervisor · {outcome}");
+            }
+        }
         let popup = Paragraph::new(lines.join("\n\n"))
             .block(
                 Block::default()
@@ -1882,7 +1895,18 @@ fn render_coordinator_pause_overlay(f: &mut Frame, state: &AppState) {
     let message = message_with_status.as_str();
     let command_name = state.coordinator_pause_command.as_deref().unwrap_or("run");
     let (task, phase) = state.pause_target();
-    let (title, text, border) = if let Some(s) = summary.filter(|s| s.scoped_prd.is_some()) {
+    let (title, text, border) = if let Some(note) =
+        supervisor.filter(|n| n.status == "waiting_condition" && n.next_action.is_some())
+    {
+        (
+            "Coordinator waiting for a prerequisite",
+            format!(
+                "{}\n\n[d] Open Decisions   [o] Logs   [Esc] Keep stopped",
+                note.next_action.as_deref().unwrap_or_default()
+            ),
+            crate::ui::theme().warn,
+        )
+    } else if let Some(s) = summary.filter(|s| s.scoped_prd.is_some()) {
         (
             "Worker reuse blocked",
             format!(

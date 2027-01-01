@@ -1527,7 +1527,9 @@ pub fn coordinator_stop(paths: &ProjectPaths, reason: &str) -> Result<()> {
 pub fn get_coordinator_status(paths: &ProjectPaths) -> Result<CoordinatorStatus> {
     let reader = CoordinatorReader::for_project(paths)?;
     let sqlite = &reader.sqlite;
-    let registry = reader.registry()?;
+    // Match supervisor incidents against the persisted task revision. Live
+    // heartbeat overlays belong to process views and can change that digest.
+    let registry = reader.saved_registry()?;
     let mut status = CoordinatorStatus {
         running: super::coordinator::coordinator_is_running(paths)?,
         supervisor_running: super::coordinator::supervisor_is_running(paths),

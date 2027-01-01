@@ -952,3 +952,67 @@ async fn published_resolution_cannot_take_one_side_or_follow_a_moving_reference(
         "worker\nold"
     );
 }
+
+#[tokio::test]
+async fn retained_fix_uses_worker_input_and_resumes_without_finishing_review() {
+    let (tmp, mut task) = fixture();
+    let root = tmp.path();
+    let worker = std::path::PathBuf::from(task.worktree_path().unwrap());
+    let rt = &mut task.task_runtime;
+    rt.current_phase = Some("fix".into());
+    rt.last_error_code = Some("E903".into());
+    rt.last_error_origin = Some("precondition".into());
+    rt.completion_kind = Some("precondition_unmet".into());
+    rt.unmet_preconditions = vec!["E903: missing response rule".into()];
+    rt.claim_id = Some("claim".into());
+    std::fs::write(worker.join("source.txt"), "worker implementation").unwrap();
+    git(&worker, &["commit", "-am", "worker"]).unwrap();
+    std::fs::write(worker.join("source.txt"), "staged").unwrap();
+    git(&worker, &["add", "source.txt"]).unwrap();
+    let index = git(&worker, &["write-tree"]).unwrap();
+    std::fs::write(worker.join("source.txt"), "unfinished correction").unwrap();
+    std::fs::write(worker.join("untracked.txt"), "evidence").unwrap();
+    let paths = ProjectPaths::from_root(root);
+    let mut snapshot = CoordinatorSnapshot::empty();
+    snapshot.registry.tasks.push(task);
+    let db = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+    db.save_snapshot(&snapshot).unwrap();
+    let task = db.load_snapshot().unwrap().registry.tasks.remove(0);
+    let tmp2 = tempfile::tempdir().unwrap();
+    let dest = tmp2.path();
+    let target = git(root, &["rev-parse", "HEAD"]).unwrap();
+    let mut patch = Overlay::isolate(root, &task, &target, dest).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dest.join("source.txt")).unwrap(),
+        "unfinished correction"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dest.join("untracked.txt")).unwrap(),
+        "evidence"
+    );
+    assert!(patch.capture_correction(root, dest).is_err());
+    std::fs::write(dest.join("source.txt"), "corrected").unwrap();
+    git(dest, &["add", "source.txt"]).unwrap();
+    patch.capture_correction(root, dest).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(worker.join("source.txt")).unwrap(),
+        "unfinished correction"
+    );
+    let cfg = crate::config::CoordinatorConfig {
+        reference_branch: Some("main".into()),
+        ..Default::default()
+    };
+    crate::service::coordinator_workflow::resume_worker_patch(&paths, Some(&cfg), &task, &patch)
+        .unwrap();
+    let resumed = db.load_snapshot().unwrap().registry.tasks.remove(0);
+    assert_eq!(resumed.state, "changes_requested");
+    assert_eq!(resumed.current_phase(), "fix");
+    assert_eq!(resumed.task_runtime.claim_id, task.task_runtime.claim_id);
+    assert_eq!(resumed.worktree_path(), task.worktree_path());
+    assert_eq!(git(&worker, &["write-tree"]).unwrap(), index);
+    assert_eq!(
+        std::fs::read_to_string(worker.join("source.txt")).unwrap(),
+        "corrected"
+    );
+    assert_eq!(git(root, &["rev-parse", "HEAD"]).unwrap(), target);
+}

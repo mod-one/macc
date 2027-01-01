@@ -1,0 +1,207 @@
+diff --git a/core/src/lib.rs b/core/src/lib.rs
+--- a/core/src/lib.rs
++++ b/core/src/lib.rs
+@@ -2658,3 +2658,6 @@
+         format!("{:?}", since_the_epoch.as_nanos())
+     }
+ }
++
++#[cfg(test)]
++mod audit_resume;
+diff --git a/core/src/audit_resume.rs b/core/src/audit_resume.rs
+new file mode 100644
+--- /dev/null
++++ b/core/src/audit_resume.rs
+@@ -0,0 +1,113 @@
++//! Observe the public resume path using an isolated project with no configured tools.
++use crate::coordinator_storage::{CoordinatorStorage, CoordinatorStoragePaths, SqliteStorage};
++use crate::{prd_queue, ProjectPaths};
++use std::process::Command;
++fn git(root: &std::path::Path, args: &[&str]) {
++    let out = Command::new("git")
++        .arg("-C")
++        .arg(root)
++        .args(args)
++        .output()
++        .unwrap();
++    assert!(
++        out.status.success(),
++        "{}",
++        String::from_utf8_lossy(&out.stderr)
++    );
++}
++#[test]
++fn audit_resume() {
++    use crate::coordinator::{decisions, model::TaskRegistry};
++    use serde_json::json;
++    for gate in ["none", "waiting_approval", "expired"] {
++        let tmp = tempfile::tempdir().unwrap();
++        let root = tmp.path();
++        git(root, &["init", "-q", "-b", "main"]);
++        git(root, &["config", "user.name", "Tester"]);
++        git(root, &["config", "user.email", "test@example.invalid"]);
++        let paths = ProjectPaths::from_root(root);
++        std::fs::create_dir_all(&paths.macc_dir).unwrap();
++        let files = vec!["first.json".to_string(), "second.json".to_string()];
++        for (file, id) in files.iter().zip(["FIRST", "CHECK"]) {
++            let mut tasks = vec![json!({"id":id})];
++            if id == "CHECK" && gate != "none" {
++                tasks.push(json!({"id":"S"}));
++                tasks.push(json!({"id":"G","gate":{"kind":"human_approval","subject_task":"S","required_approvers":[{"role":"OWNER"}]},"dependencies":["S"]}));
++            }
++            std::fs::write(root.join(file), json!({"tasks":tasks}).to_string()).unwrap();
++        }
++        std::fs::write(&paths.config_path,"tools:\n  enabled: []\nautomation:\n  coordinator:\n    prd_files: [first.json, second.json]\n    reference_branch: main\n    decisions:\n      enabled: true\n  supervisor:\n    auto_restart: false\n").unwrap();
++        git(
++            root,
++            &[
++                "commit",
++                "--allow-empty",
++                "-qm",
++                "feat: delivered\n\n[macc:task CHECK]",
++            ],
++        );
++        git(root, &["branch", "worker"]);
++        let mut reg = TaskRegistry::from_value(
++            &json!({"tasks":[{"id":"CHECK","state":"blocked","worktree":{"branch":"worker"}}]}),
++        )
++        .unwrap();
++        if gate != "none" {
++            reg.tasks
++                .push(serde_json::from_value(json!({"id":"S","state":"merged"})).unwrap());
++            reg.tasks.push(serde_json::from_value(json!({"id":"G","state":gate,"gate":{"kind":"human_approval","subject_task":"S","required_approvers":[{"role":"OWNER"}]},"dependencies":["S"]})).unwrap());
++        }
++        let sqlite = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
++        let mut snapshot = sqlite.load_snapshot().unwrap();
++        snapshot.registry = reg.clone();
++        sqlite.save_snapshot(&snapshot).unwrap();
++        let mut store = decisions::Store::open(root).unwrap();
++        let plan = store
++            .ensure_plan(root, std::path::Path::new("second.json"), "main", &reg)
++            .unwrap();
++        let request=serde_json::from_value(json!({"idempotency_key":"check","task_id":"CHECK","question":"Windows NVDA result?","topic":"verification","context":"The workstation is external","investigated":["Checked local devices"],"recommendation":"Supply the observed result","risk":"high","impact":{"shared_contract":true,"evidence":["external check"]}})).unwrap();
++        let decision = store
++            .submit(
++                &plan,
++                request,
++                "agent:CHECK",
++                "agent",
++                &decisions::policy(root).unwrap(),
++            )
++            .unwrap();
++        let mut progress = prd_queue::Progress {
++            entries: prd_queue::validate(root, &files).unwrap(),
++            next: 1,
++            status: "blocked".into(),
++            reason: None,
++            continuity: Default::default(),
++        };
++        let history = root.join(".macc/state/prd-queue-history/reset");
++        std::fs::create_dir_all(&history).unwrap();
++        for (name, body) in [
++            ("transition.json", json!({})),
++            ("progress.json", json!(progress)),
++            ("registry.json", json!(reg)),
++            (
++                "prd-queue-completed-0.json",
++                json!({"tasks":[{"id":"FIRST","state":"merged"}]}),
++            ),
++        ] {
++            std::fs::write(history.join(name), body.to_string()).unwrap();
++        }
++        progress.next = 0;
++        prd_queue::save(root, &progress).unwrap();
++        let out = Command::new(std::env::var("AUDIT_CLI").unwrap())
++            .arg("--cwd")
++            .arg(root)
++            .args(["coordinator", "resume"])
++            .output()
++            .unwrap();
++        eprintln!(
++            "audit gate={gate} decision={} result={:?} stdout={} stderr={}",
++            decision.id,
++            out.status,
++            String::from_utf8_lossy(&out.stdout),
++            String::from_utf8_lossy(&out.stderr)
++        );
++    }
++}
+diff --git a/core/src/coordinator/control_plane/phase_handoff_tests.rs b/core/src/coordinator/control_plane/phase_handoff_tests.rs
+--- a/core/src/coordinator/control_plane/phase_handoff_tests.rs
++++ b/core/src/coordinator/control_plane/phase_handoff_tests.rs
+@@ -124,3 +124,46 @@
+         }
+     }
+ }
++
++#[test]
++fn audit_fallback() {
++    for mode in ["review", "fix"] {
++        let f = Fixture::new(true);
++        let mut registry = f.registry("tool-a");
++        let cfg = crate::config::CoordinatorConfig {
++            tool_priority: vec!["tool-a".into(), "tool-b".into()],
++            rate_limit_fallback_enabled: Some(false),
++            max_parallel_per_tool: [("tool-b".into(), 0)].into(),
++            ..Default::default()
++        };
++        let mut canonical = crate::config::CanonicalConfig::default();
++        canonical.automation.coordinator = Some(cfg.clone());
++        std::fs::write(
++            f.root.path().join(".macc/macc.yaml"),
++            canonical.to_yaml().unwrap(),
++        )
++        .unwrap();
++        let snapshot = TaskRegistry::from_value(&registry).unwrap().tasks.remove(0);
++        let mut state = CoordinatorRunState::new();
++        handle_phase_tool_unavailability(
++            f.root.path(),
++            &mut registry,
++            &mut state,
++            &snapshot,
++            "HANDOFF",
++            mode,
++            "E602 quota exhausted",
++            Some("tool-a"),
++            "2026-12-31T01:00:00Z",
++            &cfg.tool_priority,
++            None,
++        )
++        .unwrap();
++        let after = TaskRegistry::from_value(&registry).unwrap().tasks.remove(0);
++        eprintln!(
++            "audit {mode}: fallback=false, tool-b=0, selected {:?}, delay {:?}",
++            phase_tool_for_task(&after, Some("tool-a")),
++            after.task_runtime.delayed_until
++        );
++    }
++}
+diff --git a/core/src/prd_queue/continuity/external_tests.rs b/core/src/prd_queue/continuity/external_tests.rs
+--- a/core/src/prd_queue/continuity/external_tests.rs
++++ b/core/src/prd_queue/continuity/external_tests.rs
+@@ -239,3 +239,25 @@
+         2
+     );
+ }
++
++#[test]
++fn audit_delayed() {
++    let (tmp, cfg, mut progress, registry) = fixture();
++    let root = tmp.path();
++    std::fs::write(root.join("b.json"), r#"{"tasks":[{"id":"LATER"}]}"#).unwrap();
++    progress.entries = validate(root, &cfg.prd_files).unwrap();
++    let saved:TaskRegistry=serde_json::from_value(json!({"tasks":[{"id":"LATER","state":"todo","task_runtime":{"delayed_until":"2099-01-01T00:00:00Z"}}]})).unwrap();
++    let selector = TaskSelectorConfig {
++        enabled_tools: vec!["codex".into()],
++        default_tool: "codex".into(),
++        now: "2026-12-31T00:00:00Z".into(),
++        ..Default::default()
++    };
++    assert!(select_next_ready_task_typed(&saved, &selector).is_none());
++    assert_eq!(next_ready(root, &progress, &registry).unwrap(), Some(1));
++    progress.continuity.parked.insert(1, saved);
++    eprintln!(
++        "audit delayed selection {:?}, delayed index 1, ready index 3",
++        next_ready(root, &progress, &registry)
++    );
++}

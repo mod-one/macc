@@ -84,9 +84,19 @@ pub(crate) fn annotate_phase(task: &mut Task) {
 /// Paths named in `texts` that `task` may not change: outside every
 /// `change_scope.allowed_paths` pattern, or inside a read-only or forbidden one.
 ///
-/// Returns nothing when the task declares no `allowed_paths`, since there is
-/// then no scope to compare against.
+/// Without an allowlist, explicit protected paths still apply.
 pub fn out_of_scope_paths(task: &Task, texts: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for path in texts.iter().flat_map(|text| mentioned_paths(text)) {
+        if !writable(task, &path) && !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Check actual Git paths directly, including names with spaces and root files.
+pub fn writable(task: &Task, path: &str) -> bool {
     let scope = task.extra.get("change_scope");
     let list = |key: &str| -> Vec<String> {
         scope
@@ -103,22 +113,12 @@ pub fn out_of_scope_paths(task: &Task, texts: &[&str]) -> Vec<String> {
             .unwrap_or_default()
     };
     let allowed = list("allowed_paths");
-    if allowed.is_empty() {
-        return Vec::new();
-    }
     let protected: Vec<String> = list("read_only_paths")
         .into_iter()
         .chain(list("forbidden_paths"))
         .collect();
-    let mut out: Vec<String> = Vec::new();
-    for path in texts.iter().flat_map(|text| mentioned_paths(text)) {
-        let writable = allowed.iter().any(|pattern| path_matches(pattern, &path))
-            && !protected.iter().any(|pattern| path_matches(pattern, &path));
-        if !writable && !out.contains(&path) {
-            out.push(path);
-        }
-    }
-    out
+    (allowed.is_empty() || allowed.iter().any(|pattern| path_matches(pattern, path)))
+        && !protected.iter().any(|pattern| path_matches(pattern, path))
 }
 
 /// The repository paths a free-text precondition names: tokens with a `/`
