@@ -1499,6 +1499,8 @@ pub async fn monitor_active_jobs_native(
                 }
                 // Only invocation-scoped native provider evidence may be normalized.
                 let normalizer_input = evt.normalizer_input.clone();
+                let attempt =
+                    super::completion_log::Attempt::capture(&registry, &evt.task_id, job.attempt)?;
                 let completion = coordinator_engine::apply_job_completion_in_registry(
                     &mut registry,
                     &evt.task_id,
@@ -1623,15 +1625,17 @@ pub async fn monitor_active_jobs_native(
                     return Ok(Some((evt.task_id.clone(), reason)));
                 }
 
-                let completion_event_message = format!(
-                    "task {} completed status={} attempt={} detail={}",
-                    evt.task_id, completion.status_label, job.attempt, evt.status_text
+                let outcome = attempt.describe(
+                    completion.status_label,
+                    evt.result_explanation.as_deref(),
+                    &evt.status_text,
                 );
+                let completion_event_message = format!("task {} completed {outcome}", evt.task_id);
                 let _ = append_task_lifecycle_event_with_session(
                     repo_root,
                     EventKind::TaskCompleted,
                     &evt.task_id,
-                    "dev",
+                    &attempt.phase,
                     completion.status_label,
                     &completion_event_message,
                     active_session_id.as_deref(),
@@ -1761,10 +1765,7 @@ pub async fn monitor_active_jobs_native(
                         },
                     )?;
                 } else if let Some(log) = logger {
-                    let _ = log.note(format!(
-                        "- Task {} completion status={} attempt={} detail={}",
-                        evt.task_id, completion.status_label, job.attempt, evt.status_text
-                    ));
+                    let _ = log.note(format!("- Task {} completion {outcome}", evt.task_id));
                 }
             }
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,

@@ -119,6 +119,11 @@ pub(super) fn write_report(
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
     value["technical_recovery"] = json!({"reference":replay,"conflict_attempts":count("reconcile-","-prompt.txt"),"protocol_attempts":count("","-protocol-prompt.txt")});
+    if let Ok(bytes) = std::fs::read(dir.join("excluded-repair-files.json")) {
+        if let Ok(excluded) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            value["technical_recovery"]["scope_exclusions"] = excluded;
+        }
+    }
     if let Ok(bytes) = std::fs::read(dir.join("agent-status.json")) {
         if let Ok(activity) = serde_json::from_slice::<serde_json::Value>(&bytes) {
             value["agent_activity"] = activity;

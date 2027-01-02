@@ -12,6 +12,22 @@ pub(crate) fn compact(reason: &str, limit: usize) -> String {
     }
 }
 
+/// Keep the residual locations instead of truncating the last path behind
+/// the backup ref or an older diagnosis. The full report includes both refs.
+fn refusal(reason: &str, limit: usize) -> String {
+    if let Some((_, paths)) = reason.split_once("has unresolved paths ") {
+        let residual = paths
+            .split(". Work preserved at ")
+            .next()
+            .unwrap_or(paths)
+            .split(". Partial resolution saved at ")
+            .next()
+            .unwrap_or(paths);
+        return format!("Unresolved merge blocks · {residual}");
+    }
+    compact(reason, limit)
+}
+
 pub(crate) fn escalation(
     note: &macc_core::service::run_summary::SupervisorAnnotation,
     width: usize,
@@ -20,7 +36,7 @@ pub(crate) fn escalation(
         return None;
     }
     let current = note.outcome.as_ref().unwrap_or(&note.diagnosis);
-    let mut lines = vec![compact(current, width.saturating_mul(2))];
+    let mut lines = vec![refusal(current, width.saturating_mul(2))];
     if let Some(action) = &note.next_action {
         lines.push(format!("Next: {action}"));
     }
@@ -257,7 +273,7 @@ pub fn detail(
     }
     if let Some(reason) = &live.reason {
         let reason = if live.status == "escalated" {
-            compact(reason, 180)
+            refusal(reason, 180)
         } else {
             reason.clone()
         };
@@ -466,4 +482,12 @@ mod tests {
         assert_eq!(elapsed_label(Some("2026-10-12T01:16:30Z"), now()), "1h05m");
         assert_eq!(elapsed_label(None, now()), "-");
     }
+}
+
+#[test]
+fn conflict_locations_survive_narrow_summary_without_the_long_backup_ref() {
+    let reason="Validation error: MACC-REPAIR-CONFLICT: handoff has unresolved paths docs/mobile.md:309 (1 unresolved). Partial resolution saved at refs/macc/handoff/xyz. Work preserved at refs/macc/recovery/original";
+    let shown = refusal(reason, 25);
+    assert!(shown.contains("docs/mobile.md:309 (1 unresolved)"));
+    assert!(!shown.contains("refs/macc"));
 }

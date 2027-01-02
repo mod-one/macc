@@ -447,7 +447,7 @@ pub fn next_action(pending: &Pending, report: &Intervention, max_attempts: u32) 
     {
         "Inspect checkpoint recovery and the retained diff before resuming. Do not repeat a resolved decision.".into()
     } else if report.detail.contains("MACC-REPAIR-CONFLICT") {
-        format!("Inspect the conflicting paths and recovery refs above. Resolve the outstanding conflict in the owning worktree, preserve the other edits, then run `{RETRY}`.")
+        format!("Check the remaining blocks and the applicable PRD references in the reconciliation logs. Keep both worktrees intact. After clarifying any ambiguous rule, resume validation with `{RETRY}`.")
     } else if report.detail.contains("Reconciliation deferred") {
         format!("Check reconciliation.json, branch ownership and the retained index. Retry with `{RETRY}` once the reference and worktrees are stable.")
     } else if report

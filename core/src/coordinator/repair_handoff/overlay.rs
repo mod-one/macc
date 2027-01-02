@@ -79,6 +79,17 @@ impl Overlay {
         supervisor: &Path,
         resolver: Option<&dyn ConflictResolver>,
     ) -> Result<Self> {
+        Self::preview_excluding(task, supervisor, resolver, &[]).await
+    }
+
+    /// Omit separately added out-of-scope files in a private index, leaving the
+    /// supervisor's original index and working copy intact.
+    pub async fn preview_excluding(
+        task: &Task,
+        supervisor: &Path,
+        resolver: Option<&dyn ConflictResolver>,
+        excluded: &[String],
+    ) -> Result<Self> {
         let path = Path::new(
             task.worktree_path()
                 .ok_or_else(|| MaccError::Validation("Missing repair owner".into()))?,
@@ -91,21 +102,48 @@ impl Overlay {
             &target,
             "wip: retained worker before supervisor patch",
         )?;
-        let patch = merge::commit(
-            supervisor,
-            &git(supervisor, &["write-tree"])?,
-            &target,
-            "wip: isolated supervisor patch",
-        )?;
-        let merged = merge::combine(
-            path,
-            &snapshot,
-            &patch,
-            advance.backup(),
-            "handoff",
-            resolver,
-        )
-        .await?;
+        let mut tree = git(supervisor, &["write-tree"])?;
+        if !excluded.is_empty() {
+            let index = checkout::PrivateIndex::new(supervisor)?;
+            index.run(supervisor, &["read-tree", &tree])?;
+            for name in excluded {
+                if !git(
+                    supervisor,
+                    &["--literal-pathspecs", "ls-tree", &target, "--", name],
+                )?
+                .is_empty()
+                    || !git(
+                        supervisor,
+                        &["--literal-pathspecs", "ls-tree", &snapshot, "--", name],
+                    )?
+                    .is_empty()
+                {
+                    return Err(MaccError::Validation(format!(
+                        "Cannot omit existing file {name}"
+                    )));
+                }
+                index.run(supervisor, &["update-index", "--force-remove", "--", name])?;
+            }
+            tree = index.run(supervisor, &["write-tree"])?;
+        }
+        let patch = merge::commit(supervisor, &tree, &target, "wip: isolated supervisor patch")?;
+        let merged = match resolver {
+            Some(resolver) => {
+                journal::Journal::open(
+                    path,
+                    task,
+                    supervisor,
+                    &advance,
+                    &patch,
+                    resolver.authority(),
+                )?
+                .reconcile(path, &snapshot, advance.backup(), resolver)
+                .await?
+            }
+            None => {
+                merge::combine(path, &snapshot, &patch, advance.backup(), "handoff", None).await?
+            }
+        };
         if merged == advance.merged {
             return Err(MaccError::Validation(
                 "Supervisor patch adds nothing to retained work; unchanged retry refused".into(),

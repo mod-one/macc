@@ -20,6 +20,7 @@ struct Resolver<'a> {
     canonical: &'a CanonicalConfig,
     candidate: &'a Candidate,
     attempt: u32,
+    contract: String,
 }
 
 impl Resolver<'_> {
@@ -36,11 +37,29 @@ impl Resolver<'_> {
 
 #[async_trait::async_trait]
 impl ConflictResolver for Resolver<'_> {
+    fn stage_authority(&self) -> Result<String> {
+        Ok(json!([self.contract, self.candidate.commit, self.candidate.paths]).to_string())
+    }
+
+    fn technical_attempts(&self) -> usize {
+        self.progress.config.max_repair_rounds.clamp(2, 10) as usize
+    }
+
     fn require_combined_resolution(&self) -> bool {
         true
     }
 
     async fn resolve(&self, checkout: &Path, stage: &str, conflicts: &[String]) -> Result<()> {
+        self.resolve_remaining(checkout, stage, conflicts, 1).await
+    }
+
+    async fn resolve_remaining(
+        &self,
+        checkout: &Path,
+        stage: &str,
+        conflicts: &[String],
+        attempt: usize,
+    ) -> Result<()> {
         if let Some(path) = conflicts.iter().find(|p| !self.candidate.paths.contains(p)) {
             return Err(MaccError::Validation(format!(
                 "Conflict outside the published repair: {path}. Worker preserved."
@@ -48,9 +67,17 @@ impl ConflictResolver for Resolver<'_> {
         }
         let agent = self.agent()?;
         worker_patch::prepare_checkout(&self.progress.paths.root, checkout, Some(&agent))?;
-        workspace::advance::Resolver::new(&agent,self.progress,self.attempt)
-            .ok_or_else(|| MaccError::Validation("Automatic conflict resolution requires independent verification or project tests".into()))?
-            .resolve(checkout,stage,conflicts).await
+        let mut resolver = workspace::advance::Resolver::new(&agent, self.progress, self.attempt)
+            .ok_or_else(|| {
+            MaccError::Validation(
+                "Automatic conflict resolution requires independent verification or project tests"
+                    .into(),
+            )
+        })?;
+        resolver.contract = self.contract.clone();
+        resolver
+            .resolve_remaining(checkout, stage, conflicts, attempt)
+            .await
     }
 }
 
@@ -68,6 +95,7 @@ pub(in super::super) async fn preview(
         canonical,
         candidate,
         attempt: report.attempt,
+        contract: super::contract::authority(root, report, &candidate.diagnosis)?,
     };
     progress.step(
         report,
@@ -97,6 +125,7 @@ pub(in super::super) async fn preview(
     let dest = temp.path();
     plan.checkout(root, dest)?;
     worker_patch::prepare_checkout(root, dest, agent.as_deref())?;
+    super::contract::validate_integrated(dest, task)?;
     let validated = repair_evidence::snapshot(dest)?;
     let binding = plan.binding();
     let result = binding.integrated.as_ref().expect("joint repair");
@@ -147,6 +176,7 @@ pub(in super::super) async fn preview(
         let index = super::git(root, &["rev-parse", &format!("{}-index", plan.original())])?;
         let prompt=format!("Independently verify the combined worker changes for {}. HEAD is the published reference. Inspect git diff --cached and compare the retained snapshot {original}, its parent and original index {index} against the resulting commit {}, index tree {} and staged combined content. Check each published path {} against repair {}. Reject lost changes, obsolete claims or regressions. Do not edit source, commit or claim task completion. Write only {VERIFICATION_FILE} as JSON {{\"candidate_verdict\":\"verified|defective|needs_decision\",\"explanation\":\"concrete evidence\"}}. Repair context: {}",task.id,binding.revision,result.index,json!(binding.paths),candidate.commit,candidate.diagnosis.summary);
         super::remove_response(&dest.join(VERIFICATION_FILE))?;
+        let prompt = format!("{prompt}\nScoped PRD and decisions: {}", resolver.contract);
         let label = format!("{phase}-verification");
         agent.run(dest, &prompt, progress.dir, &label).await?;
         let verdict =
@@ -161,6 +191,11 @@ pub(in super::super) async fn preview(
             )));
         }
         evidence["verification"] = json!(verdict.explanation);
+    }
+    if resolver.contract != super::contract::authority(root, report, &candidate.diagnosis)? {
+        return Err(MaccError::Validation(
+            "Published repair authority changed during validation. Worker preserved.".into(),
+        ));
     }
     report::write_json(
         &progress.dir.join(format!("{phase}-verified.json")),

@@ -7,9 +7,11 @@ use std::path::Path;
 mod advance;
 pub(crate) mod checkout;
 use checkout::checkout_content;
+mod journal;
 mod merge;
 mod overlay;
 mod published;
+mod resolution;
 pub use published::Published;
 
 enum Preview<'a> {

@@ -347,7 +347,10 @@ pub(super) async fn intervene(
     let target = super::workspace::target(&paths.root, canonical.automation.coordinator.as_ref())?;
     report.target_branch = target.branch.clone();
     use super::workspace::advance::{Change, Resolver};
-    let resolver = Resolver::new(&agent, &progress, 0);
+    let mut resolver = Resolver::new(&agent, &progress, 0);
+    if let Some(r) = &mut resolver {
+        r.replay_context = Some((&paths.root, report));
+    }
     if let Some(saved) = candidate.as_ref() {
         if !saved.can_replay(&paths.root, &target, config)? {
             return Err(MaccError::Validation(
@@ -627,6 +630,7 @@ pub(super) async fn intervene(
     if let Some(patch) = verified.patch {
         progress.policy.ensure_not_stopped(paths)?;
         if !source_repair_refs.is_empty()
+            || verified.authority != repair::contract::authority(&paths.root, report, &diagnosis)?
             || scope != super::candidate::Scope::capture(&paths.root, &diagnosis.task_ids)?
         {
             return Err(MaccError::Validation(

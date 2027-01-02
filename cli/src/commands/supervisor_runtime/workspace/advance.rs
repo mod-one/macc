@@ -13,6 +13,9 @@ pub(crate) struct Resolver<'a> {
     agent: &'a Agent,
     dir: &'a Path,
     round: u32,
+    pub(crate) contract: String,
+    pub(in super::super) replay_context: Option<(&'a Path, &'a super::super::report::Intervention)>,
+    technical_limit: usize,
 }
 
 impl<'a> Resolver<'a> {
@@ -25,20 +28,64 @@ impl<'a> Resolver<'a> {
             agent,
             dir: progress.dir,
             round,
+            contract: String::new(),
+            replay_context: None,
+            technical_limit: config.max_repair_rounds.clamp(2, 10) as usize,
         })
     }
 }
 
 #[async_trait::async_trait]
 impl ConflictResolver for Resolver<'_> {
+    fn authority(&self) -> &str {
+        &self.contract
+    }
+
+    fn stage_authority(&self) -> Result<String> {
+        // Replay can precede diagnosis. Load authority only if Git actually
+        // needs a resolver, without requiring a model or plan for clean replay.
+        if let Some((root, report)) = self.replay_context {
+            let roots = super::super::repair::Diagnosis {
+                task_ids: report.incident.tasks.iter().map(|t| t.id.clone()).collect(),
+                ..Default::default()
+            };
+            return super::super::repair::contract::authority(
+                root,
+                report,
+                report.diagnosis.as_ref().unwrap_or(&roots),
+            );
+        }
+        Ok(self.contract.clone())
+    }
+
+    fn technical_attempts(&self) -> usize {
+        self.technical_limit
+    }
+
     async fn resolve(&self, checkout: &Path, stage: &str, conflicts: &[String]) -> Result<()> {
-        let prompt=format!("Resolve only the merge conflicts in this disposable checkout. Stage {stage}. The left side is retained work, the right side is the current reference or incoming repair. Preserve both intents, all acceptance criteria and regression tests. Edit only these paths: {}. Leave ambiguous conflicts unresolved. Do not commit, edit Git metadata, access other checkouts or claim acceptance. MACC will validate the combined result separately.",json!(conflicts));
+        self.resolve_remaining(checkout, stage, conflicts, 1).await
+    }
+
+    async fn resolve_remaining(
+        &self,
+        checkout: &Path,
+        stage: &str,
+        conflicts: &[String],
+        attempt: usize,
+    ) -> Result<()> {
+        let contract = self.stage_authority()?;
+        let prompt=format!("Resolve only the merge conflicts in this disposable checkout. Stage {stage}. Technical attempt {attempt} of {}. Recheck each unresolved choice against the specific governing passages. Left is retained work including earlier resolutions. Right is the incoming repair or reference. Preserve already resolved passages. Edit only the remaining marked blocks in these paths: {}. Read the authorized references in this checkout, including the mockup when the PRD identifies it as authoritative. Use applicable recorded decisions and PRD criteria to resolve competing claims. Never treat a proposed test as authority. Preserve security, privacy and existing regression requirements. Leave genuinely ambiguous blocks marked and explain each path, line and missing rule. Do not commit, edit Git metadata, access other checkouts or claim acceptance. MACC validates the combined result separately. Scoped PRD and decisions: {contract}",self.technical_limit,json!(conflicts));
+        let suffix = if attempt == 1 {
+            String::new()
+        } else {
+            format!("-retry-{attempt}")
+        };
         self.agent
             .run(
                 checkout,
                 &prompt,
                 self.dir,
-                &format!("reconcile-{stage}-{}", self.round),
+                &format!("reconcile-{stage}-{}{suffix}", self.round),
             )
             .await
     }

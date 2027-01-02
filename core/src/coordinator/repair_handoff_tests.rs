@@ -1016,3 +1016,6 @@ async fn retained_fix_uses_worker_input_and_resumes_without_finishing_review() {
     );
     assert_eq!(git(root, &["rev-parse", "HEAD"]).unwrap(), target);
 }
+
+#[path = "repair_handoff/journal_tests.rs"]
+mod journal_tests;

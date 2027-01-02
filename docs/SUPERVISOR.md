@@ -474,6 +474,51 @@ Configured validation commands and independent verification run there. At least
 one validation method must be enabled. Unresolved conflicts, multiple owners, changed state,
 governed prerequisites and failed checks prevent transfer.
 
+MACC keeps merge results under `refs/macc/handoff/`. The final handoff's `combined` ref
+points to a private Git commit. Its first parent records the supervisor input
+and its second parent, when present, retains the previous combination. The
+next repair merges only the change from that supervisor input onto the prior
+combination. A different worker snapshot, index, assignment, reference,
+incident or decision context starts a separate history. A saved tree carries
+no verdict. Inspect the history with `git for-each-ref refs/macc/handoff/`.
+
+The `stages/` subtree keeps history, index and working-copy resolutions
+separate. MACC rechecks the conflicting paths against Git before reusing a
+resolution for the same branch, input pair, backup, stage and authority.
+The resolver receives the scoped task, the active PRD's reference rules
+and applicable decisions. Disabling decision management leaves the active
+PRD reference rules available for matching tasks.
+
+When the resolver leaves marked blocks, MACC pins partial results under
+`pending/` for the same inputs. A technical retry receives only paths with
+remaining blocks and must preserve earlier resolutions. The TUI shows the
+remaining paths and marker lines. The report includes the recovery refs.
+Read a partial file with `git show <ref>:<path>`. The original worker and
+supervisor directories need no manual conflict-marker cleanup.
+
+Each conflicting stage has a technical limit of `max_repair_rounds`
+bounded between two and ten calls. A no-op or malformed remaining block
+does not replace the last valid partial. MACC retries from that partial
+until resolution or the limit. Unauthorized edits, provider failures
+and changed inputs can still stop the operation earlier.
+The existing intervention timeout still applies. These calls use neither
+source repair rounds nor coordinator review slots. When the rule remains
+ambiguous, clarify the scoped requirement before retrying.
+
+Every integrated worker patch passes a scope check and
+`git diff --cached --check`. Documentation-only tasks with declared
+specification targets allow those documents and the requested manifest.
+MACC parses staged documentation JSON and leaves separate newly added
+test files in the supervisor slot. Inspect `excluded-repair-files.json`
+and `validation*-integrity.json` in the intervention log. Empty project
+command lists leave these built-in checks active. Configure project-specific
+commands separately under `automation.supervisor.validation_commands`.
+An integrated delivery still needs configured tests or AI verification.
+
+Coordinator completion records show `attempt` including redispatches and
+`dispatch_attempt` within the current dispatch. For two retained retries,
+the task numbers are 1, 2 and 3 even when each runner starts at 1.
+
 After validation MACC rechecks ownership, the reference, HEAD, index and content.
 It returns the result as unfinished changes on the original worker, preserving
 its index. The intervention log records the tree and evidence in

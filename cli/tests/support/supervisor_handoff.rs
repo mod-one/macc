@@ -586,7 +586,7 @@ fn scoped_merge_retry_after_technical_failure_preserves_the_source_round() {
     edit_config(
         root,
         "    tool: fake\n",
-        "    tool: fake\n    auto_restart: false\n",
+        "    tool: fake\n    auto_restart: false\n    max_repair_rounds: 3\n",
     );
     edit_config(
         root,
@@ -610,7 +610,7 @@ fn scoped_merge_retry_after_technical_failure_preserves_the_source_round() {
             .contains("MACC-REPAIR-CONFLICT"),
         "{blocked}"
     );
-    assert_eq!(blocked["technical_recovery"]["conflict_attempts"], 1);
+    assert_eq!(blocked["technical_recovery"]["conflict_attempts"], 3);
     assert_eq!(blocked["intervention"]["repair_rounds"], 1);
     drop(first);
     assert_eq!(
@@ -739,4 +739,100 @@ fn published_conflict_is_verified_and_acknowledged_on_the_original_worker() {
 #[test]
 fn rejected_combination_preserves_the_original_worker_and_publication() {
     joint_repair(false);
+}
+
+#[test]
+fn documentation_handoff_retries_only_the_residual_conflict_and_validates_each_delta() {
+    let tmp = fixture(false);
+    let root = tmp.path();
+    std::fs::write(root.join("mobile.md"), "original\n").unwrap();
+    std::fs::write(
+        root.join("prd.json"),
+        r#"{"tasks":[{"id":"ROOT"}],"execution_policy":{"authority":"reference-mobile.html"}}"#,
+    )
+    .unwrap();
+    git(root, &["add", "mobile.md", "prd.json"]);
+    git(root, &["commit", "-qm", "mockup contract"]);
+    let worker = attach_worker(root);
+    std::fs::write(worker.join("defect.txt"), "worker\n").unwrap();
+    std::fs::write(worker.join("mobile.md"), "worker fact\n").unwrap();
+    let paths = ProjectPaths::from_root(root);
+    let db = SqliteStorage::new(CoordinatorStoragePaths::from_project_paths(&paths));
+    let mut snapshot = db.load_snapshot().unwrap();
+    let task = &mut snapshot.registry.tasks[0];
+    task.category = Some("documentation".into());
+    task.extra.insert(
+        "spec_targets".into(),
+        serde_json::json!({"documents":["defect.txt","mobile.md","calendar.md"]}),
+    );
+    task.extra.insert(
+        "steps".into(),
+        serde_json::json!(["Read MOB-EVT-04 as the functional authority. Documentation only."]),
+    );
+    let rt = &mut task.task_runtime;
+    rt.last_error_code = Some("E902".into());
+    rt.completion_kind = Some("error_with_changes".into());
+    rt.unmet_preconditions.clear();
+    db.save_snapshot(&snapshot).unwrap();
+    edit_config(
+        root,
+        "    tool: fake\n",
+        "    tool: fake\n    auto_restart: false\n    max_repair_rounds: 2\n",
+    );
+    edit_config(root,"test $(cat defect.txt) = fixed","grep -qx 'worker fixed' defect.txt && grep -qx 'combined fact' mobile.md && test ! -f tests/legacy.py");
+    let script = root.join(".macc/fake-agent.sh");
+    let contents = r#"#!/bin/sh
+set -eu
+case "$1" in
+ *"Diagnose first"*) echo '{"summary":"repair documentation","repairable":true,"task_ids":["ROOT"]}' > .macc/supervisor-diagnosis.json ;;
+ *"authorized MACC supervisor repair agent"*)
+    echo "$1" | grep -q 'MOB-EVT-04'
+    if test -f tests/legacy.py; then
+        echo 'calendar rule' > calendar.md
+    else
+        mkdir -p tests
+        echo 'not authorized' > tests/legacy.py
+        echo 'supervisor' > defect.txt
+        echo 'incoming fact' > mobile.md
+    fi ;;
+ *"Resolve only the merge conflicts"*)
+    echo "$1" | grep -q 'MOB-EVT-04'
+    echo "$1" | grep -q 'reference-mobile.html'
+    if grep -q '^<<<<<<<' defect.txt; then
+        echo 'worker fixed' > defect.txt
+    else
+        grep -qx 'worker fixed' defect.txt
+        echo "$1" | grep -Fq 'paths: ["mobile.md"]'
+        grep -q '^<<<<<<<' mobile.md
+        echo 'combined fact' > mobile.md
+    fi ;;
+ *"Independently verify"*)
+    test ! -e tests/legacy.py
+    if test -f calendar.md; then
+        echo '{"candidate_verdict":"verified","explanation":"Both resolutions and calendar rule checked"}'
+    else
+        echo '{"candidate_verdict":"defective","explanation":"missing calendar rule"}'
+    fi > .macc/supervisor-verification.json ;;
+ *) exit 9 ;;
+esac
+"#;
+    std::fs::write(script, contents).unwrap();
+    let _run = start(root);
+    let result = settled(root, "ready_to_resume");
+    assert_eq!(result["technical_recovery"]["conflict_attempts"], 2);
+    assert_eq!(result["intervention"]["repair_rounds"], 2);
+    let repair = Path::new(result["intervention"]["worktree"].as_str().unwrap());
+    assert!(repair.join("tests/legacy.py").is_file());
+    assert!(!worker.join("tests/legacy.py").exists());
+    for name in ["mobile.md", "defect.txt", "calendar.md"] {
+        assert!(worker.join(name).exists());
+    }
+    assert_eq!(
+        std::fs::read_to_string(worker.join("mobile.md")).unwrap(),
+        "combined fact\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("mobile.md")).unwrap(),
+        "original\n"
+    );
 }

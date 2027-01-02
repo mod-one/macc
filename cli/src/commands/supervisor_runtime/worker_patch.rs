@@ -108,8 +108,21 @@ impl Preview {
         {
             return Err(repair_changes::refusal(id, path));
         }
-        candidate::checked_paths(slot)?;
-        let patch = Overlay::preview(task, slot, resolver).await?;
+        let paths = candidate::checked_paths(slot)?;
+        let excluded = super::repair::contract::exclusions(task, slot, &paths)?;
+        if !excluded.is_empty() {
+            if let Some(dir) = &report.log_dir {
+                super::report::write_json(
+                    &dir.join("excluded-repair-files.json"),
+                    &serde_json::json!({"retained_in":slot,"excluded":excluded}),
+                )?;
+            }
+            tracing::warn!(
+                ?excluded,
+                "Excluded out-of-scope test additions from documentation handoff"
+            );
+        }
+        let patch = Overlay::preview_excluding(task, slot, resolver, &excluded).await?;
         let checkout = tempfile::tempdir().map_err(|e| super::io(root, e))?;
         let dest = checkout.path();
         patch.checkout(root, dest)?;

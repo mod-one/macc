@@ -65,7 +65,7 @@ impl<'a> SupervisorCommand<'a> {
         let settings = canonical.automation.supervisor.clone().unwrap_or_default();
         settings.validate()?;
         if settings.validation_commands.is_empty() {
-            eprintln!("Supervisor tests disabled: validation_commands is empty. Add at least one validation command to enable tests; AI verification keeps its configured setting.");
+            eprintln!("Supervisor tests disabled: validation_commands is empty. Integrated worker scope and Git checks remain mandatory. Set validation_commands to enable project tests. AI verification keeps its configured setting.");
         }
         if settings.repair_enabled {
             if let Err(error) = macc_core::supervisor::validation::commands(&paths.root, &settings)
@@ -540,6 +540,12 @@ fn intervention_summary(report: &Value) -> Vec<String> {
                 technical["reference"]["status"]
                     .as_str()
                     .unwrap_or("pending")
+            ));
+        }
+        if let Some(paths) = technical["scope_exclusions"]["excluded"].as_array() {
+            lines.push(format!(
+                "Excluded from worker handoff and preserved in the supervisor slot: {}",
+                serde_json::Value::Array(paths.clone())
             ));
         }
         let conflicts = technical["conflict_attempts"].as_u64().unwrap_or_default();
